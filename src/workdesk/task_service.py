@@ -66,13 +66,25 @@ LEVELS = tuple(level.name.lower() for level in AutonomyLevel)
 PATCHABLE = ("title", "goal", "next_action", "priority", "soft_due_at",
              "planned_start_at", "official_due_at", "project_id", "assignee_id")
 DUE_FIELDS = ("soft_due_at", "official_due_at")
-# respond_human_action: a requester answers what was asked of them (the request names them as assignee).
+# respond_human_action / update_deliverable: a requester answers what was asked of them or reviews deliverables on their own request.
 REQUESTER_OPS = frozenset({"create_task", "append_progress", "request_human_action", "link_inbox",
-                           "respond_human_action"})
+                           "respond_human_action", "update_deliverable"})
 # Ops that only append related records; they bump the task version but do not
 # overwrite task fields, so the caller need not hold the latest version.
 NO_VERSION_CHECK = frozenset({"set_focus", "link_inbox", "respond_human_action"})
 MAX_TEXT = 4000
+
+
+def _delay_problem(op: dict) -> str:
+    """Say exactly what a later due date is missing, so the caller fixes it in one retry."""
+    kind = op.get("delay_kind")
+    if kind is None:
+        what = "delay_kind is missing"
+    elif kind not in DELAY_KINDS:
+        what = f"delay_kind {kind!r} is not one of {', '.join(sorted(DELAY_KINDS))}"
+    else:
+        what = "reason is missing"
+    return f"moving a due date later needs delay_kind and reason: {what}"
 
 
 def _utc(value: Any, field: str) -> str:
@@ -248,6 +260,9 @@ class SqliteTaskService:
                 "human_actions": [dict(r) for r in conn.execute(
                     """SELECT * FROM human_action_requests WHERE workspace_id=? AND task_id=?
                        ORDER BY created_at,id""", (ws, task_id))],
+                "approvals": [dict(r) for r in conn.execute(
+                    """SELECT * FROM approval_requests WHERE workspace_id=? AND task_id=?
+                       ORDER BY created_at DESC,id""", (ws, task_id))],
                 "commitments": [dict(r) for r in conn.execute(
                     "SELECT * FROM commitments WHERE workspace_id=? AND task_id=? ORDER BY created_at,id",
                     (ws, task_id))],
@@ -355,11 +370,11 @@ class SqliteTaskService:
                        WHERE workspace_id=? AND status='open' ORDER BY due_at IS NULL, due_at LIMIT ?""",
                     (ws, limit))],
                 "deliverables_pending": [dict(r) for r in conn.execute(
-                    """SELECT id,task_id,title,status,revision,submitted_at FROM deliverables
+                    """SELECT id,task_id,title,artifact_ref,status,revision,submitted_at FROM deliverables
                        WHERE workspace_id=? AND status NOT IN ('ACCEPTED') ORDER BY updated_at DESC LIMIT ?""",
                     (ws, limit))],
                 "my_approvals": [dict(r) for r in conn.execute(
-                    """SELECT id,task_id,tool_name,request_summary,created_at,expires_at FROM approval_requests
+                    """SELECT id,task_id,requested_by,tool_name,request_summary,host_deferred_ref,created_at,expires_at FROM approval_requests
                        WHERE workspace_id=? AND approver_id=? AND status='pending' ORDER BY created_at LIMIT ?""",
                     (ws, actor.principal_id, limit))],
                 "unknown_outcomes": [dict(r) for r in conn.execute(
@@ -451,11 +466,12 @@ class SqliteTaskService:
 
     # ------------------------------------------------------------------- writes
     def apply(self, *, actor: ActorContext, idempotency_key: str,
-              operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+              operations: list[dict[str, Any]], _connection=None) -> list[dict[str, Any]]:
+        from contextlib import nullcontext
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise InvalidOperation("idempotency_key required")
         payload_hash = _payload_hash(actor, operations)
-        with write_transaction(self._database) as conn:
+        with (write_transaction(self._database) if _connection is None else nullcontext(_connection)) as conn:
             prior = conn.execute(
                 "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",
                 (actor.workspace_id, idempotency_key)).fetchone()
@@ -620,10 +636,14 @@ class _Batch:
     def cites_message(self, op: dict, what: str, *, sender: str | None = None, any_human: bool = False,
                       ref_field: str = "source_ref") -> str | None:
         """A human decision made through a chat Host must point at an inbox message that person really
-        sent; otherwise the model could invent "the owner said yes". The trusted CLI and the owner acting
-        directly are exempt. Returns the sender principal of the cited message."""
+        sent; otherwise the model could invent "the owner said yes". The trusted CLI, the owner acting
+        directly on the web console, and a requester acting directly on their authenticated portal are exempt.
+        Returns the sender principal of the cited message."""
         if self.direct:
-            return sender
+            return sender or self.actor.principal_id
+        if self.actor.source == "requester" and self.role == "requester":
+            if sender is None or sender == self.actor.principal_id:
+                return self.actor.principal_id
         ref = op.get(ref_field)
         row = ref and self.c.execute(
             """SELECT i.sender_principal_id, p.kind FROM inbox_messages i JOIN principals p ON p.id=i.sender_principal_id
@@ -742,7 +762,10 @@ class _Batch:
         fields = _obj(op.get("fields"), "fields")
         unknown = set(fields) - set(PATCHABLE)
         if not fields or unknown:
-            raise InvalidOperation(f"patchable fields: {', '.join(PATCHABLE)}", field="fields")
+            hint = (" (state: use transition; a note of what was done: append_progress text)"
+                    if unknown & {"state", "done_summary", "progress", "status", "summary"} else "")
+            raise InvalidOperation(f"{'not patchable: ' + ', '.join(sorted(unknown)) + '; ' if unknown else ''}"
+                                   f"patchable fields: {', '.join(PATCHABLE)}{hint}", field="fields")
         before, after = {}, {}
         for key, value in fields.items():
             if key in ("soft_due_at", "planned_start_at", "official_due_at"):
@@ -766,8 +789,7 @@ class _Batch:
                    and (after[k] is None or after[k] > task[k])]
         if delayed:
             if op.get("delay_kind") not in DELAY_KINDS or not _text(op.get("reason"), "reason"):
-                raise InvalidOperation("moving a due date later needs delay_kind and reason",
-                                       field="delay_kind", allowed=sorted(DELAY_KINDS))
+                raise InvalidOperation(_delay_problem(op), field="delay_kind", allowed=sorted(DELAY_KINDS))
             after["delay_kind"] = op["delay_kind"]
         assignments = {k: v for k, v in after.items() if k != "delay_kind"}
         if "official_due_at" in assignments:  # a raw instant replaces any local-date record
@@ -793,8 +815,7 @@ class _Batch:
         if task["official_due_at"] is not None and due_at != task["official_due_at"]:
             self.strong(op, evidence, "changing an existing official due", task)
             if due_at > task["official_due_at"] and op.get("delay_kind") not in DELAY_KINDS:
-                raise InvalidOperation("moving a due date later needs delay_kind and reason",
-                                       field="delay_kind", allowed=sorted(DELAY_KINDS))
+                raise InvalidOperation(_delay_problem(op), field="delay_kind", allowed=sorted(DELAY_KINDS))
         before = {k: task[k] for k in ("official_due_at", "official_due_local", "official_due_timezone",
                                        "official_due_precision")}
         after = {"official_due_at": due_at, "official_due_local": local,
@@ -923,8 +944,11 @@ class _Batch:
         row = self.c.execute("SELECT * FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)).fetchone()
         if row is None:
             raise NotFound("deliverable not found")
-        task = self.task(dict(op, task_id=row["task_id"]))
+        direct_requester = self.actor.source == "requester" and self.role == "requester"
+        task = self.task(dict(op, task_id=row["task_id"]), check_version=(not direct_requester))
         status = op.get("status")
+        if self.role == "requester" and status not in ("ACKNOWLEDGED", "REVIEW_REQUIRED", "ACCEPTED", "REJECTED"):
+            raise Forbidden("requesters may only acknowledge, accept, or request changes on deliverables")
         if status not in self.DELIVERABLE_FLOW.get(row["status"], set()):
             raise InvalidOperation(f"deliverable cannot move {row['status']} -> {status}", field="status")
         sets = {"status": status}
@@ -943,7 +967,7 @@ class _Batch:
                 raise EvidenceRequired(f"{status} needs the recipient's own message as source_ref")
             # Outcomes count as promotion evidence, so they must come from a real person's message.
             sender = self.cites_message(op, f"marking a deliverable {status}", any_human=True)
-            if self.actor.source != "cli":
+            if not self.direct and not direct_requester:
                 # The verdict must come from whoever the work is for (the requester, else the team), and be
                 # said after the work was submitted: an unrelated or earlier message proves nothing.
                 allowed = {task["requester_id"]} - {None} | {
@@ -969,9 +993,38 @@ class _Batch:
         self.c.execute(
             f"UPDATE deliverables SET {', '.join(f'{k}=?' for k in sets)}, version=version+1, updated_at=? WHERE id=?",
             (*sets.values(), self.now, did))
-        return {"task_id": task["id"], "deliverable_id": did, "status": status,
-                "event_id": self.event(task["id"], "deliverable_" + status.lower(), op, evidence,
-                                       before={"status": row["status"]}, after={"deliverable_id": did, **sets})}
+        ev_id = self.event(task["id"], "deliverable_" + status.lower(), op, evidence,
+                           before={"status": row["status"]}, after={"deliverable_id": did, **sets})
+        out: dict[str, Any] = {"task_id": task["id"], "deliverable_id": did, "status": status, "event_id": ev_id}
+        if status in ("REVIEW_REQUIRED", "REJECTED"):
+            feedback = _text(op.get("reason"), "reason") or "交付物被退回，请按反馈修改后重新提交"
+            rework_next = f"返工修改（{row['title']} v{row['revision']}）：{feedback}"[:MAX_TEXT]
+            if task["state"] in ("DONE", "WAITING", "BLOCKED"):
+                self.c.execute("UPDATE tasks SET state='READY', completed_at=NULL, next_action=? WHERE workspace_id=? AND id=?",
+                               (rework_next, self.ws, task["id"]))
+                self.event(task["id"], "state_changed", dict(op, reason=f"交付物退回返工：{feedback}"), evidence,
+                           before={"state": task["state"]}, after={"state": "READY"})
+            else:
+                self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                               (rework_next, self.ws, task["id"]))
+            self.op_save_checkpoint({
+                "task_id": task["id"],
+                "next_action": rework_next,
+                "blockers": [f"交付物 {row['title']} (v{row['revision']}) 被退回：{feedback}"],
+                "artifact_refs": [row["artifact_ref"]],
+                "source_ref": op.get("source_ref"),
+            }, evidence)
+            if self._has_active_agent_executor(task["id"]):
+                out["wake_event_id"] = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
+            if direct_requester:
+                self._enqueue_owner_notice(
+                    task["id"], f"🔄 协作方退回交付物「{row['title']}」\n任务：{task['title']}\n意见：{feedback}",
+                    dedupe_key=f"dlv-rework:{ev_id}", kind="deliverable_rework")
+        elif status == "ACCEPTED" and direct_requester:
+            self._enqueue_owner_notice(
+                task["id"], f"✅ 协作方已验收交付物「{row['title']}」\n任务：{task['title']}",
+                dedupe_key=f"dlv-accepted:{ev_id}", kind="deliverable_accepted")
+        return out
 
     def op_save_checkpoint(self, op: dict, evidence: str) -> dict:
         """Resume point for the next person/Agent; unverified items stay labelled as such."""
@@ -1136,15 +1189,10 @@ class _Batch:
         profile = self.s._profile(self.c, self.ws, resp["profile_id"]) if resp["profile_id"] else None
         self._responsibility_event(task["id"], "delegated", dict(op, reason=_text(op.get("reason"), "reason") or "handoff"),
                                    resp, target, resp["autonomy_level"], profile)
-        wake_id = self.s._new_id("wake")
-        self.c.execute(
-            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (wake_id, self.ws, task["id"], "workbench.handoff", self.s._new_id("ho"), "agent_handoff",
-             f"workdesk://{self.ws}/tasks/{task['id']}/handoff", self.now, self.now))
+        event_id = self.event(task["id"], "handoff", op, evidence, after={"from": self.actor.principal_id, "to": target})
+        wake_id = self._notify_executor(task["id"], event_id, "agent_handoff")
         return {"task_id": task["id"], "to_executor_id": target, "wake_event_id": wake_id,
-                "event_id": self.event(task["id"], "handoff", op, evidence,
-                                       after={"from": self.actor.principal_id, "to": target})}
+                "event_id": event_id}
 
     def op_transition(self, op: dict, evidence: str) -> dict:
         task = self.task(op)
@@ -1171,6 +1219,7 @@ class _Batch:
             task["id"], "state_changed", op, evidence, before={"state": current}, after={"state": target})}
 
     def _close_task(self, task_id: str, *, cancel_dependencies: bool) -> None:
+        self._supersede_dispatch(task_id)
         self.c.execute("""UPDATE reminders SET status='cancelled', updated_at=?
                           WHERE workspace_id=? AND task_id=? AND status='scheduled'""",
                        (self.now, self.ws, task_id))
@@ -1189,7 +1238,24 @@ class _Batch:
         if self.role == "requester":
             note = dict(op, reason=text)
             return {"task_id": task["id"], "event_id": self.event(task["id"], "requester_note", note, evidence)}
-        summary = (task["done_summary"] + "\n" + text).strip() if task["done_summary"] else text
+        if op.get("replace_summary"):
+            summary = text[:MAX_TEXT]
+        else:
+            prev = (task["done_summary"] or "").strip()
+            combined = (prev + "\n\n" + text).strip() if prev else text
+            if len(combined) > MAX_TEXT:
+                blocks = [b for b in combined.split("\n\n") if b.strip()]
+                kept = []
+                total = 0
+                for b in reversed(blocks):
+                    add = len(b) + (2 if kept else 0)
+                    if kept and total + add > MAX_TEXT:
+                        break
+                    kept.append(b)
+                    total += add
+                summary = "\n\n".join(reversed(kept))[-MAX_TEXT:]
+            else:
+                summary = combined
         after = {"done_summary": summary}
         if op.get("next_action") is not None:
             after["next_action"] = _text(op.get("next_action"), "next_action")
@@ -1198,7 +1264,435 @@ class _Batch:
             (*after.values(), self.ws, task["id"]))
         return {"task_id": task["id"], "event_id": self.event(
             task["id"], "progress", op, evidence,
-            before={k: task[k] for k in after}, after={"progress": text, **after})}
+            before={k: (task[k][-400:] if isinstance(task[k], str) and len(task[k]) > 400 else task[k]) for k in after},
+            after={"progress": text, **after})}
+
+    def op_executor_receipt(self, op: dict, evidence: str) -> dict:
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        task_op = {"task_id": job["task_id"], "expected_version": job["version"], "source_ref": job["id"]}
+        if op["action"] == "claim":
+            if job["status"] != "pending":
+                raise VersionConflict("assignment has already been accepted")
+            self.task(task_op)
+            run = f"executor:{self.actor.principal_id}:{job['assignment_version']}"
+            self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,attempts=attempts+1,updated_at=?
+                              WHERE workspace_id=? AND id=?""", (run, self.now, self.ws, job["id"]))
+            event_id = self.event(job["task_id"], "executor_accepted", task_op, evidence, after={"executor_id": self.actor.principal_id})
+        else:
+            if job["status"] != "leased":
+                raise InvalidOperation("accept the assignment before reporting")
+            text = _text(op.get("text"), "text", required=True)
+            if len(text) > 16000 or type(op.get("final")) is not bool:
+                raise InvalidOperation("a report needs up to 16000 characters and a boolean final flag")
+            event_id = self.op_append_progress(dict(task_op, text=text), evidence)["event_id"]
+            if op["final"]:
+                self.c.execute("UPDATE wake_events SET status='completed',updated_at=? WHERE workspace_id=? AND id=?",
+                               (self.now, self.ws, job["id"]))
+                if not self._is_standing_card(job["task_id"]):
+                    trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                          (self.ws, job["task_id"])).fetchone()
+                    prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                          (self.actor.principal_id,)).fetchone()
+                    who_name = prow["display_name"] if prow else self.actor.principal_id
+                    snippet = text.strip().replace("\n", " ")[:240]
+                    self._enqueue_owner_notice(
+                        job["task_id"],
+                        f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
+                        dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+        return {"task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
+                "executor_id": self.actor.principal_id}
+
+    def _is_standing_card(self, task_id: str) -> bool:
+        if self.c.execute("SELECT 1 FROM coding_device_clients WHERE workspace_id=? AND card_id=?",
+                          (self.ws, task_id)).fetchone():
+            return True
+        row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?", (self.ws, task_id)).fetchone()
+        return bool(row and str(row["title"]).endswith(" 开发进度"))
+
+    def _enqueue_owner_notice(self, task_id: str, text: str, *, dedupe_key: str, kind: str = "notice") -> None:
+        self.c.execute(
+            """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
+                 dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (self.s._new_id("dlv-out"), self.ws, task_id, self.owner_id, "telegram",
+             _dumps({"kind": kind, "text": text, "task_id": task_id}), dedupe_key, self.now, self.now))
+
+    def _has_active_agent_executor(self, task_id: str) -> str | None:
+        row = self.c.execute(
+            """SELECT r.current_executor_id FROM task_responsibilities r
+               JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
+               JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
+               JOIN principals p ON p.id=b.principal_id
+               JOIN tasks t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
+               WHERE r.workspace_id=? AND r.task_id=? AND r.status='active'
+                 AND r.autonomy_level!='human_executes' AND m.active=1 AND p.active=1 AND p.kind='agent'
+                 AND t.state NOT IN ('DONE','CANCELLED')""",
+            (self.ws, task_id)).fetchone()
+        return row["current_executor_id"] if row else None
+
+    def op_executor_ask_human(self, op: dict, evidence: str) -> dict:
+        """Pause an agent Run to ask the owner (or task requester) for input/decision; auto-resumes on reply."""
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        if self._is_standing_card(job["task_id"]):
+            raise InvalidOperation("cannot ask_human on a standing progress card")
+        task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
+        question = _text(op.get("question") or op.get("title"), "question", required=True)
+        details = _text(op.get("details"), "details")
+        kind = op.get("request_kind") or "decision"
+        if kind not in ("input", "decision", "review", "execution", "exception"):
+            raise InvalidOperation("unsupported request_kind", field="request_kind")
+        urgency = op.get("urgency") or "notify"
+        if urgency not in ("batch", "notify", "interrupt"):
+            raise InvalidOperation("urgency must be batch, notify or interrupt", field="urgency")
+        target = (op.get("target") or "owner").strip().lower()
+        assignee = self.owner_id
+        if target == "requester" and task["requester_id"]:
+            chk_human = self.c.execute(
+                """SELECT 1 FROM memberships m JOIN principals p ON p.id=m.principal_id
+                   WHERE m.workspace_id=? AND m.principal_id=? AND m.active=1 AND p.active=1 AND p.kind='human'""",
+                (self.ws, task["requester_id"])).fetchone()
+            if chk_human:
+                assignee = task["requester_id"]
+        next_action = _text(op.get("next_action"), "next_action") or f"等待人类答复后继续：{question}"
+        blockers = list(op.get("blockers") or [])
+        if f"等待人类答复：{question}" not in blockers:
+            blockers.append(f"等待人类答复：{question}")
+        self.op_save_checkpoint({
+            "task_id": task["id"],
+            "next_action": next_action,
+            "completed_steps": op.get("completed_steps") or [],
+            "unverified": op.get("unverified") or [],
+            "blockers": blockers,
+            "artifact_refs": op.get("artifact_refs") or [],
+            "repo_ref": op.get("repo_ref"),
+            "source_ref": job["id"],
+        }, evidence)
+        dep_res = self.op_add_dependency({
+            "task_id": task["id"],
+            "kind": "external_response",
+            "awaited_outcome": question[:400],
+            "responsible_principal_id": assignee,
+            "reason": f"Agent 挂起等待答复：{question}",
+            "source_ref": job["id"],
+        }, evidence)
+        dep_id = dep_res["dependency_id"]
+        req_id = self.s._new_id("hum")
+        req_payload = {
+            "kind": "agent_question",
+            "ask": details or question,
+            "dependency_id": dep_id,
+            "resume_assignment_id": job["id"],
+            "resume_executor_id": self.actor.principal_id,
+        }
+        self.c.execute(
+            """INSERT INTO human_action_requests(id,workspace_id,task_id,requested_by_principal_id,
+                 assignee_principal_id,request_kind,title,request_json,due_at,urgency,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (req_id, self.ws, task["id"], self.actor.principal_id, assignee, kind,
+             question[:200], _dumps(req_payload), _opt_utc(op.get("due_at"), "due_at"), urgency, self.now, self.now))
+        who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+        who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        msg = f"💬 {who_name} 需要你答复（回复后自动唤醒继续）\n任务：{task['title']}\n问题：{question}"
+        if details:
+            msg += f"\n详情：{details[:400]}"
+        self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg)
+        self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
+        if task["state"] != "WAITING":
+            self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
+            self.event(task["id"], "state_changed", {"reason": f"等待人类答复：{question}", "source_ref": job["id"]},
+                       evidence, before={"state": task["state"]}, after={"state": "WAITING"})
+        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, updated_at=? WHERE workspace_id=? AND id=?",
+                       (req_id, self.now, self.ws, job["id"]))
+        ev_id = self.event(task["id"], "human_action_requested", {"reason": question, "source_ref": job["id"]}, evidence,
+                           after={"human_action_id": req_id, "assignee": assignee, "kind": kind, "urgency": urgency})
+        return {"task_id": task["id"], "assignment_id": job["id"], "human_action_id": req_id,
+                "dependency_id": dep_id, "status": "deferred", "event_id": ev_id,
+                "executor_id": self.actor.principal_id}
+
+    def op_executor_request_approval(self, op: dict, evidence: str) -> dict:
+        """Pause an agent Run for explicit owner approval on a high-risk action; auto-resumes on decision."""
+        from .approvals import fingerprint
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        if self._is_standing_card(job["task_id"]):
+            raise InvalidOperation("cannot request_approval on a standing progress card")
+        task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
+        summary = _text(op.get("summary"), "summary", required=True)
+        tool_name = _text(op.get("tool_name"), "tool_name") or "agent_action"
+        action_details = op.get("action_details")
+        expires_hours = op.get("expires_hours", 24)
+        if type(expires_hours) is not int or not 1 <= expires_hours <= 168:
+            raise InvalidOperation("expires_hours must be an integer 1..168", field="expires_hours")
+        expires_at = (datetime.fromisoformat(self.now[:-1]) + timedelta(hours=expires_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        next_action = _text(op.get("next_action"), "next_action") or f"审批通过后继续：{summary}"
+        blockers = list(op.get("blockers") or [])
+        if f"等待审批：{summary}" not in blockers:
+            blockers.append(f"等待审批：{summary}")
+        self.op_save_checkpoint({
+            "task_id": task["id"],
+            "next_action": next_action,
+            "completed_steps": op.get("completed_steps") or [],
+            "unverified": op.get("unverified") or [],
+            "blockers": blockers,
+            "artifact_refs": op.get("artifact_refs") or [],
+            "repo_ref": op.get("repo_ref"),
+            "source_ref": job["id"],
+        }, evidence)
+        dep_res = self.op_add_dependency({
+            "task_id": task["id"],
+            "kind": "permission",
+            "awaited_outcome": f"审批：{summary}"[:400],
+            "responsible_principal_id": self.owner_id,
+            "reason": f"等待审批：{summary}",
+            "source_ref": job["id"],
+        }, evidence)
+        dep_id = dep_res["dependency_id"]
+        approval_id = self.s._new_id("apr")
+        deferred_ref = f"executor:{self.actor.principal_id}:{job['id']}:{dep_id}"
+        self.c.execute(
+            """INSERT INTO approval_requests(id,workspace_id,wake_event_id,task_id,requested_by,approver_id,
+                 request_summary,host_deferred_ref,created_at,tool_name,action_fingerprint,expires_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (approval_id, self.ws, job["id"], task["id"], self.actor.principal_id, self.owner_id,
+             summary[:400], deferred_ref, self.now, tool_name[:120],
+             fingerprint(tool_name, action_details if action_details is not None else summary), expires_at))
+        who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+        who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        self._enqueue_owner_notice(
+            task["id"],
+            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}\n审批单：{approval_id}",
+            dedupe_key=f"approval:{approval_id}", kind="approval_request")
+        self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
+        if task["state"] != "WAITING":
+            self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
+            self.event(task["id"], "state_changed", {"reason": f"挂起等待审批：{summary}", "source_ref": job["id"]},
+                       evidence, before={"state": task["state"]}, after={"state": "WAITING"})
+        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, updated_at=? WHERE workspace_id=? AND id=?",
+                       (approval_id, self.now, self.ws, job["id"]))
+        ev_id = self.event(task["id"], "approval_requested", {"reason": summary, "source_ref": job["id"]}, evidence,
+                           after={"approval_id": approval_id, "tool_name": tool_name, "summary": summary})
+        return {"task_id": task["id"], "assignment_id": job["id"], "approval_id": approval_id,
+                "dependency_id": dep_id, "expires_at": expires_at, "status": "deferred",
+                "event_id": ev_id, "executor_id": self.actor.principal_id}
+
+    def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
+        """Register or revise a task deliverable directly as SUBMITTED and notify the owner for review."""
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        if self._is_standing_card(job["task_id"]):
+            raise InvalidOperation("cannot submit_deliverable on a standing progress card")
+        task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
+        title = _text(op.get("title"), "title", required=True)[:200]
+        artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]
+        summary = _text(op.get("summary"), "summary")
+        did = (op.get("deliverable_id") or "").strip() or None
+        if did:
+            existing = self.c.execute(
+                "SELECT * FROM deliverables WHERE workspace_id=? AND id=? AND task_id=?",
+                (self.ws, did, task["id"])).fetchone()
+            if existing is None:
+                raise NotFound("deliverable not found for this task")
+            if existing["status"] == "ACCEPTED":
+                raise InvalidOperation("deliverable is already ACCEPTED")
+            revision = existing["revision"] + (1 if existing["status"] in ("REVIEW_REQUIRED", "REJECTED", "SUBMITTED") else 0)
+            self.c.execute(
+                """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
+                     submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
+                   WHERE workspace_id=? AND id=?""",
+                (title, artifact_ref, revision, job["id"], self.now, self.now, self.ws, did))
+        else:
+            did = self.s._new_id("dlv")
+            revision = 1
+            self.c.execute(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
+                     submit_receipt_ref,submitted_at,created_at,updated_at)
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?)""",
+                (did, self.ws, task["id"], title, artifact_ref, job["id"], self.now, self.now, self.now))
+        ev_id = self.event(task["id"], "deliverable_submitted",
+                           {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
+                           evidence, after={"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
+                                            "revision": revision, "status": "SUBMITTED"})
+        who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+        who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
+        if summary:
+            msg += f"\n说明：{summary[:240]}"
+        self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}", kind="deliverable_submitted")
+        return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
+                "status": "SUBMITTED", "revision": revision, "event_id": ev_id,
+                "executor_id": self.actor.principal_id}
+
+    def op_rework_task(self, op: dict, evidence: str) -> dict:
+        """Owner sends a task back to its assigned Agent with revision feedback, automatically waking the Agent."""
+        self.owner_only("request task rework", op)
+        task = self.task(op)
+        feedback = _text(op.get("feedback") or op.get("reason"), "feedback", required=True)
+        rework_next = f"返工修改：{feedback}"[:MAX_TEXT]
+        if task["state"] in ("DONE", "CANCELLED", "WAITING", "BLOCKED"):
+            self.c.execute("UPDATE tasks SET state='READY', completed_at=NULL, next_action=? WHERE workspace_id=? AND id=?",
+                           (rework_next, self.ws, task["id"]))
+            self.event(task["id"], "state_changed", dict(op, reason=f"退回返工：{feedback}"), evidence,
+                       before={"state": task["state"]}, after={"state": "READY"})
+        else:
+            self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                           (rework_next, self.ws, task["id"]))
+        self.op_save_checkpoint({
+            "task_id": task["id"],
+            "next_action": rework_next,
+            "blockers": [f"主人退回返工：{feedback}"],
+            "source_ref": op.get("source_ref"),
+        }, evidence)
+        ev_id = self.event(task["id"], "rework_requested", dict(op, reason=feedback), evidence,
+                           after={"feedback": feedback})
+        out: dict[str, Any] = {"task_id": task["id"], "event_id": ev_id}
+        if self._has_active_agent_executor(task["id"]):
+            out["wake_event_id"] = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
+        return out
+
+    def op_executor_checkpoint(self, op: dict, evidence: str) -> dict:
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        chk_op = {
+            "task_id": job["task_id"],
+            "next_action": op.get("next_action"),
+            "completed_steps": op.get("completed_steps") or [],
+            "unverified": op.get("unverified") or [],
+            "blockers": op.get("blockers") or [],
+            "artifact_refs": op.get("artifact_refs") or [],
+            "repo_ref": op.get("repo_ref"),
+            "source_ref": job["id"],
+        }
+        res = self.op_save_checkpoint(chk_op, evidence)
+        if op.get("next_action"):
+            self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                           (_text(op.get("next_action"), "next_action", required=True), self.ws, job["task_id"]))
+            self.touched.setdefault(job["task_id"], job["version"])
+        return {"task_id": job["task_id"], "assignment_id": job["id"], "checkpoint_id": res["checkpoint_id"],
+                "event_id": res["event_id"], "executor_id": self.actor.principal_id}
+
+    def op_executor_handoff(self, op: dict, evidence: str) -> dict:
+        from .executors import assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        standing = self.c.execute(
+            "SELECT 1 FROM coding_device_clients WHERE workspace_id=? AND card_id=?",
+            (self.ws, job["task_id"])).fetchone()
+        t_row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                               (self.ws, job["task_id"])).fetchone()
+        if standing or (t_row and str(t_row["title"]).endswith(" 开发进度")):
+            raise InvalidOperation("cannot hand off a standing progress card; use delegate to assign a peer task")
+        handoff_op = {
+            "task_id": job["task_id"],
+            "expected_version": job["version"],
+            "to_executor_id": op.get("to_executor_id"),
+            "next_action": op.get("next_action"),
+            "completed_steps": op.get("completed_steps") or [],
+            "unverified": op.get("unverified") or [],
+            "blockers": op.get("blockers") or [],
+            "artifact_refs": op.get("artifact_refs") or [],
+            "repo_ref": op.get("repo_ref"),
+            "reason": op.get("reason") or f"由 {self.actor.principal_id} 交接",
+            "source_ref": job["id"],
+        }
+        res = self.op_handoff(handoff_op, evidence)
+        self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                       (_text(op.get("next_action"), "next_action", required=True), self.ws, job["task_id"]))
+        self.c.execute("UPDATE wake_events SET status='completed', updated_at=? WHERE workspace_id=? AND id=?",
+                       (self.now, self.ws, job["id"]))
+        return {"task_id": job["task_id"], "assignment_id": res["wake_event_id"],
+                "from_executor_id": self.actor.principal_id, "to_executor_id": res["to_executor_id"],
+                "event_id": res["event_id"], "executor_id": self.actor.principal_id}
+
+    def op_executor_delegate(self, op: dict, evidence: str) -> dict:
+        from .executors import REPORT_WORK_CLASS, assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        target = self.member(op.get("to_executor_id"), "to_executor_id")
+        if not self._is_agent(target) or target == self.actor.principal_id:
+            raise InvalidOperation("delegate target must be another active Agent")
+        parent_task_id = None
+        project_id = op.get("project_id")
+        if op.get("parent_assignment_id"):
+            parent_job = assignment(self.c, self.actor, op.get("parent_assignment_id"))
+            parent_task_id = parent_job["task_id"]
+            if not project_id:
+                prow = self.c.execute("SELECT project_id FROM tasks WHERE workspace_id=? AND id=?",
+                                      (self.ws, parent_task_id)).fetchone()
+                if prow:
+                    project_id = prow["project_id"]
+        owner_id = self.s._workspace(self.c, self.ws)["owner_id"]
+        title = _text(op.get("title"), "title", required=True)
+        goal = _text(op.get("goal"), "goal")
+        next_action = _text(op.get("next_action"), "next_action", required=True)
+        if parent_task_id:
+            prefix = f"[由 {self.actor.principal_id} 从任务 {parent_task_id} 派发]"
+            goal = f"{prefix}\n{goal}".strip() if goal else prefix
+        else:
+            prefix = f"[由 {self.actor.principal_id} 派发]"
+            goal = f"{prefix}\n{goal}".strip() if goal else prefix
+        create_res = self.op_create_task({
+            "title": title,
+            "goal": goal,
+            "next_action": next_action,
+            "state": "READY",
+            "priority": op.get("priority", 2),
+            "project_id": project_id,
+            "assignee_id": owner_id,
+            "reason": op.get("reason") or f"由 {self.actor.principal_id} 派发给 {target}",
+            "source_ref": f"agent-delegate:{self.actor.principal_id}",
+        }, evidence)
+        task_id = create_res["task_id"]
+        profile = self.c.execute(
+            "SELECT * FROM delegation_profiles WHERE workspace_id=? AND work_class=? AND status='active'",
+            (self.ws, REPORT_WORK_CLASS)).fetchone()
+        if profile is None:
+            raise InvalidOperation("no active delegation profile for agent delegation")
+        self.c.execute(
+            """INSERT INTO task_responsibilities(workspace_id,task_id,current_executor_id,profile_id,work_class,
+                 autonomy_level,effective_allowed_actions_json,effective_reversible_actions_json,
+                 effective_review_actions_json,effective_approval_conditions_json,profile_version,
+                 updated_by_principal_id,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.ws, task_id, target, profile["id"], profile["work_class"], "agent_supervised",
+             profile["allowed_actions_json"], profile["reversible_actions_json"],
+             profile["review_actions_json"], profile["mandatory_approval_conditions_json"],
+             profile["version"], self.actor.principal_id, self.now))
+        self.c.execute(
+            """INSERT INTO responsibility_events(id,workspace_id,task_id,event_type,from_actor_id,to_actor_id,
+                 to_autonomy_level,profile_id,profile_version,actor_id,reason,occurred_at,recorded_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.s._new_id("resp"), self.ws, task_id, "delegated", self.actor.principal_id, target,
+             "agent_supervised", profile["id"], profile["version"], self.actor.principal_id,
+             op.get("reason") or f"Agent 互派给 {target}", self.now, self.now))
+        self.op_save_checkpoint({
+            "task_id": task_id,
+            "next_action": next_action,
+            "completed_steps": op.get("completed_steps") or [],
+            "unverified": op.get("unverified") or [],
+            "blockers": op.get("blockers") or [],
+            "artifact_refs": op.get("artifact_refs") or [],
+            "repo_ref": op.get("repo_ref"),
+            "source_ref": f"agent-delegate:{self.actor.principal_id}",
+        }, evidence)
+        event_id = self.event(task_id, "handoff", {
+            "reason": op.get("reason") or f"由 {self.actor.principal_id} 派发给 {target}",
+            "source_ref": f"agent-delegate:{self.actor.principal_id}",
+        }, evidence, after={"from": self.actor.principal_id, "to": target, "parent_task_id": parent_task_id})
+        wake_id = self._notify_executor(task_id, event_id, "agent_handoff")
+        return {"task_id": task_id, "assignment_id": wake_id, "from_executor_id": self.actor.principal_id,
+                "to_executor_id": target, "event_id": event_id, "executor_id": self.actor.principal_id}
 
     def op_set_focus(self, op: dict, evidence: str) -> dict:
         self.owner_only("set NOW/NEXT focus", op)
@@ -1454,9 +1948,16 @@ class _Batch:
             result["task_id"] = task["id"]
             result["event_id"] = self.event(task["id"], "human_action_responded", op, evidence,
                                             after={"human_action_id": request_id, "status": status})
-            dep_id = json.loads(req["request_json"] or "{}").get("dependency_id")
+            req_payload = json.loads(req["request_json"] or "{}")
+            dep_id = req_payload.get("dependency_id")
             if dep_id:
                 result.update(self._release_wait(task, dep_id, op, evidence))
+            # If an Agent asked this human question and the task still has an active Agent executor,
+            # wake the Agent automatically so the Always-On loop resumes with the human's answer.
+            asked_by_agent = bool(req_payload.get("resume_executor_id") or self._is_agent(req["requested_by_principal_id"]))
+            if asked_by_agent and self._has_active_agent_executor(task["id"]):
+                result["resume_wake_event_id"] = self._notify_executor(
+                    task["id"], result["event_id"], "human_action_completed", origin="workbench.resume")
         return result
 
     def _release_wait(self, task, dep_id: str, op: dict, evidence: str) -> dict:
@@ -1541,10 +2042,32 @@ class _Batch:
                       updated_by_principal_id=?, updated_at=? WHERE workspace_id=? AND task_id=?""",
                 (*row.values(), self.actor.principal_id, self.now, self.ws, task["id"]))
         self._responsibility_event(task["id"], event_type, op, old, executor, level, profile)
-        return {"task_id": task["id"], "responsibility_event": event_type,
-                "event_id": self.event(task["id"], "responsibility_changed", op, evidence, after={
-                    "executor_id": executor, "autonomy_level": level, "work_class": work_class,
-                    "profile_version": row["profile_version"], "responsibility_event": event_type})}
+        event_id = self.event(task["id"], "responsibility_changed", op, evidence, after={
+            "executor_id": executor, "autonomy_level": level, "work_class": work_class,
+            "profile_version": row["profile_version"], "responsibility_event": event_type})
+        result = {"task_id": task["id"], "responsibility_event": event_type, "event_id": event_id}
+        if self._is_agent(executor) and level != "human_executes" and task["state"] not in ("DONE", "CANCELLED"):
+            result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
+        else:
+            self._supersede_dispatch(task["id"])
+        return result
+
+    def _supersede_dispatch(self, task_id: str) -> None:
+        self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
+                          WHERE workspace_id=? AND task_id=? AND (status='pending' OR
+                          (status IN ('leased','unknown') AND host_run_ref LIKE 'executor:%'))
+                          AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume')""", (self.now, self.ws, task_id))
+
+    def _notify_executor(self, task_id: str, event_id: str, kind: str, *, origin: str | None = None) -> str:
+        self._supersede_dispatch(task_id)
+        wake_id = self.s._new_id("wake")
+        wake_origin = origin or ("workbench.handoff" if kind == "agent_handoff" else "workbench.assignment")
+        self.c.execute(
+            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (wake_id, self.ws, task_id, wake_origin, event_id, kind, f"workdesk://{self.ws}/tasks/{task_id}/{event_id}",
+             self.now, self.now))
+        return wake_id
 
     def op_set_responsibility_status(self, op: dict, evidence: str) -> dict:
         self.owner_only("pause, revoke or resume delegation", op)
@@ -1569,9 +2092,14 @@ class _Batch:
         profile = self.s._profile(self.c, self.ws, old["profile_id"]) if old["profile_id"] else None
         self._responsibility_event(task["id"], event_type, op, old, old["current_executor_id"],
                                    old["autonomy_level"], profile)
-        return {"task_id": task["id"], "responsibility_event": event_type,
-                "event_id": self.event(task["id"], "responsibility_changed", op, evidence,
-                                       before={"status": old["status"]}, after={"status": status})}
+        event_id = self.event(task["id"], "responsibility_changed", op, evidence,
+                              before={"status": old["status"]}, after={"status": status})
+        result = {"task_id": task["id"], "responsibility_event": event_type, "event_id": event_id}
+        if status == "active" and self._is_agent(old["current_executor_id"]) and old["autonomy_level"] != "human_executes":
+            result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
+        else:
+            self._supersede_dispatch(task["id"])
+        return result
 
     def _responsibility_event_type(self, old, executor: str, level: str) -> str:
         if old is None:

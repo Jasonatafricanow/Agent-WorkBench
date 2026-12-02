@@ -36,6 +36,9 @@ def main(argv=None) -> int:
     mem.add_argument("--name", required=True)
     mem.add_argument("--kind", choices=["human", "agent", "service"], default="human")
     mem.add_argument("--role", choices=["owner", "editor", "requester", "viewer", "scheduler"], required=True)
+    ex = sub.add_parser("register-executor", help="bind a dedicated agent runtime to its task inbox")
+    for flag in ("--workspace", "--principal", "--name", "--token-file"):
+        ex.add_argument(flag, required=True)
     i = sub.add_parser("bind-identity")
     for flag in ("--provider", "--bot-id", "--external-user-id", "--principal"):
         i.add_argument(flag, required=True)
@@ -92,6 +95,11 @@ def main(argv=None) -> int:
             c.execute("INSERT OR REPLACE INTO memberships(workspace_id,principal_id,role,active) VALUES(?,?,?,1)",
                       (a.workspace, a.principal, a.role))
         print("ok")
+    elif a.cmd == "register-executor":
+        from pathlib import Path
+        from .executors import register
+        register(a.db, a.workspace, a.principal, a.name, Path(a.token_file).read_text(encoding="utf-8").strip())
+        print("ok")
     elif a.cmd == "bind-identity":
         bind_identity(a.db, provider=a.provider, bot_id=a.bot_id, external_user_id=a.external_user_id,
                       principal_id=a.principal)
@@ -131,6 +139,11 @@ def main(argv=None) -> int:
         from .http_api import WorkbenchApp, serve
         from .life import LifeStateAdapter
         migrate(a.db)
+        req_tokens = {}
+        for item in os.environ.get("WORKBENCH_REQUESTER_TOKENS", "").split(","):
+            pid, sep, tok = item.partition(":")
+            if sep and pid.strip() and tok.strip():
+                req_tokens[pid.strip()] = tok.strip()
         app = WorkbenchApp(a.db, host_token=os.environ.get("WORKBENCH_HOST_TOKEN", ""),
                            dashboard_token=os.environ.get("WORKBENCH_DASHBOARD_TOKEN"),
                            dashboard_workspace=os.environ.get("WORKBENCH_DASHBOARD_WORKSPACE"),
@@ -139,7 +152,8 @@ def main(argv=None) -> int:
                            status_token=os.environ.get("WORKBENCH_STATUS_TOKEN"),
                            owner_token=os.environ.get("WORKBENCH_OWNER_TOKEN"),
                            companion_token=os.environ.get("WORKBENCH_COMPANION_TOKEN"),
-                           companion_bot_id=os.environ.get("WORKBENCH_COMPANION_BOT_ID", "xiyue"))
+                           companion_bot_id=os.environ.get("WORKBENCH_COMPANION_BOT_ID", "xiyue"),
+                           requester_tokens=req_tokens)
         serve(app, host=a.host, port=a.port)
     return 0
 

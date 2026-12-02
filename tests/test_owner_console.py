@@ -93,6 +93,24 @@ class OwnerConsoleTests(Base):
         self.assertEqual(self.post_form(self.form(action="create", title="x"), auth=self.viewer_auth)[0], 403)
         self.assertEqual(self.q("SELECT id FROM tasks WHERE title='x'"), [])
 
+    def test_owner_form_through_the_fnos_gateway_is_same_origin(self):
+        # fnOS nginx sends Host without the port; the browser's Origin keeps https://<nas>:8001.
+        host = urllib.parse.urlparse(self.base).hostname
+        self.assertEqual(self.post_form(self.form(action="create", title="经网关"), origin=f"https://{host}:8001")[0], 303)
+        self.assertEqual(len(self.q("SELECT id FROM tasks WHERE title='经网关'")), 1)
+
+    def test_progress_note_also_moves_next_step_and_state(self):
+        task = self.task()
+        status, location = self.post_form(self.form(action="progress", task_id=task, version="1", text="公网上传测好了",
+                                                    next_action="发使用手册", prev_next_action="", to="DONE"))
+        self.assertIn("ok=", location, urllib.parse.unquote(location or ""))
+        self.assertEqual(self.q("SELECT state, next_action FROM tasks WHERE id=?", task), [("DONE", "发使用手册")])
+        # Leaving next step and state alone only adds the note.
+        task2 = self.task("t2")
+        self.post_form(self.form(nonce="n2", action="progress", task_id=task2, version="1", text="只记一笔",
+                                 next_action="", prev_next_action="", to=""))
+        self.assertEqual(self.q("SELECT kind FROM task_events WHERE task_id=? AND kind!='created'", task2), [("progress",)])
+
     def test_refusal_comes_back_as_a_notice(self):
         task = self.task()
         status, location = self.post_form(self.form(action="move", to="DONE", task_id=task, version="1", reason=""))
@@ -145,6 +163,33 @@ class OwnerConsoleTests(Base):
                          (True, first["result"]["external_approval_id"]))
         self.assertEqual(self.q("SELECT system,subject_ref,approver_id,recorded_by FROM external_approvals"),
                          [("facetide", "draft-1", "owner", "xiyue")])
+
+    def test_companion_records_vault_uses_cards_only_on_a_recorded_approval(self):
+        # O52: a card fill must cite the owner's recorded approval; a login fill needs none; no value is stored.
+        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="42", principal_id="owner")
+        ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "42"}
+        use = {"workspace_id": "ws", "identity": ident, "item_ref": "card-1a2b3c4d", "item_kind": "card",
+               "item_tail": "4242", "item_owner": "self", "host": "jd.com", "field": "number"}
+        self.assertEqual(self.companion("/v1/tools/record_credential_use", use)[0], 422)
+        self.assertEqual(self.companion("/v1/tools/record_credential_use", {**use, "approval_ref": "xap-nope"})[0], 422)
+        self.companion("/v1/companion/message", {
+            "workspace_id": "ws", "platform": "telegram", "bot_id": "xiyue", "update_id": "u7", "chat_id": "42",
+            "message_id": "7", "external_user_id": "42", "raw_source_ref": "tg://xiyue/42/7"})
+        status, approval = self.companion("/v1/tools/record_approval", {
+            "workspace_id": "ws", "identity": ident, "system": "xiyue-vault", "action": "card_fill",
+            "subject_ref": "card-1a2b3c4d@jd.com", "payload_digest": "cd" * 16, "source_ref": "tg://xiyue/42/7",
+            "decided_at": "2026-11-27T03:00:00Z"})
+        self.assertEqual(status, 200, approval)
+        ref = approval["result"]["external_approval_id"]
+        status, recorded = self.companion("/v1/tools/record_credential_use", {**use, "approval_ref": ref})
+        self.assertEqual(status, 200, recorded)
+        status, login = self.companion("/v1/tools/record_credential_use", {
+            **use, "item_ref": "login-9z", "item_kind": "login", "item_tail": None, "field": "password"})
+        self.assertEqual(status, 200, login)
+        self.assertEqual(self.q("SELECT item_ref,item_kind,item_tail,host,field,approval_ref IS NOT NULL,recorded_by "
+                                "FROM credential_uses ORDER BY item_kind"),
+                         [("card-1a2b3c4d", "card", "4242", "jd.com", "number", 1, "xiyue"),
+                          ("login-9z", "login", None, "jd.com", "password", 0, "xiyue")])
 
     def test_companion_token_reaches_only_its_routes_and_its_own_bot(self):
         bind_identity(self.db, provider="telegram", bot_id="workbot", external_user_id="42", principal_id="owner")

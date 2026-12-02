@@ -29,6 +29,7 @@ from .errors import Forbidden, InvalidOperation, NotFound, WorkbenchError
 from .identity import SqlIdentityProvider, finish_inbound, record_edit, record_inbound, record_retract
 from .insights import schedule_load, stagnation
 from . import views
+from . import executors
 from .outboxes import DeliveryOutbox, MemoryPointerQueue
 from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
@@ -40,7 +41,8 @@ class WorkbenchApp:
     def __init__(self, database: str | Path, *, host_token: str, dashboard_token: str | None = None,
                  dashboard_workspace: str | None = None, dashboard_principal: str | None = None,
                  clock: Callable[[], str] = utc_now, life_adapter=None, status_token: str | None = None,
-                 owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "xiyue"):
+                 owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "xiyue",
+                 requester_tokens: dict[str, str] | None = None):
         if not host_token or len(host_token) < 16:
             raise ValueError("WORKBENCH_HOST_TOKEN must be set (16+ chars)")
         self.db = str(database)
@@ -57,6 +59,11 @@ class WorkbenchApp:
         self.owner_token = owner_token if owner_token and len(owner_token) >= 16 else None
         self.owner_actor = (ActorContext(dashboard_workspace, dashboard_principal, "owner", "owner")
                             if self.owner_token and dashboard_workspace and dashboard_principal else None)
+        self.requester_tokens = {
+            pid.strip(): tok.strip()
+            for pid, tok in (requester_tokens or {}).items()
+            if pid and pid.strip() and tok and len(tok.strip()) >= 16
+        }
         # A companion agent of the owner (Xiyue): task tools and inbound recording only, under its own bot id,
         # never the Host's wake/approval/delivery routes, and it does not count as the work bot being online.
         self.companion_token = companion_token if companion_token and len(companion_token) >= 24 else None
@@ -131,6 +138,11 @@ class WorkbenchApp:
                 system=body.get("system"), action=body.get("action"), subject_ref=body.get("subject_ref"),
                 payload_digest=body.get("payload_digest"), source_ref=body.get("source_ref"),
                 decided_at=body.get("decided_at"), issued_at=body.get("issued_at")),
+            "/v1/tools/record_credential_use": lambda: self.approvals.record_credential_use(
+                owner=self.actor(body), recorded_by=str((body.get("identity") or {}).get("bot_id", "")),
+                item_ref=body.get("item_ref"), item_kind=body.get("item_kind"), host=body.get("host"),
+                field=body.get("field"), item_tail=body.get("item_tail"), item_owner=body.get("item_owner"),
+                approval_ref=body.get("approval_ref"), session_ref=body.get("session_ref")),
             "/v1/approvals/consume": lambda: self.approvals.consume(
                 workspace_id=ws, tool_name=body["tool_name"], tool_input=body.get("tool_input"),
                 session_ref=body.get("session_ref", ""), task_id=body.get("task_id")),
@@ -220,7 +232,7 @@ class WorkbenchApp:
         return build_status(self.tasks, self.dashboard_actor, generated_at=self.clock(), host_seen_at=self.host_seen_at)
 
     def check_dashboard(self, header: str | None) -> str | None:
-        """'owner' (owner token: write forms), 'viewer' (dashboard password: read-only) or None."""
+        """'owner', 'viewer', 'requester:<principal_id>', or None."""
         if not self.dashboard_actor or not header or not header.startswith("Basic "):
             return None
         try:
@@ -229,10 +241,16 @@ class WorkbenchApp:
             return None
         if self.owner_actor and hmac.compare_digest(password, self.owner_token):
             return "owner"
-        return "viewer" if hmac.compare_digest(password, self.dashboard_token) else None
+        if hmac.compare_digest(password, self.dashboard_token):
+            return "viewer"
+        for pid, tok in self.requester_tokens.items():
+            if hmac.compare_digest(password, tok):
+                return f"requester:{pid}"
+        return None
 
     COMPANION_ROUTES = frozenset({"/v1/tools/list_tasks", "/v1/tools/get_task", "/v1/tools/change_tasks",
-                                  "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval"})
+                                  "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval",
+                                  "/v1/tools/record_credential_use"})
 
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
@@ -264,6 +282,36 @@ class WorkbenchApp:
         from .storage import connect
         action = form.get("action")
         ws = self.owner_actor.workspace_id
+        if action == "device_register":
+            from .devices import enroll
+            selected = [k[7:] for k in form if k.startswith("enable.")] if form.get("choose") == "yes" else None
+            enroll(self.db, self.owner_actor, json.loads(form.get("request", "")), label=form.get("label"),
+                   selected=selected, adopt_legacy=form.get("adopt") == "yes")
+            return "设备注册成功，可下载配置"
+        if action == "device_revoke":
+            from .devices import revoke
+            revoke(self.db, self.owner_actor, form.get("device"), form.get("client"))
+            return "已停用，任务历史已保留"
+        if action == "device_wake_test":
+            target_exec = (form.get("executor_id") or "").strip()
+            with closing(connect(self.db)) as conn:
+                enrolled = dict(executors.roster(conn, ws))
+            if target_exec not in enrolled:
+                raise InvalidOperation("请选择一位已启用的 Agent", field="executor_id")
+            nonce = form.get("nonce", "")
+            ref = f"owner-web:{nonce}"
+            base = {"evidence_type": "explicit_user", "source_ref": ref}
+            ops = [
+                {"op": "create_task", "ref": "t", "title": f"自动唤醒自检 · {enrolled[target_exec]}",
+                 "goal": "验证 Always-On Wake Runner 能自动认领并汇报结单。",
+                 "next_action": "调用 list_agents() 确认本机在线状态，随后调用 report_progress(..., final=True) 汇报自检通过。",
+                 "state": "READY", "priority": 2, **base, "reason": "主人在 Agent 指挥中心发起唤醒自检"},
+                {"op": "assign_responsibility", "task_id": "$t", "executor_id": target_exec,
+                 "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+                 "allowed_actions": [], **base, "reason": "唤醒自检派单"},
+            ]
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{nonce}", operations=ops)
+            return f"已向 {enrolled[target_exec]} 发送唤醒自检任务，稍后将自动执行"
         if action == "approval":
             approve_raw = form.get("approve")
             if approve_raw not in ("0", "1"):
@@ -304,6 +352,21 @@ class WorkbenchApp:
                 raise InvalidOperation(f"delivery is already {row['status']}")
             self.delivery.settle(workspace_id=ws, delivery_id=delivery_id, status=status, provider_message_id=receipt)
             return "已核实发出" if status == "sent" else "已标记失败"
+        if action == "retract_source":
+            # Telegram does not tell a bot about deletions in ordinary chats: the owner says it here.
+            inbox_id = (form.get("inbox_id") or "").strip()
+            with closing(connect(self.db)) as conn:
+                msg = conn.execute("SELECT platform, bot_id, chat_id, message_id FROM inbox_messages "
+                                   "WHERE workspace_id=? AND id=?", (ws, inbox_id)).fetchone()
+            if msg is None:
+                raise NotFound("source message not found")
+            ref = f"owner-web:{form.get('nonce', '')}"
+            res = record_retract(self.db, workspace_id=ws, platform=msg["platform"], bot_id=msg["bot_id"],
+                                 update_id=ref, chat_id=msg["chat_id"], message_id=msg["message_id"],
+                                 raw_source_ref=ref, clock=self.clock)
+            if not res.get("accepted"):
+                raise InvalidOperation(res.get("reason") or "could not retract")
+            return "这条消息已作废，关联任务已记下" if not res.get("duplicate") else "这条消息之前已作废"
         if action == "human_apply":
             from .owner_ui import apply_human_request_ops
             hid = (form.get("human_action_id") or "").strip()
@@ -329,8 +392,9 @@ class WorkbenchApp:
         with closing(connect(self.db)) as conn:
             row = conn.execute("SELECT timezone FROM workspaces WHERE id=?", (ws,)).fetchone()
             people = dict(assignable(conn, ws))
+            enrolled = dict(executors.roster(conn, ws))
         ops, message = operations(form, ZoneInfo(row["timezone"] if row else "Asia/Shanghai"),
-                                  people, owner_id=self.owner_actor.principal_id)
+                                  people, owner_id=self.owner_actor.principal_id, executors=enrolled)
         self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{form.get('nonce', '')}", operations=ops)
         return message
 
@@ -351,7 +415,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
     from contextlib import closing
     from .owner_ui import assignable, csrf_value, notice, quick_add_form, task_panel
     from .storage import connect
-    pages = {"/calendar", "/timeline", "/projects", "/schedules", "/life"}
+    pages = {"/calendar", "/timeline", "/projects", "/schedules", "/life", "/devices", "/devices/config", "/devices/client.zip"}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "WorkBench/1"
@@ -384,16 +448,52 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 return
             # Query values only narrow a view; `views` checks them against the dashboard owner's scope.
             q = {k: v[0] for k, v in parse_qs(query).items() if v and v[0]}
+            if who.startswith("requester:"):
+                req_pid = who.split(":", 1)[1]
+                if route not in ("/", "/dashboard", "/calendar", "/timeline") and not route.startswith("/task/"):
+                    return self._send(403, {"code": "FORBIDDEN"})
+                req_actor = ActorContext(app.dashboard_actor.workspace_id, req_pid, "requester", "requester")
+                from .requester_ui import render_requester_dashboard, requester_csrf
+                now = app.clock()
+                req_csrf = requester_csrf(app.requester_tokens[req_pid])
+                try:
+                    if route == "/calendar":
+                        page = render_calendar(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"))
+                    elif route == "/timeline":
+                        page = render_timeline(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"))
+                    elif route.startswith("/task/"):
+                        page = render_requester_dashboard(app.tasks, req_actor, app.db, now,
+                                                          selected=route[len("/task/"):], csrf=req_csrf, notice=notice(q))
+                    else:
+                        page = render_requester_dashboard(app.tasks, req_actor, app.db, now,
+                                                          csrf=req_csrf, notice=notice(q))
+                except WorkbenchError as exc:
+                    return self._send(404 if exc.code in ("NOT_FOUND", "FORBIDDEN") else 400, {"code": exc.code})
+                return self._send(200, page.encode("utf-8"), "text/html")
             actor, now = app.dashboard_actor, app.clock()
             narrow = {"project": q.get("project"), "requester": q.get("requester")}
             search = q.get("q", "")
             owner = who == "owner"
             csrf = csrf_value(app.owner_token) if owner else ""
             try:
-                quick, people, recent, proj_list, team, all_members = "", [], [], [], [], []
+                if route in ("/devices", "/devices/config", "/devices/client.zip"):
+                    if not owner:
+                        return self._send(403, {"code": "FORBIDDEN"})
+                    if route == "/devices/config":
+                        from .devices import manifest
+                        return self._send(200, manifest(app.db, app.owner_actor, q.get("device")))
+                    if route == "/devices/client.zip":
+                        from .device_ui import client_kit
+                        return self._send(200, client_kit(), "application/zip")
+                    from .device_ui import render
+                    page = render(app.db, app.owner_actor, now, csrf, notice(q))
+                    return self._send(200, page.encode("utf-8"), "text/html")
+                quick, people, recent, proj_list, team, all_members, enrolled, heartbeats = "", [], [], [], [], [], [], {}
                 if owner and (route.startswith("/task/") or route in ("/", "/dashboard")):
                     with closing(connect(app.db)) as conn:
                         people = assignable(conn, actor.workspace_id)
+                        enrolled = executors.roster(conn, actor.workspace_id)
+                        heartbeats = executors.heartbeats_map(conn, actor.workspace_id, now)
                         recent = [r[0] for r in conn.execute(
                             """SELECT holder_name FROM dependencies WHERE workspace_id=? AND holder_name IS NOT NULL
                                GROUP BY holder_name ORDER BY MAX(created_at) DESC LIMIT 12""", (actor.workspace_id,))]
@@ -410,12 +510,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             (actor.workspace_id,))]
                     filter_qs = urlencode({k: v for k, v in (("q", search.strip()), ("project", narrow["project"])) if v})
                     back_path = (route if route.startswith("/task/") else "/") + (f"?{filter_qs}" if filter_qs else "")
-                    quick = quick_add_form(csrf, back=back_path, people=people, recent=recent, projects=proj_list)
+                    quick = quick_add_form(csrf, back=back_path, people=people, recent=recent, projects=proj_list,
+                                           executors=enrolled, heartbeats=heartbeats)
                 if route.startswith("/task/"):
                     page = render_task(app.tasks, actor, app.db, route[len("/task/"):], now,
                                        owner_panel=(lambda t, slot, tz: task_panel(csrf, dict(
-                                           t, people=people, recent=recent, projects=proj_list, team=team,
-                                           all_members=all_members, owner_id=actor.principal_id), slot, tz))
+                                           t, people=people, recent=recent, projects=proj_list, team=team, executors=enrolled,
+                                           heartbeats=heartbeats, all_members=all_members, owner_id=actor.principal_id), slot, tz))
                                        if owner else None,
                                        notice=notice(q) if owner else "", owner_html=quick, owner_csrf=csrf,
                                        search=search, project=narrow["project"])
@@ -446,7 +547,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if app.check_dashboard(self.headers.get("Authorization")) != "owner":
                 return self._send(401 if not app.owner_actor else 403, {"code": "UNAUTHORIZED"})
             origin = self.headers.get("Origin")
-            if origin and origin != "null" and urlparse(origin).netloc != self.headers.get("Host"):
+            # Same host, any port: the fnOS gateway forwards Host without the :8001 the browser's Origin carries.
+            # The csrf value below is what proves the form came from this page.
+            hosts = {urlparse("//" + h).hostname for h in (self.headers.get("Host"), self.headers.get("X-Forwarded-Host")) if h}
+            if origin and origin != "null" and urlparse(origin).hostname not in hosts:
                 return self._send(403, {"code": "CROSS_ORIGIN"})
             length = int(self.headers.get("Content-Length") or 0)
             if length > 20_000:
@@ -471,15 +575,61 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _requester_post(self):
+            """POST /requester/ops: scoped requester form (create request, note, reply), 303 back."""
+            who = app.check_dashboard(self.headers.get("Authorization"))
+            if not who or not who.startswith("requester:"):
+                return self._send(401 if not who else 403, {"code": "UNAUTHORIZED"})
+            req_pid = who.split(":", 1)[1]
+            origin = self.headers.get("Origin")
+            hosts = {urlparse("//" + h).hostname for h in (self.headers.get("Host"), self.headers.get("X-Forwarded-Host")) if h}
+            if origin and origin != "null" and urlparse(origin).hostname not in hosts:
+                return self._send(403, {"code": "CROSS_ORIGIN"})
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 20_000:
+                return self._send(413, {"code": "TOO_LARGE"})
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items() if v}
+            from .requester_ui import requester_csrf, run_requester_form
+            if not hmac.compare_digest(form.get("csrf", ""), requester_csrf(app.requester_tokens[req_pid])):
+                return self._send(403, {"code": "CSRF"})
+            back = form.get("back", "/")
+            if not back.startswith("/") or back.startswith("//"):
+                back = "/"
+            req_actor = ActorContext(app.dashboard_actor.workspace_id, req_pid, "requester", "requester")
+            try:
+                result = "ok=" + quote(run_requester_form(app, req_actor, form))
+            except WorkbenchError as exc:
+                result = "err=" + quote(str(exc)[:300])
+            except (ValueError, TypeError, KeyError) as exc:
+                result = "err=" + quote(str(exc)[:200])
+            parsed = urlparse(back)
+            clean_qs = [(k, v) for k, v in parse_qsl(parsed.query) if k not in ("ok", "err")]
+            qs = urlencode(clean_qs) + ("&" if clean_qs else "") + result
+            self.send_response(303)
+            self.send_header("Location", f"{parsed.path or '/'}?{qs}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             if self.path.split("?")[0] == "/owner/ops":
                 return self._owner_post()
+            if self.path.split("?")[0] == "/requester/ops":
+                return self._requester_post()
             if not host_api:
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             auth = self.headers.get("Authorization")
-            host = app.check_host(auth)
+            executor_route = self.path in (
+                "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
+                "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
+                "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
+                "/v1/executor/submit_deliverable",
+            )
+            executor = executors.resolve(app.db, auth) if executor_route else None
+            if executor_route and executor is None:
+                return self._send(401, {"code": "UNAUTHORIZED"})
+            host = not executor_route and app.check_host(auth)
             # Nothing is read from a caller holding neither token; a companion is checked against the body below.
-            if not host and not (app.companion_token and auth and hmac.compare_digest(auth, f"Bearer {app.companion_token}")):
+            if not executor and not host and not (app.companion_token and auth and hmac.compare_digest(auth, f"Bearer {app.companion_token}")):
                 return self._send(401, {"code": "UNAUTHORIZED"})
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -488,6 +638,56 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise InvalidOperation("body must be a JSON object")
+                if executor:
+                    action = self.path.rsplit("/", 1)[1]
+                    if action == "inbox":
+                        result = executors.inbox(app.db, executor)
+                    elif action == "roster":
+                        result = executors.roster_details(app.db, executor, now=app.clock())
+                    elif action == "heartbeat":
+                        result = executors.record_heartbeat(app.db, executor, body, now=app.clock())
+                    else:
+                        key = body.get("idempotency_key")
+                        if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:
+                            raise InvalidOperation("idempotency_key is required (maximum 180 characters)")
+                        if action in ("claim", "report"):
+                            op = {"op": "executor_receipt", "assignment_id": body.get("assignment_id"), "action": action,
+                                  "evidence_type": "system" if action == "claim" else "reported_third_party"}
+                            if action == "report":
+                                op.update(text=body.get("text"), final=body.get("final", False))
+                        elif action == "checkpoint":
+                            op = {"op": "executor_checkpoint", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "next_action", "completed_steps",
+                                                          "unverified", "blockers", "artifact_refs", "repo_ref") if k in body}}
+                        elif action == "handoff":
+                            op = {"op": "executor_handoff", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "to_executor_id", "next_action",
+                                                          "completed_steps", "unverified", "blockers",
+                                                          "artifact_refs", "repo_ref", "reason") if k in body}}
+                        elif action == "delegate":
+                            op = {"op": "executor_delegate", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("title", "goal", "next_action", "to_executor_id",
+                                                          "parent_assignment_id", "project_id", "priority",
+                                                          "completed_steps", "unverified", "blockers",
+                                                          "artifact_refs", "repo_ref", "reason") if k in body}}
+                        elif action == "ask_human":
+                            op = {"op": "executor_ask_human", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "question", "title", "details",
+                                                          "request_kind", "target", "urgency", "due_at",
+                                                          "next_action", "completed_steps", "unverified",
+                                                          "blockers", "artifact_refs", "repo_ref") if k in body}}
+                        elif action == "request_approval":
+                            op = {"op": "executor_request_approval", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "summary", "tool_name", "action_details",
+                                                          "expires_hours", "next_action", "completed_steps",
+                                                          "unverified", "blockers", "artifact_refs", "repo_ref") if k in body}}
+                        elif action == "submit_deliverable":
+                            op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
+                                                          "deliverable_id") if k in body}}
+                        result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
+                                                 operations=[op])[0]
+                    return self._send(200, {"ok": True, "result": result})
                 if not host and not app.check_companion(auth, self.path, body):
                     return self._send(403, {"code": "FORBIDDEN"})
                 return self._send(200, {"ok": True, "result": app.handle(self.path, body)})

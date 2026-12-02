@@ -1,0 +1,212 @@
+"""End-to-end tests for readable timeline/progress, executor handoff/delegate/roster, and Requester Portal."""
+import base64
+import json
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from pathlib import Path
+from urllib.parse import urlencode
+
+from workdesk import executors, views
+from workdesk.contracts import ActorContext
+from workdesk.http_api import WorkbenchApp, make_handler
+from workdesk.profiles import DelegationProfileAdmin
+from workdesk.requester_ui import requester_csrf
+from workdesk.storage import migrate, write_transaction
+from http.server import ThreadingHTTPServer
+
+
+class SemanticHandoffAndRequesterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "wb.sqlite")
+        migrate(self.db)
+        self.now = "2026-12-02T12:00:00Z"
+        with write_transaction(self.db) as c:
+            c.execute("INSERT INTO principals VALUES('owner','主人','human',1,?)", (self.now,))
+            c.execute("INSERT INTO principals VALUES('gao','高老师','human',1,?)", (self.now,))
+            c.execute("INSERT INTO workspaces VALUES('work','工作','owner','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
+            c.execute("INSERT INTO memberships VALUES('work','gao','requester',1)")
+        self.owner = ActorContext("work", "owner", "owner", "owner")
+        DelegationProfileAdmin(self.db).publish(
+            owner=self.owner, work_class=executors.REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised", allowed_actions=[])
+        self.tok_a = "A" * 40
+        self.tok_b = "B" * 40
+        executors.register(self.db, "work", "codex", "Codex", self.tok_a)
+        executors.register(self.db, "work", "agy", "Antigravity (agy)", self.tok_b)
+        self.owner_tok = "owner-secret-token-12345"
+        self.dash_tok = "viewer-secret-token-12345"
+        self.gao_tok = "gao-requester-secret-token-99999"
+        self.app = WorkbenchApp(
+            self.db, host_token="host-secret-token-1234567890",
+            dashboard_token=self.dash_tok, dashboard_workspace="work", dashboard_principal="owner",
+            owner_token=self.owner_tok, requester_tokens={"gao": self.gao_tok},
+            clock=lambda: self.now,
+        )
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def _req(self, method, path, *, headers=None, body=None):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = dict(resp.getheaders())
+        conn.close()
+        return resp.status, hdrs, data
+
+    def _exec(self, token, action, payload=None):
+        status, _, data = self._req(
+            "POST", f"/v1/executor/{action}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            body=json.dumps(payload or {}).encode(),
+        )
+        return status, json.loads(data.decode())
+
+    def _basic(self, user, pwd):
+        return "Basic " + base64.b64encode(f"{user}:{pwd}".encode()).decode()
+
+    def test_executor_roster_delegate_checkpoint_handoff_and_timeline(self):
+        # 1. Roster shows both agents
+        st, body = self._exec(self.tok_a, "roster")
+        self.assertEqual(st, 200)
+        ids = {a["principal_id"] for a in body["result"]["agents"]}
+        self.assertEqual(ids, {"codex", "agy"})
+
+        # 2. Codex delegates a new task to agy
+        st, body = self._exec(self.tok_a, "delegate", {
+            "idempotency_key": "del-1",
+            "title": "修复前端时间线显示",
+            "goal": "把进展摘要展示出来",
+            "to_executor_id": "agy",
+            "next_action": "修改 views.py 和 dashboard.py",
+            "completed_steps": ["已定位原因"],
+            "reason": "由 Codex 派发给 agy",
+        })
+        self.assertEqual(st, 200)
+        task_id = body["result"]["task_id"]
+        agy_assign = body["result"]["assignment_id"]
+
+        # 3. agy sees task in inbox WITH latest_checkpoint
+        st, inbox = self._exec(self.tok_b, "inbox")
+        self.assertEqual(st, 200)
+        job = next(j for j in inbox["result"]["assignments"] if j["assignment_id"] == agy_assign)
+        self.assertEqual(job["task_id"], task_id)
+        self.assertIsNotNone(job["latest_checkpoint"])
+        self.assertEqual(job["latest_checkpoint"]["next_action"], "修改 views.py 和 dashboard.py")
+
+        # 4. agy claims, reports twice at different minutes, saves checkpoint, then hands off back to codex
+        st, _ = self._exec(self.tok_b, "claim", {"idempotency_key": "c1", "assignment_id": agy_assign})
+        self.assertEqual(st, 200)
+        st, _ = self._exec(self.tok_b, "report", {
+            "idempotency_key": "r1", "assignment_id": agy_assign,
+            "text": "【Agent-WorkBench】会话 abc12345\n主题：修复时间线\n完成步骤（1）：更新 views.py",
+        })
+        self.assertEqual(st, 200)
+        self.now = "2026-12-02T12:05:00Z"
+        st, _ = self._exec(self.tok_b, "report", {
+            "idempotency_key": "r2", "assignment_id": agy_assign,
+            "text": "【Agent-WorkBench】会话 abc12345\n主题：修复时间线\n检查通过（1）：unittest",
+        })
+        self.assertEqual(st, 200)
+        st, chk = self._exec(self.tok_b, "checkpoint", {
+            "idempotency_key": "chk1", "assignment_id": agy_assign,
+            "next_action": "请 Codex 做代码复核",
+            "completed_steps": ["修改 views.py", "跑通单元测试"],
+            "unverified": ["容器重建验证"],
+        })
+        self.assertEqual(st, 200)
+        self.now = "2026-12-02T12:08:00Z"
+        st, hoff = self._exec(self.tok_b, "handoff", {
+            "idempotency_key": "h1", "assignment_id": agy_assign,
+            "to_executor_id": "codex",
+            "next_action": "复核并合并提交",
+            "completed_steps": ["已完成开发与测试"],
+            "reason": "开发完成，交接给 Codex 验收",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(hoff["result"]["to_executor_id"], "codex")
+
+        # 5. Codex now sees the handed-off task in its inbox with updated checkpoint; agy inbox is empty
+        st, agy_inbox = self._exec(self.tok_b, "inbox")
+        self.assertEqual(agy_inbox["result"]["assignments"], [])
+        st, codex_inbox = self._exec(self.tok_a, "inbox")
+        self.assertEqual(len(codex_inbox["result"]["assignments"]), 1)
+        self.assertEqual(codex_inbox["result"]["assignments"][0]["latest_checkpoint"]["next_action"], "复核并合并提交")
+
+        # 6. Timeline renders summaries instead of "进展 → 进展" chain
+        st, _, html = self._req("GET", "/timeline?range=today", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertEqual(st, 200)
+        text = html.decode("utf-8")
+        self.assertIn("【Agent-WorkBench】会话 abc12345", text)
+        self.assertNotIn("进展 → 进展", text)
+        self.assertIn("交接：Antigravity (agy) → Codex", text)
+
+    def test_requester_portal_isolation_and_dispatch(self):
+        # Owner creates a private task (gao must never see it)
+        priv = self.app.tasks.apply(actor=self.owner, idempotency_key="priv-1", operations=[{
+            "op": "create_task", "title": "主人私密财务任务", "state": "DOING",
+            "evidence_type": "explicit_user", "source_ref": "owner:test",
+        }])[0]["task_id"]
+
+        gao_auth = self._basic("gao", self.gao_tok)
+        # Gao cannot open owner-only pages
+        for forbidden in ("/devices", "/projects", "/schedules", "/life"):
+            st, _, _ = self._req("GET", forbidden, headers={"Authorization": gao_auth})
+            self.assertEqual(st, 403, f"expected 403 on {forbidden}")
+        # Gao cannot read owner's private task
+        st, _, _ = self._req("GET", f"/task/{priv}", headers={"Authorization": gao_auth})
+        self.assertEqual(st, 404)
+
+        # Gao opens portal and creates a request via POST /requester/ops
+        st, _, body = self._req("GET", "/", headers={"Authorization": gao_auth})
+        self.assertEqual(st, 200)
+        html = body.decode("utf-8")
+        self.assertIn("协作工作台", html)
+        self.assertNotIn("主人私密财务任务", html)
+        self.assertNotIn("设备与 Agent", html)
+
+        csrf = requester_csrf(self.gao_tok)
+        form = urlencode({
+            "csrf": csrf, "nonce": "n1", "back": "/", "action": "create_request",
+            "title": "请帮我核对本月合同条款", "goal": "重点看第三章付款周期", "official_due": "2026-12-10",
+        }).encode()
+        st, hdrs, _ = self._req("POST", "/requester/ops", headers={
+            "Authorization": gao_auth, "Content-Type": "application/x-www-form-urlencoded",
+            "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}",
+        }, body=form)
+        self.assertEqual(st, 303)
+
+        # Verify task exists for gao AND owner, plus wake_event + outbox notice
+        st, _, body2 = self._req("GET", "/", headers={"Authorization": gao_auth})
+        self.assertIn("请帮我核对本月合同条款", body2.decode("utf-8"))
+        st, _, owner_html = self._req("GET", "/", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertIn("请帮我核对本月合同条款", owner_html.decode("utf-8"))
+
+        # Gao posts a follow-up note on her task
+        ov = self.app.tasks.overview(actor=ActorContext("work", "gao", "requester", "requester"), limit=10)
+        req_tid = ov["tasks"][0]["id"]
+        note_form = urlencode({
+            "csrf": csrf, "nonce": "n2", "back": f"/task/{req_tid}",
+            "action": "requester_note", "task_id": req_tid, "text": "补充：已上传扫描件到网盘",
+        }).encode()
+        st, _, _ = self._req("POST", "/requester/ops", headers={
+            "Authorization": gao_auth, "Content-Type": "application/x-www-form-urlencoded",
+            "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}",
+        }, body=note_form)
+        self.assertEqual(st, 303)
+        st, _, detail = self._req("GET", f"/task/{req_tid}", headers={"Authorization": gao_auth})
+        self.assertIn("补充：已上传扫描件到网盘", detail.decode("utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,220 @@
+"""Scoped stdio MCP server for Codex, Claude Code, and Antigravity (agy) with peer handoff & delegation."""
+import argparse
+import os
+from datetime import datetime, timezone
+from uuid import UUID
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # MCP Python SDK 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer
+
+from bridge import AGENTS, database, digest, http_call, principals, settings, state_dir
+
+
+def server(agent):
+    if agent not in principals(settings()):
+        raise ValueError("unknown client")
+    mcp = MCPServer("workbench-dev", instructions=(
+        "This WorkBench identity belongs to " + AGENTS.get(agent, agent) + ". "
+        "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
+        "and accept_assignment to bind your session. At meaningful milestones, blockers or verifications, call "
+        "report_progress with a concise, human-readable summary in the user's language (what changed, why, verification, next step). "
+        "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
+        "call ask_human or request_approval — this pauses the task cleanly and automatically wakes you once the human responds. "
+        "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
+        "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
+        "then handoff_task or delegate_task. Only pass final=True on an explicitly assigned business task after verification."))
+
+    def native_session(value):
+        key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
+        raw = value or (os.environ.get(key) if key else None)
+        return str(UUID(raw)) if raw else ""
+
+    @mcp.tool()
+    def my_assignments() -> list[dict]:
+        """List WorkBench tasks assigned or handed off to this coding client, with latest_checkpoint context."""
+        return http_call(settings(), agent, "inbox", {})["assignments"]
+
+    @mcp.tool()
+    def list_agents() -> list[dict]:
+        """List all active Agent executors registered in WorkBench (across devices) available for handoff or delegation."""
+        return http_call(settings(), agent, "roster", {})["agents"]
+
+    @mcp.tool()
+    def accept_assignment(assignment_id: str, session_id: str = "") -> dict:
+        """Accept an assigned task. Bind this native session UUID to route subsequent automatic progress to the task."""
+        session = native_session(session_id)
+        config = settings()
+        jobs = http_call(config, agent, "inbox", {})["assignments"]
+        job = next((j for j in jobs if j["assignment_id"] == assignment_id), None)
+        if not job:
+            raise ValueError("assignment is not in this client's inbox")
+        if job["status"] == "pending":
+            http_call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id})
+        if session:
+            with database(state_dir() / "outbox.sqlite") as db:
+                db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, assignment_id))
+        return {"task_id": job["task_id"], "assignment_id": assignment_id, "session_bound": bool(session),
+                "latest_checkpoint": job.get("latest_checkpoint")}
+
+    @mcp.tool()
+    def report_progress(checkpoint_id: str, summary: str, next_step: str = "", blocker: str = "",
+                        assignment_id: str = "", session_id: str = "", final: bool = False) -> dict:
+        """Queue a human-readable development milestone, blocker or verification result. Reuse checkpoint_id when retrying.
+        Without assignment_id use the linked session or this client's progress card. final requires an explicit task."""
+        if not checkpoint_id.strip() or len(checkpoint_id) > 160 or not summary.strip() or max(map(len, (summary, next_step, blocker))) > 2000:
+            raise ValueError("provide a checkpoint ID (1–160) and a short progress summary (up to 2000 characters per field)")
+        config = settings()
+        session = native_session(session_id)
+        with database(state_dir() / "outbox.sqlite") as db:
+            link = db.execute("SELECT assignment FROM links WHERE agent=? AND session=?", (agent, session)).fetchone()
+            dest = assignment_id or (link[0] if link else config["assignments"][agent])
+            if final and (not assignment_id or dest == config["assignments"][agent]):
+                raise ValueError("final requires an explicitly assigned business task")
+            uid = digest("checkpoint", agent, dest, session, checkpoint_id)
+            details = [summary.strip()]
+            if blocker.strip():
+                details.append("阻塞：" + blocker.strip())
+            if next_step.strip():
+                details.append("下一步：" + next_step.strip())
+            payload = "\n".join(details)
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT body,final,sent FROM outbox WHERE id=?", (uid,)).fetchone()
+            if old:
+                if old["body"].split("\n", 1)[-1] != payload or bool(old["final"]) != final:
+                    raise ValueError("checkpoint_id already used for different content")
+                return {"state": "delivered" if old["sent"] else "queued", "checkpoint_id": checkpoint_id}
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body,final) VALUES(?,?,?,?,?,?)",
+                       (uid, agent, session, dest, "来源时间 " + stamp + "\n" + payload, int(final)))
+        return {"state": "queued", "checkpoint_id": checkpoint_id}
+
+    @mcp.tool()
+    def save_checkpoint(assignment_id: str, next_action: str, completed_steps: list[str] | None = None,
+                        unverified: list[str] | None = None, blockers: list[str] | None = None,
+                        repo_ref: str = "", checkpoint_id: str = "") -> dict:
+        """Persist a structured work checkpoint (next_action, completed_steps, unverified, blockers) for cross-session resume."""
+        config = settings()
+        key = checkpoint_id.strip() or digest("save-chk", agent, assignment_id, next_action, completed_steps or [], unverified or [])[:32]
+        return http_call(config, agent, "checkpoint", {
+            "idempotency_key": "chk-" + key,
+            "assignment_id": assignment_id,
+            "next_action": next_action,
+            "completed_steps": completed_steps or [],
+            "unverified": unverified or [],
+            "blockers": blockers or [],
+            "repo_ref": repo_ref or None,
+        })
+
+    @mcp.tool()
+    def handoff_task(assignment_id: str, to_executor_id: str, next_action: str,
+                     completed_steps: list[str] | None = None, unverified: list[str] | None = None,
+                     blockers: list[str] | None = None, reason: str = "", repo_ref: str = "",
+                     handoff_id: str = "") -> dict:
+        """Hand off an assigned business task to another active Agent (from list_agents), leaving a structured checkpoint."""
+        config = settings()
+        key = handoff_id.strip() or digest("handoff", agent, assignment_id, to_executor_id, next_action)[:32]
+        return http_call(config, agent, "handoff", {
+            "idempotency_key": "hoff-" + key,
+            "assignment_id": assignment_id,
+            "to_executor_id": to_executor_id,
+            "next_action": next_action,
+            "completed_steps": completed_steps or [],
+            "unverified": unverified or [],
+            "blockers": blockers or [],
+            "reason": reason,
+            "repo_ref": repo_ref or None,
+        })
+
+    @mcp.tool()
+    def delegate_task(title: str, to_executor_id: str, next_action: str, goal: str = "",
+                      parent_assignment_id: str = "", priority: int = 2,
+                      completed_steps: list[str] | None = None, reason: str = "",
+                      delegation_id: str = "") -> dict:
+        """Create and assign a new task (or sub-task) to another active Agent (from list_agents)."""
+        config = settings()
+        key = delegation_id.strip() or digest("delegate", agent, title, to_executor_id, next_action, parent_assignment_id)[:32]
+        payload = {
+            "idempotency_key": "del-" + key,
+            "title": title,
+            "to_executor_id": to_executor_id,
+            "next_action": next_action,
+            "goal": goal,
+            "priority": priority,
+            "completed_steps": completed_steps or [],
+            "reason": reason,
+        }
+        if parent_assignment_id:
+            payload["parent_assignment_id"] = parent_assignment_id
+        return http_call(config, agent, "delegate", payload)
+
+    @mcp.tool()
+    def ask_human(assignment_id: str, question: str, details: str = "", request_kind: str = "decision",
+                  target: str = "owner", urgency: str = "notify", next_action: str = "",
+                  completed_steps: list[str] | None = None, unverified: list[str] | None = None,
+                  repo_ref: str = "", request_id: str = "") -> dict:
+        """Pause this assignment and ask a human (owner or task requester) for input/decision.
+        Saves a checkpoint, moves the task to WAITING, notifies the human, and auto-wakes you once answered."""
+        config = settings()
+        key = request_id.strip() or digest("ask-human", agent, assignment_id, question, details)[:32]
+        return http_call(config, agent, "ask_human", {
+            "idempotency_key": "ask-" + key,
+            "assignment_id": assignment_id,
+            "question": question,
+            "details": details,
+            "request_kind": request_kind,
+            "target": target,
+            "urgency": urgency,
+            "next_action": next_action,
+            "completed_steps": completed_steps or [],
+            "unverified": unverified or [],
+            "repo_ref": repo_ref or None,
+        })
+
+    @mcp.tool()
+    def request_approval(assignment_id: str, summary: str, tool_name: str = "agent_action",
+                         action_details: str = "", expires_hours: int = 24, next_action: str = "",
+                         completed_steps: list[str] | None = None, unverified: list[str] | None = None,
+                         repo_ref: str = "", request_id: str = "") -> dict:
+        """Pause this assignment to request explicit owner approval for a high-risk action (e.g. deploy, delete, external send).
+        Notifies the owner on Telegram/WorkBench and automatically wakes you once approved or denied."""
+        config = settings()
+        key = request_id.strip() or digest("req-apr", agent, assignment_id, tool_name, summary)[:32]
+        return http_call(config, agent, "request_approval", {
+            "idempotency_key": "apr-" + key,
+            "assignment_id": assignment_id,
+            "summary": summary,
+            "tool_name": tool_name,
+            "action_details": action_details or summary,
+            "expires_hours": expires_hours,
+            "next_action": next_action,
+            "completed_steps": completed_steps or [],
+            "unverified": unverified or [],
+            "repo_ref": repo_ref or None,
+        })
+
+    @mcp.tool()
+    def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
+                           deliverable_id: str = "", submit_id: str = "") -> dict:
+        """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for owner/requester review."""
+        config = settings()
+        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id)[:32]
+        payload = {
+            "idempotency_key": "dlv-" + key,
+            "assignment_id": assignment_id,
+            "title": title,
+            "artifact_ref": artifact_ref,
+            "summary": summary,
+        }
+        if deliverable_id.strip():
+            payload["deliverable_id"] = deliverable_id.strip()
+        return http_call(config, agent, "submit_deliverable", payload)
+
+    return mcp
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("agent")
+    server(parser.parse_args().agent).run(transport="stdio")

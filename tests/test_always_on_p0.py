@@ -1,0 +1,310 @@
+"""End-to-end tests for P0 Always-On upgrades:
+1. Deferred approval & ask_human auto-resume (owner + requester)
+2. Multi-machine heartbeat, repo awareness & Agent Command Center UI
+3. Deliverables submission, acceptance, and auto-rework wake loop
+"""
+import base64
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlencode
+
+from workdesk import executors
+from workdesk.contracts import ActorContext
+from workdesk.http_api import WorkbenchApp, make_handler
+from workdesk.owner_ui import csrf_value
+from workdesk.profiles import DelegationProfileAdmin
+from workdesk.requester_ui import requester_csrf
+from workdesk.storage import migrate, write_transaction
+
+
+class AlwaysOnP0Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "wb.sqlite")
+        migrate(self.db)
+        self.now = "2026-12-03T01:00:00Z"
+        with write_transaction(self.db) as c:
+            c.execute("INSERT INTO principals VALUES('owner','主人','human',1,?)", (self.now,))
+            c.execute("INSERT INTO principals VALUES('gao','高老师','human',1,?)", (self.now,))
+            c.execute("INSERT INTO workspaces VALUES('work','工作','owner','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
+            c.execute("INSERT INTO memberships VALUES('work','gao','requester',1)")
+        self.owner = ActorContext("work", "owner", "owner", "owner")
+        DelegationProfileAdmin(self.db).publish(
+            owner=self.owner, work_class=executors.REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised", allowed_actions=[])
+        self.tok_agy = "A" * 40
+        self.tok_codex = "B" * 40
+        executors.register(self.db, "work", "agy", "Antigravity (agy)", self.tok_agy)
+        executors.register(self.db, "work", "codex", "Codex", self.tok_codex)
+        self.owner_tok = "owner-secret-token-12345"
+        self.dash_tok = "viewer-secret-token-12345"
+        self.gao_tok = "gao-requester-secret-token-99999"
+        self.app = WorkbenchApp(
+            self.db, host_token="host-secret-token-1234567890",
+            dashboard_token=self.dash_tok, dashboard_workspace="work", dashboard_principal="owner",
+            owner_token=self.owner_tok, requester_tokens={"gao": self.gao_tok},
+            clock=lambda: self.now,
+        )
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def _req(self, method, path, *, headers=None, body=None):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = dict(resp.getheaders())
+        conn.close()
+        return resp.status, hdrs, data
+
+    def _exec(self, token, action, payload=None):
+        status, _, data = self._req(
+            "POST", f"/v1/executor/{action}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            body=json.dumps(payload or {}).encode(),
+        )
+        return status, json.loads(data.decode())
+
+    def _basic(self, user, pwd):
+        return "Basic " + base64.b64encode(f"{user}:{pwd}".encode()).decode()
+
+    def _owner_post(self, fields):
+        form = urlencode({"csrf": csrf_value(self.owner_tok), **fields}).encode()
+        return self._req("POST", "/owner/ops", headers={
+            "Authorization": self._basic("owner", self.owner_tok),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Host": f"127.0.0.1:{self.port}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }, body=form)
+
+    def _gao_post(self, fields):
+        form = urlencode({"csrf": requester_csrf(self.gao_tok), **fields}).encode()
+        return self._req("POST", "/requester/ops", headers={
+            "Authorization": self._basic("gao", self.gao_tok),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Host": f"127.0.0.1:{self.port}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }, body=form)
+
+    def _assign_task_to_agy(self, title="测试任务", requester_id=None):
+        ops = [
+            {"op": "create_task", "ref": "t", "title": title, "state": "READY",
+             "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "test",
+             **({"requester_id": requester_id} if requester_id else {})},
+            {"op": "assign_responsibility", "task_id": "$t", "executor_id": "agy",
+             "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+             "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "assign"},
+        ]
+        res = self.app.tasks.apply(actor=self.owner, idempotency_key=f"mk-{title}", operations=ops)
+        return res[0]["task_id"], res[1]["wake_event_id"]
+
+    def test_deferred_approval_and_auto_resume(self):
+        tid, aid = self._assign_task_to_agy("部署生产容器")
+        st, _ = self._exec(self.tok_agy, "claim", {"idempotency_key": "c1", "assignment_id": aid})
+        self.assertEqual(st, 200)
+
+        # Agent requests approval -> pauses run
+        st, body = self._exec(self.tok_agy, "request_approval", {
+            "idempotency_key": "apr1",
+            "assignment_id": aid,
+            "summary": "重建 workbench 生产容器",
+            "tool_name": "docker_deploy",
+            "completed_steps": ["单元测试全部通过"],
+        })
+        self.assertEqual(st, 200)
+        apr_id = body["result"]["approval_id"]
+        self.assertEqual(body["result"]["status"], "deferred")
+
+        # Assignment left agy's active inbox while waiting for human approval
+        st, inbox = self._exec(self.tok_agy, "inbox")
+        self.assertEqual(inbox["result"]["assignments"], [])
+
+        # Owner dashboard & task page render the pending approval with auto-wake tag
+        st, _, html = self._req("GET", f"/task/{tid}", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertEqual(st, 200)
+        text = html.decode("utf-8")
+        self.assertIn("重建 workbench 生产容器", text)
+        self.assertIn("自动唤醒 Agent", text)
+
+        # Owner approves via web form
+        st, hdrs, _ = self._owner_post({"nonce": "n-apr", "back": f"/task/{tid}", "action": "approval",
+                                        "approval_id": apr_id, "approve": "1"})
+        self.assertEqual(st, 303)
+
+        # Agent immediately gets a workbench.resume wake assignment with resume_context!
+        st, inbox2 = self._exec(self.tok_agy, "inbox")
+        self.assertEqual(len(inbox2["result"]["assignments"]), 1)
+        job = inbox2["result"]["assignments"][0]
+        self.assertEqual(job["origin"], "workbench.resume")
+        self.assertEqual(job["state"], "READY")
+        self.assertEqual(job["resume_context"]["latest_approval"]["status"], "approved")
+
+    def test_ask_human_requester_and_auto_resume(self):
+        tid, aid = self._assign_task_to_agy("核对高老师合同条款", requester_id="gao")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "c2", "assignment_id": aid})
+
+        # Agent asks requester (gao) for clarification
+        st, body = self._exec(self.tok_agy, "ask_human", {
+            "idempotency_key": "ask1",
+            "assignment_id": aid,
+            "question": "付款周期按自然日还是工作日？",
+            "details": "合同第三章未写明计日口径",
+            "target": "requester",
+            "request_kind": "decision",
+        })
+        self.assertEqual(st, 200)
+        hid = body["result"]["human_action_id"]
+
+        # Gao sees the pending question in her Requester Portal!
+        st, _, html = self._req("GET", "/", headers={"Authorization": self._basic("gao", self.gao_tok)})
+        self.assertEqual(st, 200)
+        self.assertIn("付款周期按自然日还是工作日", html.decode("utf-8"))
+
+        # Gao answers via /requester/ops
+        st, _, _ = self._gao_post({"nonce": "g-rep1", "back": "/", "action": "respond_human_action",
+                                   "human_action_id": hid, "reply": "按工作日计算，15个工作日内付款"})
+        self.assertEqual(st, 303)
+
+        # Agent automatically wakes with Gao's exact reply in resume_context!
+        st, inbox = self._exec(self.tok_agy, "inbox")
+        self.assertEqual(len(inbox["result"]["assignments"]), 1)
+        job = inbox["result"]["assignments"][0]
+        self.assertEqual(job["origin"], "workbench.resume")
+        self.assertEqual(job["resume_context"]["latest_human_response"]["response"]["reply"],
+                         "按工作日计算，15个工作日内付款")
+
+    def test_heartbeat_repo_awareness_and_command_center_ui(self):
+        st, hb = self._exec(self.tok_agy, "heartbeat", {
+            "status": "idle",
+            "wake_enabled": True,
+            "hostname": "JSCSR",
+            "repos": [
+                {"name": "Agent-WorkBench", "branch": "feat/p0", "dirty": True},
+                {"name": "MR-Mem", "branch": "main", "dirty": False},
+            ],
+            "capabilities": {"mode": "accept-edits", "recent_run": {"status": "completed", "summary": "OK"}},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(hb["result"]["repo_count"], 2)
+
+        # Roster exposes online status, wake_enabled, and repos
+        st, roster = self._exec(self.tok_codex, "roster")
+        self.assertEqual(st, 200)
+        agy = next(a for a in roster["result"]["agents"] if a["principal_id"] == "agy")
+        self.assertTrue(agy["online"])
+        self.assertTrue(agy["wake_enabled"])
+        self.assertEqual([r["name"] for r in agy["repos"]], ["Agent-WorkBench", "MR-Mem"])
+
+        # Command Center (/devices) renders KPIs, online badge, repo pills, and wake test button
+        st, _, html = self._req("GET", "/devices", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertEqual(st, 200)
+        txt = html.decode("utf-8")
+        self.assertIn("Agent 指挥中心", txt)
+        self.assertIn("自动唤醒已开", txt)
+        self.assertIn("Agent-WorkBench · feat/p0*", txt)
+
+        # Owner homepage executor select shows live online badge
+        st, _, home = self._req("GET", "/", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertIn("●在线·自动唤醒", home.decode("utf-8"))
+
+        # One-click wake self-test from /devices creates an assignment in agy's inbox
+        st, _, _ = self._owner_post({"nonce": "wt1", "back": "/devices", "action": "device_wake_test", "executor_id": "agy"})
+        self.assertEqual(st, 303)
+        st, inbox = self._exec(self.tok_agy, "inbox")
+        self.assertTrue(any("自动唤醒自检" in j["title"] for j in inbox["result"]["assignments"]))
+
+    def test_deliverable_submit_rework_resubmit_and_accept_loop(self):
+        tid, aid = self._assign_task_to_agy("整理合同对比报告", requester_id="gao")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "c3", "assignment_id": aid})
+
+        # Agent submits deliverable v1
+        st, dlv = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "d1",
+            "assignment_id": aid,
+            "title": "合同第三章对比报告",
+            "artifact_ref": "https://nas.local/reports/contract-v1.md",
+            "summary": "已完成初稿",
+        })
+        self.assertEqual(st, 200)
+        did = dlv["result"]["deliverable_id"]
+        self.assertEqual(dlv["result"]["revision"], 1)
+
+        # Agent marks initial run final -> owner receives Telegram outbox notice
+        st, _ = self._exec(self.tok_agy, "report", {
+            "idempotency_key": "rep-f1", "assignment_id": aid,
+            "text": "已提交 v1 交付物待验收", "final": True,
+        })
+        self.assertEqual(st, 200)
+        with closing(sqlite3.connect(self.db)) as c:
+            outbox_count = c.execute("SELECT COUNT(*) FROM delivery_outbox WHERE task_id=?", (tid,)).fetchone()[0]
+        self.assertGreaterEqual(outbox_count, 2)  # deliverable_submitted + executor_final
+
+        # Gao sees deliverable on her portal and requests rework!
+        st, _, gao_html = self._req("GET", f"/task/{tid}", headers={"Authorization": self._basic("gao", self.gao_tok)})
+        self.assertIn("合同第三章对比报告", gao_html.decode("utf-8"))
+        st, _, _ = self._gao_post({"nonce": "g-rev1", "back": f"/task/{tid}", "action": "review_deliverable",
+                                   "deliverable_id": did, "decision": "REVIEW_REQUIRED",
+                                   "reason": "请补充违约金比例对照"})
+        self.assertEqual(st, 303)
+
+        # Agent automatically wakes with rework feedback and deliverable_id in resume_context!
+        st, inbox = self._exec(self.tok_agy, "inbox")
+        self.assertEqual(len(inbox["result"]["assignments"]), 1)
+        aid2 = inbox["result"]["assignments"][0]["assignment_id"]
+        self.assertEqual(inbox["result"]["assignments"][0]["origin"], "workbench.resume")
+        self.assertIn("违约金比例对照", inbox["result"]["assignments"][0]["resume_context"]["latest_rework"]["reason"])
+
+        # Agent claims resumed job and resubmits v2 of same deliverable
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "c4", "assignment_id": aid2})
+        st, dlv2 = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "d2",
+            "assignment_id": aid2,
+            "deliverable_id": did,
+            "title": "合同第三章对比报告（含违约金）",
+            "artifact_ref": "https://nas.local/reports/contract-v2.md",
+            "summary": "已补充违约金比例对照",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(dlv2["result"]["revision"], 2)
+
+        # Owner accepts and closes task in one click
+        tver = self.app.tasks.read(actor=self.owner, task_id=tid)["task"]["version"]
+        st, _, _ = self._owner_post({
+            "nonce": "o-acc1", "back": f"/task/{tid}", "action": "deliverable_review",
+            "deliverable_id": did, "task_id": tid, "version": str(tver), "accept_done": "1",
+        })
+        self.assertEqual(st, 303)
+        final_view = self.app.tasks.read(actor=self.owner, task_id=tid)
+        self.assertEqual(final_view["task"]["state"], "DONE")
+        self.assertEqual(final_view["deliverables"][0]["status"], "ACCEPTED")
+
+        # Owner can also trigger rework_task on a completed task -> reopens to READY and wakes Agent
+        st, _, _ = self._owner_post({
+            "nonce": "o-rwk1", "back": f"/task/{tid}", "action": "rework_task",
+            "task_id": tid, "version": str(final_view["task"]["version"]),
+            "feedback": "再补充一份英文摘要",
+        })
+        self.assertEqual(st, 303)
+        reopened = self.app.tasks.read(actor=self.owner, task_id=tid)
+        self.assertEqual(reopened["task"]["state"], "READY")
+        st, inbox3 = self._exec(self.tok_agy, "inbox")
+        self.assertEqual(len(inbox3["result"]["assignments"]), 1)
+        self.assertEqual(inbox3["result"]["assignments"][0]["origin"], "workbench.resume")
+
+
+if __name__ == "__main__":
+    unittest.main()

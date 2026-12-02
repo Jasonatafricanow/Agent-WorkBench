@@ -21,9 +21,9 @@ from .storage import connect
 from .owner_ui import (
     FORM_CSS, FREQ_LABELS, PROJECT_STATE_LABELS, REMINDER_KIND_LABELS, WATCH_KIND_LABELS,
     adopt_soft_due_button, approval_buttons, cancel_reminder_button, commitment_buttons,
-    human_action_form, project_create_form, project_edit_form, reconcile_unknown_form,
-    resolve_dep_button, schedule_create_form, schedule_toggle_button, today_focus_button,
-    watch_cancel_button, watch_create_form,
+    deliverable_review_form, human_action_form, project_create_form, project_edit_form, reconcile_unknown_form,
+    resolve_dep_button, retract_source_button, rework_task_form, schedule_create_form, schedule_toggle_button,
+    today_focus_button, watch_cancel_button, watch_create_form,
 )
 from .panel_base import PB_CSS, hub
 from .task_service import SqliteTaskService
@@ -98,6 +98,20 @@ ol.thread li.ev:before{content:"";position:absolute;left:-21px;top:5px;width:10p
 ol.thread li.ev.w:before{border-color:var(--warn)}ol.thread li.ev.ok:before{border-color:var(--ok)}
 ol.thread li.ev.now:before{background:var(--warn);border-color:var(--warn)}
 ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font-weight:500}
+.pre{white-space:pre-wrap;word-break:break-word;margin:0}
+.pcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
+.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:6px 0}
+.review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
+.dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
+.cmd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}
+.stat-card{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:10px 14px}
+.stat-card .k{font-size:12px;color:var(--muted)}.stat-card .v{font:600 22px var(--pb-mono);margin-top:2px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle;background:var(--muted)}
+.dot.on{background:var(--ok)}.dot.busy{background:var(--accent)}.dot.off{background:var(--muted);opacity:.5}
+.repo-pills{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.repo-pill{display:inline-block;font:12px var(--pb-mono);padding:2px 8px;border-radius:10px;background:var(--bg);border:1px solid var(--line);color:var(--ink)}
+.repo-pill.dirty{border-color:var(--warn)}
 .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px}
 .slots .slot{display:block;border:1px solid var(--line);border-radius:var(--pb-r);padding:8px 10px;color:inherit}
 .slots .slot b{display:block;font-size:12px;color:var(--accent)}.slots .slot.none{color:var(--muted)}
@@ -125,11 +139,16 @@ KIND_LABELS = {
     "focus_set": "放入焦点", "focus_cleared": "移出焦点", "dependency_added": "开始等待", "dependency_resolved": "等待解除",
     "reminder_set": "设提醒", "reminder_cancelled": "取消提醒", "source_linked": "关联消息", "source_edited": "原消息被编辑",
     "source_retracted": "原消息已撤回", "human_action_requested": "请人处理", "human_action_responded": "人已回复",
-    "responsibility_changed": "委托变化", "official_due_set": "官方截止", "commitment_recorded": "记下承诺",
+    "responsibility_changed": "委托变化", "executor_accepted": "已接单", "official_due_set": "官方截止", "commitment_recorded": "记下承诺",
     "commitment_updated": "承诺变化", "deliverable_registered": "登记交付物", "deliverable_submitted": "交付",
     "deliverable_acknowledged": "对方已收到", "deliverable_accepted": "交付已验收", "deliverable_rejected": "交付被退回",
     "deliverable_review_required": "交付需修改", "checkpoint_saved": "工作书签", "watch_added": "外部监控",
     "watch_cancelled": "取消监控", "external_change": "外部变化", "requester_note": "请求方备注", "handoff": "交接",
+    "approval_requested": "申请审批", "approval_decided": "审批结论", "rework_requested": "退回返工",
+}
+DLV_STATUS_LABELS = {
+    "DRAFT": ("草稿", ""), "SUBMITTED": ("待验收", "warn"), "ACKNOWLEDGED": ("已收到", "do"),
+    "REVIEW_REQUIRED": ("待返工", "bad"), "ACCEPTED": ("已验收", "ok"), "REJECTED": ("已退回", "bad"),
 }
 STATE_LABELS = {"INBOX": "新进", "READY": "可做", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
                 "DONE": "完成", "CANCELLED": "取消"}
@@ -217,14 +236,20 @@ def _list(items, render, empty="（无）") -> str:
     return "<ul>" + "".join(f"<li>{render(i)}</li>" for i in items) + "</ul>"
 
 
+REQ_NAV = (("work", "/", "我的派单"), ("calendar", "/calendar", "日历"), ("timeline", "/timeline", "时间线"))
+
+
 def _page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *, sub: str = "", owner: bool = False,
-          wide: bool = False) -> str:
-    tabs = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'>{label}</a>" for key, href, label in NAV)
+          requester: bool = False, wide: bool = False) -> str:
+    entries = REQ_NAV if requester else ((*NAV, ("devices", "/devices", "设备与 Agent")) if owner else NAV)
+    tabs = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'>{label}</a>" for key, href, label in entries)
     stamp = _local(now, tz, "%Y-%m-%d %H:%M")
+    mode = "协作端" if requester else ("主人模式" if owner else "只读视图")
+    bar = "" if requester else hub('workbench')
     return (f"<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
-            f"<style>{PB_CSS}{CSS}{FORM_CSS if owner else ''}</style></head><body>{hub('workbench')}<main{' class=wide' if wide else ''}><h1>{e(title)}</h1>"
-            f"<div class=sub>{'主人模式' if owner else '只读视图'} · {stamp}{' · ' + sub if sub else ''}</div><nav>{tabs}</nav>{body}</main></body></html>")
+            f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}<main{' class=wide' if wide else ''}><h1>{e(title)}</h1>"
+            f"<div class=sub>{mode} · {stamp}{' · ' + sub if sub else ''}</div><nav>{tabs}</nav>{body}</main></body></html>")
 
 
 def _pills(base: str, current: str, options, extra: dict) -> str:
@@ -237,6 +262,8 @@ def _pills(base: str, current: str, options, extra: dict) -> str:
 
 def _filters(base: str, actor, database, current: dict, extra: dict) -> str:
     """Plain GET form; the values only narrow the caller's own view (checked again in `views`)."""
+    if actor.role == "requester":
+        return ""
     with closing(connect(database)) as conn:
         projects = conn.execute("SELECT id, title FROM projects WHERE workspace_id=? ORDER BY title",
                                 (actor.workspace_id,)).fetchall()
@@ -445,18 +472,37 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     def approval_item(a):
         exp = f" · 到期 {_local(a['expires_at'], tz)}" if a["expires_at"] else ""
         tlink = f" · <a href='/task/{e(a['task_id'])}'>查看任务</a>" if a.get("task_id") else ""
+        who_req = f" · 申请方 {e(names.get(a.get('requested_by'), a.get('requested_by')))}" if a.get("requested_by") else ""
+        auto_tag = " <span class='chip do'>⚡ 审批后自动唤醒 Agent</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
         act = approval_buttons(owner_csrf, a["id"], back=back) if owner_csrf else ""
-        return f"{e(a['request_summary'])}<div class=meta>/approve {e(a['id'])}{exp}{tlink}</div>{act}"
+        return f"<b>{e(a['request_summary'])}</b>{auto_tag}<div class=meta>{e(a.get('tool_name') or 'action')}{who_req}{exp}{tlink}</div>{act}"
 
     def human_item(h):
         due = f" · 截止 {_local(h['due_at'], tz)}" if h["due_at"] else ""
         tlink = f" · <a href='/task/{e(h['task_id'])}'>查看任务</a>" if h.get("task_id") else ""
         detail, can_apply, needs_delay = _human_detail(h, names)
+        try:
+            rj = json.loads(h.get("request_json") or "{}")
+        except ValueError:
+            rj = {}
+        auto_tag = " <span class='chip do'>⚡ 回复后自动唤醒 Agent</span>" if rj.get("resume_executor_id") else ""
         meta = task_meta.get(h.get("task_id") or "")
         act = (human_action_form(owner_csrf, h["id"], back=back, can_apply=can_apply,
                                  task_version=meta["version"] if meta else None, needs_delay_kind=needs_delay)
                if owner_csrf else "")
-        return f"{e(h['title'])}<div class=meta>{e(h['request_kind'])} · {e(h['urgency'])}{due}{tlink}</div>{detail}{act}"
+        return f"<b>{e(h['title'])}</b>{auto_tag}<div class=meta>{e(h['request_kind'])} · {e(h['urgency'])}{due}{tlink}</div>{detail}{act}"
+
+    def deliverable_item(d):
+        lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
+        ref_str = d.get("artifact_ref") or ""
+        ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
+                    if ref_str.startswith(("http://", "https://")) else e(ref_str))
+        meta = task_meta.get(d["task_id"])
+        act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back)
+               if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
+        return (f"<a href='/task/{e(d['task_id'])}'><b>{e(d['title'])}</b></a> "
+                f"<span class='chip {cls}'>{e(lbl)}</span> <span class=meta>v{d['revision']}</span>"
+                f"{f'<div class=meta>{ref_html}</div>' if ref_html else ''}{act}")
 
     def unknown_item(u):
         tlink = f" · <a href='/task/{e(u['task_id'])}'>查看任务</a>" if u.get("task_id") else ""
@@ -495,7 +541,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         ("结果不明、需要核对", ov["unknown_outcomes"], unknown_item),
         ("需要我处理", ov["my_human_actions"], human_item),
         ("承诺", ov["commitments_open"], commitment_item),
-        ("交付物", ov["deliverables_pending"], lambda d: f"<a href='/task/{e(d['task_id'])}'>{e(d['title'])}</a><div class=meta>{e(d['status'])} · 第 {d['revision']} 版</div>"),
+        ("交付物", ov["deliverables_pending"], deliverable_item),
         ("即将催促 / 提醒", ov["upcoming_followups"], followup_item),
         ("停滞与反复延期", stuck, lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>"),
         ("排期过载的日子", [d for d in load["days"] if d["overloaded"]],
@@ -514,15 +560,44 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
             f"<h3 class=sub-h>最近三天的变化</h3>{changes}")
 
 
+# The xiyue-* prefixes are fixed source ids written by the household assistant's gateway; the label uses
+# whatever the household calls that assistant (panel_base.assistant_name), not a name in the code.
 SOURCE_WORDS = (("tg://", "Telegram"), ("owner-web:", "网页工作台"), ("claude-code:", "Claude Code"),
-                ("xiyue-automation:", "溪月定时任务"), ("xiyue_todo", "溪月旧待办"))
+                ("xiyue-automation:", "{assistant}定时任务"), ("xiyue_todo", "{assistant}旧待办"))
 
 
 def _source_word(ref: str | None) -> str:
+    from .panel_base import assistant_name
     for prefix, word in SOURCE_WORDS:
+        word = word.replace("{assistant}", assistant_name())
         if ref and ref.startswith(prefix):
             return word
     return ""
+
+
+def _split_progress_blocks(raw: str) -> list[str]:
+    """Split concatenated progress logs into newest-first readable entries."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    if "\n\n" in text:
+        blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    else:
+        # Legacy single-newline blocks start with "<project> · 会话 ..." or "来源时间 ..." or "【"
+        blocks, cur = [], []
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            starts_new = (" · 会话 " in s or s.startswith("【") or (s.startswith("来源时间 ") and cur and not (" · 会话 " in cur[-1] or cur[-1].startswith("【"))))
+            if starts_new and cur:
+                blocks.append("\n".join(cur))
+                cur = [s]
+            else:
+                cur.append(s)
+        if cur:
+            blocks.append("\n".join(cur))
+    return list(reversed(blocks))
 
 
 def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watches: list[dict] = (),
@@ -545,9 +620,17 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                 f"<div class=meta>{_local(since, tz)} 开始等{' · 工作 bot 上线后会自动提醒对方' if holder else ''}</div></div></div>")
     facts = [("下一步", t["next_action"]), ("目标", t["goal"]), ("计划开始", _local(t.get("planned_start_at"), tz)),
              ("期望完成", _local(t["soft_due_at"], tz)),
-             ("官方截止", t.get("official_due_local") or _local(t["official_due_at"], tz)), ("已做", t["done_summary"]),
+             ("官方截止", t.get("official_due_local") or _local(t["official_due_at"], tz)),
              ("优先级", t.get("priority"))]
     facts_html = "".join(f"<div><dt>{k}</dt><dd>{e(v)}</dd></div>" for k, v in facts if v not in (None, ""))
+    done_html = ""
+    if (t.get("done_summary") or "").strip():
+        blocks = _split_progress_blocks(t["done_summary"])
+        recent_blocks = "".join(f"<div class=pcard>{e(b)}</div>" for b in blocks[:3])
+        older_blocks = (f"<details class=fold-list><summary>展开更早的 {len(blocks) - 3} 条记录</summary>"
+                        + "".join(f"<div class=pcard>{e(b)}</div>" for b in blocks[3:25]) + "</details>"
+                        if len(blocks) > 3 else "")
+        done_html = f"<h3 class=sub-h>最新进展摘要</h3>{recent_blocks}{older_blocks}"
 
     deps_html = ""
     if open_deps:
@@ -560,12 +643,39 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                     f"<div class=meta>{e(d['kind'])}{' · ' + e(who_d) if who_d else ''} · {_local(d['created_at'], tz)}</div>{act}")
         deps_html = f"<h3 class=sub-h>等待与依赖</h3>{_list(open_deps, dep_row)}"
 
+    pending_aprs = [a for a in (view.get("approvals") or []) if a.get("status") == "pending"]
+    pending_hums = [h for h in (view.get("human_actions") or [])
+                    if h.get("status") in ("pending", "in_progress") and h.get("assignee_principal_id") == actor.principal_id]
+    hitl_html = ""
+    if pending_aprs:
+        def _apr_row(a):
+            who_r = names.get(a.get("requested_by"), a.get("requested_by") or "")
+            auto_t = " <span class='chip do'>⚡ 决定后自动唤醒 Agent</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
+            act = approval_buttons(owner_csrf, a["id"], back=back) if owner_csrf else ""
+            return f"<b>{e(a['request_summary'])}</b>{auto_t}<div class=meta>申请方 {e(who_r)} · {e(a.get('tool_name') or 'action')}</div>{act}"
+        hitl_html += f"<section class=alert><h3>🔐 待你审批</h3>{_list(pending_aprs, _apr_row)}</section>"
+    if pending_hums:
+        def _hum_row(h):
+            detail, can_apply, needs_delay = _human_detail(h, names)
+            try:
+                rj = json.loads(h.get("request_json") or "{}")
+            except ValueError:
+                rj = {}
+            auto_t = " <span class='chip do'>⚡ 回复后自动唤醒 Agent</span>" if rj.get("resume_executor_id") else ""
+            act = (human_action_form(owner_csrf, h["id"], back=back, can_apply=can_apply,
+                                     task_version=t["version"], needs_delay_kind=needs_delay)
+                   if owner_csrf else "")
+            return f"<b>{e(h['title'])}</b>{auto_t}<div class=meta>{e(h['request_kind'])} · {e(h['urgency'])}</div>{detail}{act}"
+        hitl_html += f"<section class=alert><h3>💬 需要你回复/确认</h3>{_list(pending_hums, _hum_row)}</section>"
+
     resp = view.get("responsibility")
     resp_html = ""
     if resp:
         r_status = {"active": "生效中", "paused": "已暂停", "revoked": "已撤回"}.get(resp["status"], resp["status"])
         resp_html = (f"<h3 class=sub-h>委托状态</h3><div class=meta>执行：{e(names.get(resp['current_executor_id'], resp['current_executor_id']))} · "
                      f"类别 {e(resp['work_class'])} · 级别 {e(resp['autonomy_level'])} · {e(r_status)}（v{resp['profile_version']}）</div>")
+        if owner_csrf and resp["status"] == "active" and resp.get("autonomy_level") != "human_executes" and t["state"] != "CANCELLED":
+            resp_html += rework_task_form(owner_csrf, t["id"], t["version"], back=back)
 
     reminders = view.get("reminders") or []
     rem_html = ""
@@ -593,9 +703,16 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
     deliverables = view.get("deliverables") or []
     dlv_html = ""
     if deliverables:
-        dlv_row = lambda d: (f"{e(d['title'])} · <span class=meta>{e(d['artifact_ref'])}</span>"
-                             f"<div class=meta>{e(d['status'])} · 第 {d['revision']} 版</div>")
-        dlv_html = f"<h3 class=sub-h>交付物</h3>{_list(deliverables, dlv_row)}"
+        def dlv_row(d):
+            lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
+            ref_str = d.get("artifact_ref") or ""
+            ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
+                        if ref_str.startswith(("http://", "https://")) else e(ref_str))
+            act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back)
+                   if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
+            return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
+                    f"<span class=meta>v{d['revision']}</span><div class=meta>{ref_html}</div>{act}</div>")
+        dlv_html = f"<h3 class=sub-h>交付物</h3>{''.join(dlv_row(d) for d in deliverables)}"
 
     watch_html = ""
     if watches:
@@ -618,30 +735,55 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
             att_list = "".join(
                 f"<div class=meta>📎 {e(a['kind'])}{' · ' + e(a['file_name']) if a.get('file_name') else ''}"
                 f" ({e(a['file_ref'])})</div>" for a in atts)
+            act = (retract_source_button(owner_csrf, s["id"], back=back)
+                   if owner_csrf and not s.get("retracted_at") else "")
             return (f"{badge}{e(s['relation'])} · {e(sender)} · <span class=meta>{e(s['raw_source_ref'])}</span>"
-                    f"<div class=meta>{_local(s['received_at'], tz)}{rev}</div>{att_list}")
+                    f"<div class=meta>{_local(s['received_at'], tz)}{rev}</div>{att_list}{act}")
         src_html = f"<h3 class=sub-h>关联消息与附件</h3>{_list(sources, src_row)}"
 
     steps = []
-    for ev in view["events"]:
+    for ev in reversed(view["events"]):
         cls = " w" if ev["kind"] in ("dependency_added", "human_action_requested") else ""
-        cls = " ok" if ev["kind"] in ("dependency_resolved", "human_action_responded", "deliverable_accepted") else cls
+        cls = " ok" if ev["kind"] in ("dependency_resolved", "human_action_responded", "deliverable_accepted", "handoff") else cls
         src = _source_word(ev.get("source_ref"))
+        after = {}
+        if ev.get("after_json"):
+            try:
+                after = json.loads(ev["after_json"])
+            except ValueError:
+                after = {}
+        detail = ""
+        if ev["kind"] == "progress" and isinstance(after.get("progress"), str) and after["progress"].strip():
+            detail = f"<div class=pcard>{e(after['progress'].strip())}</div>"
+        elif ev["kind"] == "handoff" and (after.get("from") or after.get("to")):
+            f_name = names.get(after.get("from"), after.get("from") or "")
+            t_name = names.get(after.get("to"), after.get("to") or "")
+            detail = f"<div class=meta>{e(f_name)} → {e(t_name)}</div>"
         steps.append(f"<li class='ev{cls}'><div class=when>{_local(ev['occurred_at'], tz)} · "
                      f"{e(names.get(ev['actor_id'], ev['actor_id']))}{' · ' + src if src else ''}</div>"
                      f"<div class=what>{KIND_LABELS.get(ev['kind'], e(ev['kind']))}"
-                     f"{'：' + e(ev['reason']) if ev['reason'] else ''}</div></li>")
+                     f"{'：' + e(ev['reason']) if ev['reason'] else ''}</div>{detail}</li>")
     if t["state"] == "WAITING" and open_deps:
-        steps.append("<li class='ev now'><div class=when>现在</div><div class=what>还没有回音</div></li>")
+        steps.insert(0, "<li class='ev now'><div class=when>现在</div><div class=what>还没有回音</div></li>")
+    thread_html = f"<ol class=thread>{''.join(steps[:15])}</ol>"
+    if len(steps) > 15:
+        thread_html += (f"<details class=fold-list><summary>展开更早的 {len(steps) - 15} 条事件</summary>"
+                        f"<ol class=thread>{''.join(steps[15:80])}</ol></details>")
     chk = view.get("latest_checkpoint")
-    bookmark = (f"<h3 class=sub-h>工作书签</h3><p>{e(chk['next_action'])}</p><div class=meta>已完成 "
-                f"{e(', '.join(json.loads(chk['completed_steps_json'])))} · 未核实 {e(', '.join(json.loads(chk['unverified_json'])))}</div>"
-                if chk else "")
+    bookmark = ""
+    if chk:
+        c_done = ", ".join(json.loads(chk["completed_steps_json"] or "[]")) or "无"
+        c_unv = ", ".join(json.loads(chk["unverified_json"] or "[]")) or "无"
+        c_blk = ", ".join(json.loads(chk["blockers_json"] or "[]")) or ""
+        c_repo = f" · 仓库 {e(chk['repo_ref'])}" if chk.get("repo_ref") else ""
+        blk_line = f"<div class='meta warn'>阻塞：{e(c_blk)}</div>" if c_blk else ""
+        bookmark = (f"<h3 class=sub-h>工作书签</h3><div class=pcard><b>下一步：</b>{e(chk['next_action'])}"
+                    f"<div class=meta>已完成：{e(c_done)} · 待验证：{e(c_unv)}{c_repo}</div>{blk_line}</div>")
     return (f"<div class=head><div><h2>{e(t['title'])}</h2><div class=who>{who_html}</div></div>"
-            f"<div class=chips>{focus}<span class='chip {chip}'>{e(state)}</span></div></div>{wait}"
-            f"{'<dl class=facts>' + facts_html + '</dl>' if facts_html else ''}"
-            f"{deps_html}{resp_html}{rem_html}{com_html}{dlv_html}{watch_html}{src_html}"
-            f"<h3 class=sub-h>经过</h3><ol class=thread>{''.join(steps)}</ol>{bookmark}{panel}")
+            f"<div class=chips>{focus}<span class='chip {chip}'>{e(state)}</span></div></div>{wait}{hitl_html}"
+            f"{'<dl class=facts>' + facts_html + '</dl>' if facts_html else ''}{done_html}"
+            f"{dlv_html}{resp_html}{deps_html}{rem_html}{com_html}{watch_html}{src_html}"
+            f"{bookmark}<h3 class=sub-h>经过</h3>{thread_html}{panel}")
 
 
 def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str = "", selected: str | None = None,
@@ -677,7 +819,8 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
         need_ids = ({s["task_id"] for s in load.get("suggestions", [])}
                     | {r["task_id"] for r in ov["upcoming_followups"]}
                     | {c["task_id"] for c in ov["commitments_open"] if c.get("task_id")}
-                    | {h["task_id"] for h in ov["my_human_actions"] if h.get("task_id")})
+                    | {h["task_id"] for h in ov["my_human_actions"] if h.get("task_id")}
+                    | {d["task_id"] for d in ov["deliverables_pending"] if d.get("task_id")})
         tmeta = _task_meta(database, actor.workspace_id, need_ids)
         right = _today_pane(ov, recent, stagnation(database, actor=actor, now=now),
                             load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url)
@@ -751,7 +894,9 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
                     f"{_list(by_day.get(key, []), item, empty='空')}</section>")
         day += timedelta(days=1)
     body = head + form + (f"<div class=grid>{''.join(rows)}</div>" if rows else '<p class="empty">这段时间没有期限和提醒</p>')
-    return _page("日历", "calendar", body, now, tz, sub="官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议", owner=owner)
+    is_req = actor.role == "requester"
+    cal_sub = "只显示你发起的派单截止与待你回复项" if is_req else "官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议"
+    return _page("日历", "calendar", body, now, tz, sub=cal_sub, owner=owner, requester=is_req)
 
 
 # ------------------------------------------------------------------------------- Timeline
@@ -767,28 +912,53 @@ def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = 
                   {"project": project, "requester": requester})
     form = _filters("/timeline", actor, database, {"project": project, "requester": requester}, {"range": range_kind})
     body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class="empty">这段时间没有记录</p>')
-    return _page("时间线", "timeline", body, now, tz, sub="一个任务一条线，同一天同一次操作合成一步", owner=owner)
+    is_req = actor.role == "requester"
+    return _page("时间线", "timeline", body, now, tz, sub="一个任务一条线", owner=owner, requester=is_req)
 
 
-def _stage_label(stage: dict) -> str:
+def _stage_label(stage: dict, names=None) -> str:
     if stage.get("type") == "agent_run":
         return f"Agent 执行 {e(stage.get('kind'))} · {e(stage.get('status'))}"
     label = KIND_LABELS.get(stage["kind"], e(stage["kind"]))
     if stage.get("to_state"):
         return f"{label}：{STATE_LABELS.get(stage['to_state'], e(stage['to_state']))}"
+    if stage.get("kind") == "handoff" and (stage.get("from_actor") or stage.get("to_actor")):
+        f_who = (names or {}).get(stage.get("from_actor"), stage.get("from_actor") or "")
+        t_who = (names or {}).get(stage.get("to_actor"), stage.get("to_actor") or "")
+        return f"{label}：{e(f_who)} → {e(t_who)}"
     return label
+
+
+def _compact_stages(stages: list[dict], names=None) -> str:
+    labels = [_stage_label(x, names) for x in stages]
+    out = []
+    for lbl in labels:
+        if out and out[-1][0] == lbl:
+            out[-1][1] += 1
+        else:
+            out.append([lbl, 1])
+    return " → ".join(f"{lbl} × {cnt}" if cnt > 1 else lbl for lbl, cnt in out)
 
 
 def _line_card(line: dict, tz, names) -> str:
     def step(s):
-        stages = " → ".join(_stage_label(x) for x in s["stages"])
+        stages = _compact_stages(s["stages"], names)
         reasons = "；".join(e(r) for r in s["reasons"])
         who = names.get(s["actor_id"], s["actor_id"]) if s["actor_id"] != "agent-run" else "Agent"
-        src = f" · 来源 {e(s['source_ref'])}" if s.get("source_ref") else ""
+        src = f" · 来源 {e(s['source_ref'])}" if s.get("source_ref") and not str(s["source_ref"]).startswith("wake-") else ""
+        sums = "".join(f"<div class=tl-sum>{e(m)}</div>" for m in (s.get("summaries") or [])[:3])
+        if len(s.get("summaries") or []) > 3:
+            sums += f"<div class=meta>另有 {len(s['summaries']) - 3} 条进展（点进任务查看详情）</div>"
         return (f"<li class=step><span class=when>{_local(s['at'], tz, '%H:%M')}</span>{stages}"
-                f"<div class=meta>{e(who)}{' · ' + reasons if reasons else ''}{src}</div></li>")
-    days = "".join(f"<li class=day><b>{e(d['date'][5:])}</b><ul>{''.join(step(s) for s in d['steps'])}</ul></li>"
-                   for d in line["days"])
+                f"{sums}<div class=meta>{e(who)}{' · ' + reasons if reasons else ''}{src}</div></li>")
+    def render_day(d):
+        day_steps = list(reversed(d["steps"]))
+        shown = "".join(step(s) for s in day_steps[:8])
+        if len(day_steps) > 8:
+            shown += (f"<li class=step><details class=fold-list><summary>展开当天更早的 {len(day_steps) - 8} 步</summary>"
+                      f"<ul>{''.join(step(s) for s in day_steps[8:40])}</ul></details></li>")
+        return f"<li class=day><b>{e(d['date'][5:])}</b><ul>{shown}</ul></li>"
+    days = "".join(render_day(d) for d in reversed(line["days"]))
     first, last = _local(line["first_at"], tz, "%m-%d"), _local(line["last_at"], tz, "%m-%d")
     span = first if first == last else f"{first} → {last}"
     earlier = " · 接着更早的记录" if line["earlier"] else ""

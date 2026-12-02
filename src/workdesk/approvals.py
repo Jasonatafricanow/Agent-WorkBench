@@ -100,12 +100,69 @@ class ApprovalService:
                 status = "expired"
             conn.execute("UPDATE approval_requests SET status=?, decision_source_ref=?, decided_at=? WHERE id=?",
                          (status, source_ref, now, approval_id))
-            wake_id = f"wake-{uuid.uuid4().hex}"
-            conn.execute(
-                """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
-                     host_session_ref,deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (wake_id, approver.workspace_id, row["task_id"], "workbench.approval", approval_id,
-                 "approval_decided", source_ref, None, row["host_deferred_ref"], now, now))
+            deferred_ref = row["host_deferred_ref"] or ""
+            is_exec_approval = deferred_ref.startswith("executor:") and bool(row["task_id"])
+            if is_exec_approval:
+                parts = deferred_ref.split(":")
+                dep_id = parts[3] if len(parts) >= 4 else None
+                if dep_id:
+                    conn.execute(
+                        """UPDATE dependencies SET status='resolved', resolved_source_ref=?, resolved_at=?
+                           WHERE workspace_id=? AND id=? AND task_id=? AND status='open'""",
+                        (source_ref, now, approver.workspace_id, dep_id, row["task_id"]))
+                else:
+                    conn.execute(
+                        """UPDATE dependencies SET status='resolved', resolved_source_ref=?, resolved_at=?
+                           WHERE workspace_id=? AND task_id=? AND kind='permission' AND status='open'""",
+                        (source_ref, now, approver.workspace_id, row["task_id"]))
+                still_waiting = conn.execute(
+                    "SELECT 1 FROM dependencies WHERE workspace_id=? AND task_id=? AND status='open'",
+                    (approver.workspace_id, row["task_id"])).fetchone()
+                trow = conn.execute("SELECT state, version FROM tasks WHERE workspace_id=? AND id=?",
+                                    (approver.workspace_id, row["task_id"])).fetchone()
+                if trow and trow["state"] == "WAITING" and not still_waiting:
+                    conn.execute("UPDATE tasks SET state='READY', version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+                                 (now, approver.workspace_id, row["task_id"]))
+                elif trow:
+                    conn.execute("UPDATE tasks SET version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+                                 (now, approver.workspace_id, row["task_id"]))
+                label = {"approved": "已批准", "denied": "已拒绝", "expired": "已过期"}.get(status, status)
+                conn.execute(
+                    """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
+                         reason,evidence_type,source_ref,occurred_at,recorded_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f"evt-{uuid.uuid4().hex}", approver.workspace_id, row["task_id"], approver.principal_id,
+                     "approval_decided", json.dumps({"status": "pending"}, ensure_ascii=False),
+                     json.dumps({"approval_id": approval_id, "status": status, "summary": row["request_summary"]}, ensure_ascii=False),
+                     f"审批{label}：{row['request_summary']}", "explicit_user", source_ref, now, now))
+                has_exec = conn.execute(
+                    """SELECT r.current_executor_id FROM task_responsibilities r
+                       JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
+                       JOIN tasks t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
+                       WHERE r.workspace_id=? AND r.task_id=? AND r.status='active'
+                         AND r.autonomy_level!='human_executes' AND t.state NOT IN ('DONE','CANCELLED')""",
+                    (approver.workspace_id, row["task_id"])).fetchone()
+                if has_exec:
+                    conn.execute(
+                        """UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
+                           WHERE workspace_id=? AND task_id=? AND (status='pending' OR
+                             (status IN ('leased','unknown') AND host_run_ref LIKE 'executor:%'))
+                             AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume')""",
+                        (now, approver.workspace_id, row["task_id"]))
+                wake_id = f"wake-{uuid.uuid4().hex}"
+                conn.execute(
+                    """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
+                         host_session_ref,deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (wake_id, approver.workspace_id, row["task_id"],
+                     "workbench.resume" if has_exec else "workbench.approval",
+                     approval_id, "approval_decided", source_ref, None, deferred_ref, now, now))
+            else:
+                wake_id = f"wake-{uuid.uuid4().hex}"
+                conn.execute(
+                    """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
+                         host_session_ref,deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (wake_id, approver.workspace_id, row["task_id"], "workbench.approval", approval_id,
+                     "approval_decided", source_ref, None, row["host_deferred_ref"], now, now))
             return {"approval_id": approval_id, "status": status, "wake_event_id": wake_id}
 
     def consume(self, *, workspace_id: str, tool_name: str, tool_input: Any, session_ref: str,
@@ -162,6 +219,33 @@ class ApprovalService:
                 (approval_id, approver.workspace_id, system, action, subject_ref, payload_digest,
                  approver.principal_id, recorded_by, source_ref, issued_at, decided_at, now))
             return {"external_approval_id": approval_id, "duplicate": False}
+
+    def record_credential_use(self, *, owner: ActorContext, recorded_by: str, item_ref: str, item_kind: str,
+                              host: str, field: str, item_tail: str | None = None, item_owner: str | None = None,
+                              approval_ref: str | None = None, session_ref: str | None = None) -> dict:
+        """O52: audit one vault value going into a web page (never the value). Cards must cite the owner's
+        approval recorded in external_approvals; logins need none."""
+        now = self._clock()
+        if owner.role != "owner":
+            raise Forbidden("only the owner's vault uses are recorded here")
+        for name, value in (("item_ref", item_ref), ("host", host), ("field", field)):
+            if not isinstance(value, str) or not value or len(value) > 300:
+                raise InvalidOperation(f"{name} is required", field=name)
+        if item_kind not in ("card", "login", "secret"):
+            raise InvalidOperation("item_kind must be card, login or secret", field="item_kind")
+        with write_transaction(self._db) as conn:
+            if item_kind == "card":
+                if not approval_ref or not conn.execute(
+                        "SELECT 1 FROM external_approvals WHERE workspace_id=? AND id=? AND system='xiyue-vault'",
+                        (owner.workspace_id, approval_ref)).fetchone():
+                    raise EvidenceRequired("a card use must cite the owner's recorded approval")
+            use_id = f"cru-{uuid.uuid4().hex}"
+            conn.execute(
+                """INSERT INTO credential_uses(id,workspace_id,item_ref,item_kind,item_tail,item_owner,host,field,
+                     approval_ref,session_ref,recorded_by,used_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (use_id, owner.workspace_id, item_ref, item_kind, (item_tail or "")[-4:] or None, item_owner,
+                 host, field, approval_ref, session_ref, recorded_by, now))
+            return {"credential_use_id": use_id}
 
     def revoke(self, *, owner: ActorContext, approval_id: str) -> None:
         with write_transaction(self._db) as conn:

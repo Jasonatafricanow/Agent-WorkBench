@@ -1,0 +1,360 @@
+"""Incremental collector, local outbox and scoped WorkBench delivery."""
+import hashlib
+import json
+import shlex
+import sqlite3
+import subprocess
+import time
+from collections import defaultdict
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from sources import AGENTS, candidates, digest, discover_repos, find_repo_dir, git_info, parse, render
+from device_store import client_name, credential, state_dir
+
+
+def settings():
+    return json.loads((state_dir() / "settings.json").read_text(encoding="utf-8-sig"))
+
+
+def principals(config):
+    return config.get("principals", {agent: agent for agent in config.get("assignments", AGENTS)})
+
+
+@contextmanager
+def database(path):
+    with closing(sqlite3.connect(path, timeout=90)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS cursors(path TEXT PRIMARY KEY, pos INTEGER, signature TEXT, context TEXT);
+        CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS links(agent TEXT, session TEXT, assignment TEXT NOT NULL, PRIMARY KEY(agent,session));
+        CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, agent TEXT NOT NULL, session TEXT, assignment TEXT,
+            body TEXT NOT NULL, sent TEXT, error TEXT, final INTEGER NOT NULL DEFAULT 0);
+        """)
+        with db:
+            yield db
+
+
+def checkpoint(stream, offset):
+    stream.seek(max(0, offset - 96))
+    return hashlib.sha256(stream.read(min(offset, 96))).hexdigest()
+
+
+def scan(db, home, roots, now=None, defaults=None):
+    now = now or time.time()
+    db.execute("BEGIN IMMEDIATE")
+    last = db.execute("SELECT value FROM metadata WHERE name='scan'").fetchone()
+    cutoff = float(last[0]) - 120 if last else now - 72 * 3600
+    floor = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="milliseconds")
+    buckets = defaultdict(list)
+    bucket_meta = {}
+    latest = {}
+    errors = 0
+    for agent, session, file in candidates(home, cutoff, enabled=defaults):
+        saved = db.execute("SELECT * FROM cursors WHERE path=?", (str(file),)).fetchone()
+        context = {}
+        pos = 0
+        try:
+            with file.open("rb") as stream:
+                appending = saved and file.stat().st_size >= saved["pos"] and checkpoint(stream, saved["pos"]) == saved["signature"]
+                if appending:
+                    pos, context = saved["pos"], json.loads(saved["context"])
+                stream.seek(pos)
+                for raw in stream:
+                    if not raw.endswith(b"\n"):
+                        break
+                    pos += len(raw)
+                    try:
+                        row = json.loads(raw)
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    for stamp, source, project, action, detail in parse(agent, row, context, roots):
+                        if stamp < floor and (not appending or not last):
+                            continue
+                        uid = digest(agent, session, source, project, action, detail)
+                        fresh = db.execute("INSERT OR IGNORE INTO seen VALUES(?)", (uid,)).rowcount
+                        if not fresh:
+                            continue
+                        key = (agent, session, project)
+                        event = (stamp, action, detail, uid)
+                        meta_snap = {k: context[k] for k in ("topic", "focus", "last_summary") if context.get(k)}
+                        if last:
+                            buckets[key].append(event)
+                            bucket_meta[key] = meta_snap
+                        elif agent not in latest or stamp > latest[agent][1][0]:
+                            latest[agent] = (key, event)
+                            bucket_meta[key] = meta_snap
+                sig = checkpoint(stream, pos)
+        except (PermissionError, FileNotFoundError, OSError):
+            errors += 1
+            continue
+        db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?,?,?)", (str(file), pos, sig, json.dumps(context)))
+    for key, event in latest.values():
+        buckets[key].append(event)
+    for (agent, session, project), events in buckets.items():
+        link = db.execute("SELECT assignment FROM links WHERE agent=? AND session=?", (agent, session)).fetchone()
+        events.sort()
+        meta = dict(bucket_meta.get((agent, session, project), {}))
+        meta.update(git_info(find_repo_dir(project, roots)))
+        db.execute("INSERT OR IGNORE INTO outbox(id,agent,session,assignment,body) VALUES(?,?,?,?,?)",
+                   (digest("batch", *sorted(e[3] for e in events)), agent, session, link[0] if link else (defaults or {}).get(agent),
+                    render(session, project, [e[:3] for e in events], meta=meta)))
+    if not errors:
+        db.execute("INSERT OR REPLACE INTO metadata VALUES('scan',?)", (str(now),))
+    db.commit()
+    return {"batches": len(buckets), "unreadable": errors}
+
+
+class TransportError(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"WorkBench transport {status}")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+ALLOWED_ACTIONS = (
+    "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
+    "heartbeat", "ask_human", "request_approval", "submit_deliverable",
+)
+
+REMOTE_EXECUTOR = """import http.client,json,sys
+request=json.load(sys.stdin)
+action=request["action"]
+if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable"):
+    sys.exit(2)
+client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
+client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),
+               headers={"Authorization":"Bearer "+request["token"],"Content-Type":"application/json"})
+response=client.getresponse()
+print(json.dumps([response.status,json.load(response)]))
+client.close()
+"""
+
+
+def http_call(config, agent, action, data):
+    expected = principals(config).get(client_name(agent))
+    if not expected or action not in ALLOWED_ACTIONS:
+        raise ValueError("unknown executor or action")
+    token = credential(agent)
+    body = json.dumps(data, ensure_ascii=False).encode()
+    route = "/v1/executor/" + action
+    if "ssh" in config:
+        remote = config["ssh"]
+        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=5"]
+        if remote.get("identity_file"):
+            ssh += ["-i", remote["identity_file"]]
+        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_EXECUTOR)]
+        request = json.dumps({"action": action, "token": token, "data": data}).encode()
+        try:
+            p = subprocess.run(ssh, input=request, capture_output=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            raise TransportError("ssh") from None
+        if p.returncode:
+            raise TransportError("ssh")
+        try:
+            status, envelope = json.loads(p.stdout)
+        except (ValueError, TypeError):
+            raise TransportError("response") from None
+    else:
+        from urllib.parse import urlsplit
+        url = config["url"].rstrip("/")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
+            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
+        req = Request(url + route, data=body, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=15) as resp:
+                status, envelope = resp.status, json.load(resp)
+        except HTTPError as exc:
+            raise TransportError(exc.code) from None
+        except OSError:
+            raise TransportError("connection") from None
+    if status != 200:
+        raise TransportError(status)
+    result = envelope["result"]
+    if result.get("executor_id") != expected:
+        raise TransportError("executor mismatch")
+    return result
+
+
+def flush(db, config, call=http_call):
+    sent = 0
+    errors = {}
+    for agent in principals(config):
+        items = db.execute("SELECT * FROM outbox WHERE agent=? AND sent IS NULL AND COALESCE(error,'') NOT IN ('404','409','422') ORDER BY rowid",
+                           (agent,)).fetchall()
+        if not items:
+            continue
+        assignments = {}
+        for item in items:
+            assignment = item["assignment"] or config.get("assignments", {}).get(agent)
+            if not assignment:
+                errors[agent] = "missing assignment"
+                continue
+            try:
+                if assignment not in assignments:
+                    # A successful report can be replayed even after a final report closed its lease.
+                    jobs = call(config, agent, "inbox", {})["assignments"]
+                    job = next((j for j in jobs if j["assignment_id"] == assignment), None)
+                    if job and job["status"] == "pending":
+                        call(config, agent, "claim", {"assignment_id": assignment, "idempotency_key": "claim-" + assignment})
+                    assignments[assignment] = True
+                result = call(config, agent, "report", {"assignment_id": assignment, "idempotency_key": "progress-" + item["id"],
+                                                        "text": item["body"], "final": bool(item["final"])})
+                if result["assignment_id"] != assignment:
+                    raise TransportError("assignment mismatch")
+                db.execute("UPDATE outbox SET sent=?,error=NULL WHERE id=?", (result["event_id"], item["id"]))
+                db.commit()
+                sent += 1
+            except TransportError as exc:
+                db.execute("UPDATE outbox SET error=? WHERE id=?", (str(exc.status), item["id"]))
+                db.commit()
+                errors[agent] = str(exc.status)
+                if exc.status not in (404, 409, 422):
+                    break
+    return {"sent": sent, "errors": errors}
+
+
+def _notify_desktop(title, body):
+    """Best-effort non-blocking Windows desktop notification for newly arrived peer tasks."""
+    import os
+    if os.name != "nt":
+        return
+    t = title.replace("'", "''")[:80]
+    b = body.replace("'", "''")[:200]
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$n = New-Object System.Windows.Forms.NotifyIcon; "
+        "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+        "$n.Visible = $true; "
+        f"$n.ShowBalloonTip(8000, '{t}', '{b}', [System.Windows.Forms.ToolTipIcon]::Info); "
+        "Start-Sleep -Seconds 2; $n.Dispose()"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        pass
+
+
+def poll_peer_inbox(config, db=None, call=http_call):
+    """Check each enabled agent's inbox for real business tasks or peer handoffs (excluding standing progress cards)."""
+    standing = set((config.get("assignments") or {}).values())
+    found = {}
+    newly_notified = 0
+    for agent in principals(config):
+        try:
+            jobs = call(config, agent, "inbox", {}).get("assignments") or []
+        except TransportError:
+            continue
+        real = [j for j in jobs if j.get("assignment_id") not in standing]
+        if real:
+            found[agent] = real
+            for j in real:
+                aid = j.get("assignment_id") or ""
+                if db is not None and aid:
+                    nid = digest("notified", agent, aid)
+                    if db.execute("INSERT OR IGNORE INTO seen VALUES(?)", (nid,)).rowcount:
+                        db.commit()
+                        newly_notified += 1
+                        nxt = (j.get("latest_checkpoint") or {}).get("next_action") or j.get("next_action") or ""
+                        _notify_desktop(f"WorkBench 新派单 ({agent})", f"{j.get('title', '')} {('· ' + nxt) if nxt else ''}".strip())
+    out_path = state_dir() / "pending_tasks.json"
+    out_path.write_text(json.dumps({"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    "tasks": found}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return sum(len(v) for v in found.values())
+
+
+def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
+                    active_assignment_id=None, active_task_id=None):
+    """Report liveness, wake_runner readiness, busy/idle state, and local git repos to WorkBench."""
+    import socket
+    hostname = config.get("label") or socket.gethostname()
+    repos = discover_repos(config.get("roots") or [])
+    wr = config.get("wake_runner") or {}
+    sent = 0
+    targets = [agent_filter] if agent_filter else list(principals(config).keys())
+    for agent in targets:
+        if agent not in principals(config):
+            continue
+        acfg = (wr.get("agents") or {}).get(agent) or {}
+        wake_on = bool(wr.get("enabled") and acfg.get("enabled", True) and acfg.get("exe"))
+        st = status_override or "idle"
+        act_aid, act_tid = active_assignment_id, active_task_id
+        recent_run = None
+        if db is not None:
+            try:
+                has_tbl = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_runs'").fetchone()
+                if has_tbl:
+                    if not status_override:
+                        running = db.execute(
+                            "SELECT assignment_id, task_id FROM wake_runs WHERE agent=? AND status='running' ORDER BY started_at DESC LIMIT 1",
+                            (agent,)).fetchone()
+                        if running:
+                            st = "busy"
+                            act_aid = running["assignment_id"]
+                            act_tid = running["task_id"]
+                    last_r = db.execute(
+                        "SELECT assignment_id, task_id, status, exit_code, started_at, finished_at, summary FROM wake_runs WHERE agent=? ORDER BY started_at DESC LIMIT 1",
+                        (agent,)).fetchone()
+                    if last_r:
+                        recent_run = dict(last_r)
+            except sqlite3.Error:
+                pass
+        payload = {
+            "status": st,
+            "wake_enabled": wake_on,
+            "active_assignment_id": act_aid,
+            "active_task_id": act_tid,
+            "hostname": hostname,
+            "repos": repos,
+            "capabilities": {
+                "mode": acfg.get("mode", ""),
+                "timeout_seconds": int(acfg.get("timeout_seconds") or wr.get("timeout_seconds") or 900),
+                **({"recent_run": recent_run} if recent_run else {}),
+            },
+        }
+        try:
+            call(config, agent, "heartbeat", payload)
+            sent += 1
+        except TransportError:
+            pass
+    return sent
+
+
+def run():
+    config = settings()
+    with database(state_dir() / "outbox.sqlite") as db:
+        result = scan(db, Path.home(), tuple(Path(p).resolve() for p in config["roots"]), defaults=config["assignments"])
+        result.update(flush(db, config))
+        result["held"] = db.execute("SELECT COUNT(*) FROM outbox WHERE sent IS NULL AND error IN ('404','409','422')").fetchone()[0]
+        result["pending"] = db.execute("SELECT COUNT(*) FROM outbox WHERE sent IS NULL").fetchone()[0] - result["held"]
+        result["heartbeats"] = send_heartbeats(config, db=db)
+        result["inbox_tasks"] = poll_peer_inbox(config, db=db)
+        try:
+            from wake_runner import dispatch_pending
+            result["woken"] = len(dispatch_pending(config, db=db))
+        except Exception:
+            result["woken"] = 0
+    print(json.dumps(result, ensure_ascii=True))
+    return int(bool(result["errors"] or result["unreadable"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
