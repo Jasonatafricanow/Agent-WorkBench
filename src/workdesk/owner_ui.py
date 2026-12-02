@@ -94,6 +94,28 @@ def _who_input(people, recent, placeholder: str) -> str:
             f"<datalist id=wb-holders>{options}</datalist>")
 
 
+def _executor_select(executors, heartbeats: dict | None = None) -> str:
+    if not executors:
+        return ""
+    hbs = heartbeats or {}
+    opts = []
+    for pid, name in executors:
+        hb = hbs.get(pid)
+        tag = ""
+        if hb:
+            if hb.get("online"):
+                if hb.get("runner_status") == "busy":
+                    tag = " [⚡执行中]"
+                elif hb.get("wake_enabled"):
+                    tag = " [●在线·自动唤醒]"
+                else:
+                    tag = " [●在线]"
+            else:
+                tag = " [○离线]"
+        opts.append(f"<option value='{e(pid)}'>{e(name)}{tag}</option>")
+    return f"<select name=executor_id aria-label='指派给 Agent'><option value=''>选择执行 Agent</option>{''.join(opts)}</select>"
+
+
 def _project_select(projects: list[tuple[str, str]], selected: str | None = None, empty: str = "不归入项目") -> str:
     options = "".join(
         f"<option value='{e(pid)}'{' selected' if selected == pid else ''}>{e(title)}</option>"
@@ -140,6 +162,13 @@ def human_action_form(csrf: str, request_id: str, back: str = "/", *, can_apply:
                   f"{_hidden(csrf, back, action='human_apply', human_action_id=request_id, **ver_field)}"
                   f"{delay}<button class=primary>同意并应用修改</button></form>")
     return apply_form + base_form
+
+
+def retract_source_button(csrf: str, inbox_id: str, back: str = "/") -> str:
+    """Telegram tells a bot nothing when a message is deleted in an ordinary chat, so the owner marks it here."""
+    return (f"<form method=post action=/owner/ops class=inline-act>"
+            f"{_hidden(csrf, back, action='retract_source', inbox_id=inbox_id)}"
+            "<button class=danger>这条消息作废</button></form>")
 
 
 def commitment_buttons(csrf: str, commitment_id: str, task_id: str, version: int, back: str = "/") -> str:
@@ -240,20 +269,44 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
             "<button>停止监控</button></form>")
 
 
+def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/") -> str:
+    accept_only = (f"<form method=post action=/owner/ops class=inline-act>"
+                   f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+                   "<button class=primary name=status value=ACCEPTED>验收通过</button>"
+                   "<button class=primary name=accept_done value=1>验收并完结任务</button></form>")
+    rework = (f"<form method=post action=/owner/ops class=inline-act>"
+              f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
+              "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
+              "<button class=danger>退回返工</button></form>")
+    return accept_only + rework
+
+
+def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/") -> str:
+    done_btn = (f"<form method=post action=/owner/ops class=inline-act>"
+                f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='DONE', reason='主人验收完成')}"
+                "<button class=primary>✅ 验收完结 (DONE)</button></form>")
+    rework_btn = (f"<form method=post action=/owner/ops class=inline-act>"
+                  f"{_hidden(csrf, back, action='rework_task', task_id=task_id, version=version)}"
+                  "<input type=text name=feedback placeholder='退回返工或追加指令（自动唤醒执行 Agent）' required maxlength=800>"
+                  "<button class=danger>🔄 退回返工 / 唤醒 Agent</button></form>")
+    return f"<div class=review-bar>{done_btn}{rework_btn}</div>"
+
+
 def quick_add_form(csrf: str, back: str = "/", people: list[tuple[str, str]] = (), recent: list[str] = (),
-                   projects: list[tuple[str, str]] = ()) -> str:
+                   projects: list[tuple[str, str]] = (), executors=(), heartbeats: dict | None = None) -> str:
     """The work page's one-line add: a title and who does it; the rest folds away. Handing it to someone works like
     sending a mail: the task stays on the owner's board in WAITING until that person answers."""
     assign = _who_input(people, recent, "交给谁（可空）")
     priorities = "".join(f"<option value={p}{' selected' if p == 2 else ''}>优先级 {p}</option>" for p in range(5))
-    ask = "<input type=text name=ask placeholder='交给别人时：要对方做什么' maxlength=400>"
+    ask = "<input type=text name=ask placeholder='交给别人/Agent 时：具体要求' maxlength=400>"
     proj = _project_select(projects) if projects else ""
     return (
         f"<div class=quick><form method=post action=/owner/ops>{_hidden(csrf, back, action='create')}"
         "<input type=text name=title placeholder='新建或指派：要做什么' required maxlength=200 aria-label='要做什么'>"
-        f"{assign}<button class=primary>记下</button>"
-        "<details><summary>更多：下一步、截止、项目、状态、焦点</summary><div class=more>"
-        f"{ask}<input type=text name=next_action placeholder='下一步（可空）' maxlength=400>"
+        f"{assign}{_executor_select(executors, heartbeats=heartbeats)}<button class=primary>记下</button>"
+        "<details><summary>更多：目标、下一步、截止、项目、状态、焦点</summary><div class=more>"
+        f"{ask}<input type=text name=goal placeholder='目标与背景说明（可空）' maxlength=1000>"
+        "<input type=text name=next_action placeholder='下一步（可空）' maxlength=400>"
         "<label>计划开始<input type=datetime-local name=planned_start></label>"
         "<label>期望完成<input type=datetime-local name=soft_due></label>"
         "<label>官方截止<input type=date name=official_due></label>"
@@ -313,17 +366,27 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
                  f"<select name=delay_kind><option value=''>（往后推时选原因）</option>{delay}</select>"
                  "<input type=text name=reason placeholder='往后推的原因' maxlength=400>"
                  "<button>保存修改</button>", action="edit", prev_official_due=official_val, **extra_edit, **common) + "</details>"
-    progress = _post(csrf, back, "<input type=text name=text placeholder='记一笔进展（对方的回复也记在这）' required maxlength=1000>"
-                                 "<button>记下</button>", action="progress", **common)
+    # One form for "where it stands now": the note, the next step and (optionally) the state, as the work bot
+    # does it from chat. The note doubles as the reason a close or block needs.
+    state_opts = "".join(f"<option value={m}>改为{STATE_LABELS[m]}</option>" for m in moves)
+    progress = _post(csrf, back,
+                     "<input type=text name=text placeholder='记一笔进展（对方的回复也记在这）' required maxlength=1000>"
+                     f"<input type=text name=next_action value='{e(task.get('next_action'))}' placeholder='下一步（改了就更新）' maxlength=400>"
+                     f"<select name=to aria-label='状态'><option value=''>状态不变（{STATE_LABELS.get(state, state)}）</option>{state_opts}</select>"
+                     "<button class=primary>记下</button>",
+                     action="progress", prev_next_action=task.get("next_action") or "", **common)
     open_deps = ",".join(d["id"] for d in task.get("open_dependencies", []))
     holder = task.get("holder")
+    responsibility = task.get("responsibility") or {}
+    from_agent = responsibility.get("status") in ("active", "paused") and responsibility.get("current_executor_id") in dict(task.get("executors", ()))
     hand = _post(csrf, back,
                  _who_input(task.get("people", ()), task.get("recent", ()), "交给谁") +
+                 _executor_select(task.get("executors", ()), heartbeats=task.get("heartbeats")) +
                  "<input type=text name=ask placeholder='要对方做什么（可空）' maxlength=400>"
                  f"<button class=primary>{'改交给他' if holder else '交给他'}</button>",
-                 action="handoff", state=state, cancel=open_deps, title=task["title"], **common)
-    take = (_post(csrf, back, f"<button>收回自己做</button>", action="takeback", cancel=open_deps, **common)
-            if state == "WAITING" and open_deps else "")
+                 action="handoff", state=state, cancel=open_deps, title=task["title"], from_executor=int(from_agent), **common)
+    take = (_post(csrf, back, "<button>收回自己做</button>", action="takeback", cancel=open_deps,
+                  from_executor=int(from_agent), **common) if (state == "WAITING" and open_deps) or from_agent else "")
     who = (f"<div class=meta>现在在 {e(holder)} 手上</div>" if holder else "<div class=meta>交给别人（任何名字都行，不必是成员）</div>")
 
     team = task.get("team") or []
@@ -392,7 +455,7 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
                                   action="responsibility_status", **common)
         resp_controls = f"<div class=meta>委托控制</div>{resp_controls}"
 
-    return (f"<section class=owner><h2>处理</h2>{progress}{who}{hand}<div class=row>{take}{buttons}</div>{reasoned}"
+    return (f"<section class=owner><h2>处理</h2>{progress}{who}{hand}<div class=row>{take}{buttons}</div>"
             f"<div class=meta>焦点</div><div class=row>{focus}</div>{resp_controls}{edit}{rem_form}{com_form}{dlv_form}{watch_form}</section>")
 
 
@@ -442,16 +505,35 @@ def notice(query: dict) -> str:
 
 
 def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
-               *, owner_id: str | None = None) -> tuple[list[dict], str]:
+               *, owner_id: str | None = None, executors=None) -> tuple[list[dict], str]:
     """A submitted form -> (TaskService operations, message on success). `people`: assignable id -> name."""
     action = form.get("action")
     ref = f"owner-web:{form.get('nonce', '')}"
     base = {"evidence_type": "explicit_user", "source_ref": ref}
     reason = (form.get("reason") or "").strip()
     version = int(form["version"]) if form.get("version", "").isdigit() else None
+    receiver = (form.get("executor_id") or "").strip()
+    if action in ("create", "handoff"):
+        holder_name = (form.get("holder") or "").strip()
+        enrolled = executors or {}
+        if not receiver and holder_name and holder_name not in (people or {}).values():
+            matches = [pid for pid, name in enrolled.items() if name == holder_name]
+            if len(matches) > 1:
+                raise InvalidOperation("有重名的 Agent，请在执行人列表里选择")
+            if matches:
+                receiver = matches[0]
+                form = dict(form, holder="")
+        if receiver and (receiver not in enrolled or form.get("holder", "").strip() or form.get("assign_to")):
+            raise InvalidOperation("请指定一位已接入的 Agent，或单独填写其他接手人")
+    def delegate(task_id):
+        from .executors import REPORT_WORK_CLASS
+        return {"op": "assign_responsibility", "task_id": task_id, "executor_id": receiver, "work_class": REPORT_WORK_CLASS,
+                "autonomy_level": "agent_supervised", "allowed_actions": [], **base, "reason": "主人指派执行 Agent"}
     if action == "create":
         op = {"op": "create_task", "ref": "new", "title": form.get("title", ""), "state": form.get("state") or "READY",
               "priority": int(form.get("priority") or 2), **base, "reason": "主人在网页工作台新建"}
+        if (form.get("goal") or "").strip():
+            op["goal"] = form["goal"].strip()
         if form.get("next_action"):
             op["next_action"] = form["next_action"]
         if form.get("project_id"):
@@ -468,21 +550,41 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             ops.append({"op": "set_official_due", "task_id": "$new", "local": official, **base,
                         "reason": "主人在网页工作台设置官方截止"})
         holder = _holder_of(form, people)
+        if receiver:
+            op["state"] = "READY"
+            if form.get("ask", "").strip():
+                op["next_action"] = "\n".join(filter(None, (op.get("next_action"), form["ask"].strip())))
+            ops.append(delegate("$new"))
         if holder:
             op["state"] = "READY"
             ops += _hand_to(holder, "$new", op["title"].strip(), (form.get("ask") or "").strip(), base, "$new")
         if form.get("focus") in ("NOW", "NEXT1", "NEXT2"):
             ops.append({"op": "set_focus", "slot": form["focus"], "task_id": "$new", **base, "reason": "主人设焦点"})
-        return ops, (f"已新建，交给{holder[1]}" if holder else "已新建")
+        return ops, (f"已指派给{executors[receiver]}" if receiver else f"已新建，交给{holder[1]}" if holder else "已新建")
     if action in ("handoff", "takeback"):
         tid = form.get("task_id")
+        active_executor = form.get("from_executor") == "1"
         cancels = [d for d in (form.get("cancel") or "").split(",") if d]
         ops = [{"op": "resolve_dependency", "dependency_id": d, "resolution": "cancelled", **base,
                 "reason": "改交给别人" if action == "handoff" else "主人收回自己做"} for d in cancels]
+        if receiver:
+            if form.get("state") in ("DONE", "CANCELLED"):
+                raise InvalidOperation("请先重新打开任务")
+            if form.get("state") in ("INBOX", "WAITING"):
+                ops.append({"op": "transition", "task_id": tid, "to": "READY", **base, "reason": "交给执行 Agent"})
+            if form.get("ask", "").strip():
+                ops.append({"op": "patch_task", "task_id": tid, "fields": {"next_action": form["ask"].strip()}, **base})
+            ops.append(delegate(tid))
+            ops[0]["expected_version"] = version
+            return ops, f"已指派给{executors[receiver]}"
+        if active_executor:
+            ops.append({"op": "set_responsibility_status", "task_id": tid, "status": "revoked", **base,
+                        "reason": "主人收回或改交给其他人"})
         if action == "takeback":
-            if not cancels:
+            if not cancels and not active_executor:
                 raise InvalidOperation("这件事没有在等别人", field="cancel")
-            ops.append({"op": "transition", "task_id": tid, "to": "READY", **base, "reason": "主人收回自己做"})
+            if cancels:
+                ops.append({"op": "transition", "task_id": tid, "to": "READY", **base, "reason": "主人收回自己做"})
             ops[0]["expected_version"] = version
             return ops, "已收回，由你自己做"
         holder = _holder_of(form, people)
@@ -601,6 +703,31 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         return [{"op": "register_deliverable", "task_id": form.get("task_id"), "expected_version": version,
                  "title": form.get("title", ""), "artifact_ref": form.get("artifact_ref", ""), **base,
                  "reason": "主人在网页工作台登记交付物"}], "已登记交付物"
+    if action == "deliverable_review":
+        tid = form.get("task_id")
+        did = (form.get("deliverable_id") or "").strip()
+        accept_done = form.get("accept_done") == "1"
+        status = "ACCEPTED" if accept_done else (form.get("status") or "").strip()
+        if status not in ("ACCEPTED", "REVIEW_REQUIRED", "REJECTED", "ACKNOWLEDGED"):
+            raise InvalidOperation("不支持的验收操作", field="status")
+        why = reason or ("主人验收通过" if status == "ACCEPTED" else "主人退回返工")
+        if status in ("REVIEW_REQUIRED", "REJECTED") and not reason:
+            raise InvalidOperation("退回返工时请填写修改意见", field="reason")
+        ops = [{"op": "update_deliverable", "task_id": tid, "expected_version": version,
+                "deliverable_id": did, "status": status, **base, "reason": why}]
+        if accept_done:
+            ops.append({"op": "transition", "task_id": tid, "to": "DONE", **base, "reason": why})
+            return ops, "已验收通过并完结任务"
+        if status == "ACCEPTED":
+            return ops, "交付物已验收通过"
+        return ops, "已退回返工，若已指派 Agent 将自动唤醒修改"
+    if action == "rework_task":
+        tid = form.get("task_id")
+        feedback = (form.get("feedback") or reason).strip()
+        if not feedback:
+            raise InvalidOperation("请填写返工意见或追加指令", field="feedback")
+        return [{"op": "rework_task", "task_id": tid, "expected_version": version,
+                 "feedback": feedback, **base, "reason": feedback}], "已发送返工意见并唤醒 Agent"
     if action == "create_schedule":
         interval_raw = (form.get("interval") or "1").strip()
         if not interval_raw.isdigit() or int(interval_raw) < 1:
@@ -653,8 +780,22 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
               "reason": reply or ("主人确认处理" if status == "completed" else "主人拒绝")}
         return [op], ("已确认处理" if status == "completed" else "已拒绝请求")
     if action == "progress":
-        return [{"op": "append_progress", "task_id": form.get("task_id"), "expected_version": version,
-                 "text": form.get("text", ""), **base, "reason": "主人记进展"}], "已记下"
+        tid, text = form.get("task_id"), (form.get("text") or "").strip()
+        ops = [{"op": "append_progress", "task_id": tid, "expected_version": version,
+                "text": text, **base, "reason": "主人记进展"}]
+        said = ["已记下"]
+        # Fields absent from the form (older pages) mean "leave as is".
+        if "next_action" in form or "prev_next_action" in form:
+            new_next = (form.get("next_action") or "").strip()
+            if new_next != (form.get("prev_next_action") or "").strip():
+                ops.append({"op": "patch_task", "task_id": tid, "fields": {"next_action": new_next or None},
+                            **base, "reason": "主人记进展时更新下一步"})
+                said.append("下一步已更新")
+        target = (form.get("to") or "").strip()
+        if target:
+            ops.append({"op": "transition", "task_id": tid, "to": target, **base, "reason": text or "主人记进展"})
+            said.append(f"已改为{STATE_LABELS.get(target, target)}")
+        return ops, "，".join(said)
     raise InvalidOperation("unknown action", field="action")
 
 

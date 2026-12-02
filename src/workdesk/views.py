@@ -138,13 +138,24 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                 WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow}
                 ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?""",
             (actor.workspace_id, start, end, *scope_args, *narrow_args, limit)).fetchall()
-        items = [{"type": "task_event", "at": r["occurred_at"], "local_date": _day(r["occurred_at"], tz),
-                  "event_id": r["id"], "task_id": r["task_id"], "title": r["title"], "kind": r["kind"],
-                  "actor_id": r["actor_id"], "reason": r["reason"], "task_state": r["task_state"],
-                  "task_created_at": r["task_created_at"],
-                  **({"to_state": json.loads(r["after_json"] or "{}").get("state")} if r["kind"] == "state_changed" else {}),
-                  **({"evidence_type": r["evidence_type"], "source_ref": r["source_ref"]} if member else {})}
-                 for r in rows]
+        items = []
+        for r in rows:
+            after = json.loads(r["after_json"] or "{}") if r["after_json"] else {}
+            item = {"type": "task_event", "at": r["occurred_at"], "local_date": _day(r["occurred_at"], tz),
+                    "event_id": r["id"], "task_id": r["task_id"], "title": r["title"], "kind": r["kind"],
+                    "actor_id": r["actor_id"], "reason": r["reason"], "task_state": r["task_state"],
+                    "task_created_at": r["task_created_at"]}
+            if r["kind"] == "state_changed":
+                item["to_state"] = after.get("state")
+            elif r["kind"] == "handoff":
+                item["from_actor"] = after.get("from")
+                item["to_actor"] = after.get("to")
+            if member:
+                item["evidence_type"] = r["evidence_type"]
+                item["source_ref"] = r["source_ref"]
+                if r["kind"] == "progress" and isinstance(after.get("progress"), str):
+                    item["summary"] = _progress_headline(after["progress"])
+            items.append(item)
         if member:  # Agent execution record: background Runs that touched a task
             for r in conn.execute(
                     f"""SELECT w.id, w.kind, w.status, w.host_run_ref, w.updated_at, t.id AS task_id, t.title,
@@ -163,10 +174,23 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
     return {"start": start, "end": end, "items": items, "lines": task_lines(items, start)}
 
 
+def _progress_headline(raw: str) -> str:
+    """Turn a multi-line progress report into a crisp single-line timeline summary."""
+    lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip() and not ln.strip().startswith("来源时间")]
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0][:180]
+    first, second = lines[0], lines[1]
+    if first.startswith("【") or "· 会话" in first:
+        return f"{first} — {second}"[:180]
+    return f"{first} · {second}"[:180]
+
+
 def task_lines(items: list[dict], start: str) -> list[dict]:
     """One task = one line (the shape MR-Mem uses for one thing moving forward): its stages in time order,
-    grouped by local day; changes made together (same day, same person, same source, e.g. one owner form)
-    are one step. `earlier` says the line began before this window. Lines are ordered by latest activity."""
+    grouped by local day; changes made together (same day, same person, same action/minute) are one step.
+    Distinct progress reports sharing a standing assignment wake_id stay separate or carry their summaries."""
     lines: dict[str, dict] = {}
     for item in sorted(reversed(items), key=lambda i: i["at"]):  # oldest first, ties in recorded order
         line = lines.setdefault(item["task_id"], {
@@ -178,16 +202,23 @@ def task_lines(items: list[dict], start: str) -> list[dict]:
             line["days"].append({"date": item["local_date"], "steps": []})
         steps = line["days"][-1]["steps"]
         who = item.get("actor_id") or "agent-run"
-        same = steps and steps[-1]["actor_id"] == who and (
-            (item.get("source_ref") and steps[-1]["source_ref"] == item.get("source_ref")) or steps[-1]["at"][:16] == item["at"][:16])
+        same_minute = bool(steps and steps[-1]["at"][:16] == item["at"][:16])
+        is_standing_wake = bool(item.get("source_ref") and str(item["source_ref"]).startswith("wake-"))
+        same_source = bool(steps and item.get("source_ref") and steps[-1]["source_ref"] == item.get("source_ref")
+                           and (not is_standing_wake or same_minute))
+        same = bool(steps and steps[-1]["actor_id"] == who and (same_source or same_minute))
         if not same:
-            steps.append({"at": item["at"], "actor_id": who, "source_ref": item.get("source_ref"), "stages": [], "reasons": []})
+            steps.append({"at": item["at"], "actor_id": who, "source_ref": item.get("source_ref"),
+                          "stages": [], "reasons": [], "summaries": []})
             step = steps[-1]
         else:
             step = steps[-1]
-        step["stages"].append({k: item[k] for k in ("type", "kind", "to_state", "status") if item.get(k) is not None})
+        step["stages"].append({k: item[k] for k in ("type", "kind", "to_state", "status", "from_actor", "to_actor")
+                               if item.get(k) is not None})
         if item.get("reason") and item["reason"] not in step["reasons"]:
             step["reasons"].append(item["reason"])
+        if item.get("summary") and item["summary"] not in step["summaries"]:
+            step["summaries"].append(item["summary"])
     return sorted(lines.values(), key=lambda line: line["last_at"], reverse=True)
 
 

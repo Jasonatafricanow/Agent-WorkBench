@@ -36,7 +36,7 @@ class DelegationProfileAdmin:
                 review_actions: list[str] | None = None, approval_conditions: list[str] | None = None,
                 success_criteria: list[str] | None = None, evidence_requirements: list[str] | None = None,
                 escalation_policy: dict | None = None, promotion_policy: dict | None = None,
-                auto_promotion_enabled: bool = False) -> dict:
+                auto_promotion_enabled: bool = False, _connection=None) -> dict:
         """Publish a new immutable version and retire the previous active one."""
         if not isinstance(work_class, str) or not work_class.strip():
             raise InvalidOperation("work_class is required")
@@ -48,7 +48,8 @@ class DelegationProfileAdmin:
         if not set(reversible) <= set(allowed) or not set(review) <= set(allowed):
             raise InvalidOperation("reversible and review actions must be within allowed_actions")
         now = self._clock()
-        with write_transaction(self._database) as conn:
+        from contextlib import nullcontext
+        with (write_transaction(self._database) if _connection is None else nullcontext(_connection)) as conn:
             row = conn.execute(
                 """SELECT m.role, p.kind FROM memberships m JOIN principals p ON p.id=m.principal_id
                    WHERE m.workspace_id=? AND m.principal_id=? AND m.active=1 AND p.active=1""",

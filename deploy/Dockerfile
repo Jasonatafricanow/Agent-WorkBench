@@ -4,6 +4,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY db ./db
+COPY host/coding-progress ./host/coding-progress
 RUN pip install --no-cache-dir -e . tzdata
 ENV WORKBENCH_DB=/data/workbench.sqlite PYTHONUNBUFFERED=1
 VOLUME ["/data"]
