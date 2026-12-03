@@ -1535,6 +1535,8 @@ class _Batch:
         """Owner sends a task back to its assigned Agent with revision feedback, automatically waking the Agent."""
         self.owner_only("request task rework", op)
         task = self.task(op)
+        if self._is_standing_card(task["id"]):
+            raise InvalidOperation("cannot rework a standing progress card")
         feedback = _text(op.get("feedback") or op.get("reason"), "feedback", required=True)
         rework_next = f"返工修改：{feedback}"[:MAX_TEXT]
         if task["state"] in ("DONE", "CANCELLED", "WAITING", "BLOCKED"):

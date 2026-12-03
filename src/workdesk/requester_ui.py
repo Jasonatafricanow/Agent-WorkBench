@@ -89,7 +89,7 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
         f"<div class=quick><form method=post action=/requester/ops>{_hidden(csrf, back_url, action='create_request')}"
         f"<input type=text name=title placeholder='向{e(owner_name)}派单：需要办什么事？' required maxlength=200>"
         "<button class=primary>提交派单</button>"
-        "<details open><summary>补充说明与期望截止日期（可选）</summary><div class=more>"
+        f"<details{' open' if not selected else ''}><summary>补充说明与期望截止日期（可选）</summary><div class=more>"
         "<textarea name=goal rows=2 placeholder='详细要求、背景信息或交付标准（可空）' maxlength=2000></textarea>"
         "<label>期望/官方截止 <input type=date name=official_due></label>"
         "</div></details></form></div>"
@@ -213,7 +213,7 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
         right = (f"{act_html}{dlv_alert}{summary_cards}"
                  f"<p class=quiet>在左侧点击任意一条派单查看进度与留言，或在左上角直接向 {e(owner_name)} 发送新派单。</p>")
 
-    body = f"{notice}<div class=mail><aside class=rail>{add_form}{''.join(rail_groups)}</aside><div class=pane>{right}</div></div>"
+    body = f"{notice}<div class='mail{' has-sel' if selected else ''}'><aside class=rail>{add_form}{''.join(rail_groups)}</aside><div class=pane>{right}</div></div>"
     return _page("协作工作台", "work", body, now, tz, sub=my_name, requester=True, wide=True)
 
 

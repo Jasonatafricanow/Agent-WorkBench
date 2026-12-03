@@ -159,11 +159,11 @@ def render(database, owner, now, csrf, notice):
                         + e("、".join(old_names)) + " 加上设备标签，原进度卡会保留。</p>")
         body.append("</section>")
 
-    fields = """<label>注册申请 JSON<textarea id=device-request name=request required rows=4></textarea></label>
+    fields = """<div class=device-form><label>注册申请 JSON<textarea id=device-request name=request required rows=4></textarea></label>
     <label>设备显示名<input name=label maxlength=64 placeholder="沿用申请中的名称"></label>
     <div id=device-clients></div><input type=hidden name=choose id=device-choose value="">
     <details><summary>迁移已有单机配置</summary><label><input type=checkbox name=adopt value=yes>
-    沿用指纹相同的旧执行人和进度卡</label></details><button class=primary>注册所选客户端</button>"""
+    沿用指纹相同的旧执行人和进度卡</label></details><button class=primary>注册所选客户端</button></div>"""
     form = _post(csrf, "/devices", fields, action="device_register")
     body.append("<section class=card><h2>注册新设备</h2><p><a download href='/devices/client.zip'>下载设备接入工具 (含 Wake Runner)</a>。"
                 "在目标设备解压，运行 <code>python device.py prepare --name 笔记本 --agents codex agy</code>。"

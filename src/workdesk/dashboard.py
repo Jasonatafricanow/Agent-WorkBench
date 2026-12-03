@@ -56,6 +56,9 @@ main.wide{max-width:1360px}
 .rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto}
 .rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
 .rail h4.bad{color:var(--pb-bad)}.rail h4 .n{font-family:var(--pb-mono);font-weight:400}
+.rail .grp{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
+.rail .grp span{font-family:var(--pb-mono);font-weight:400}
+.rail details.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:14px 16px 4px}
 .rail a.it{display:block;padding:7px 16px 7px 13px;border:0;border-left:3px solid transparent;color:inherit}
 .rail a.it:hover{background:var(--pb-hover)}
 .rail a.it .t{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -67,7 +70,8 @@ main.wide{max-width:1360px}
 .rail details.done a.it .t{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--line)}
 .quick{padding:12px;border-bottom:1px solid var(--line);background:var(--bg)}
 .quick form{display:flex;flex-wrap:wrap;gap:6px;margin:0}
-.quick input,.quick select,.quick button{font:inherit;font-size:14px;height:34px;padding:0 10px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
+.quick input,.quick select,.quick textarea,.quick button{font:inherit;font-size:14px;height:34px;padding:0 10px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
+.quick textarea{height:auto;min-height:54px;padding:6px 10px;flex:1 1 100%;width:100%;resize:vertical}
 .quick input[name=title]{flex:1 1 100%}.quick select{flex:1 1 0;min-width:0}
 .quick button.primary{background:var(--accent);border-color:var(--accent);color:var(--pb-accent-ink);font-weight:600;cursor:pointer}
 .quick details{flex:1 1 100%;font-size:12px;color:var(--muted)}.quick details summary{cursor:pointer;padding:2px 0}
@@ -112,6 +116,18 @@ ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font
 .repo-pills{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
 .repo-pill{display:inline-block;font:12px var(--pb-mono);padding:2px 8px;border-radius:10px;background:var(--bg);border:1px solid var(--line);color:var(--ink)}
 .repo-pill.dirty{border-color:var(--warn)}
+.card .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.card .row form{margin:0;display:inline-flex}
+.card button{font:inherit;font-size:13px;padding:4px 10px;min-height:30px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.card button.primary{background:var(--accent);color:var(--pb-accent-ink);border-color:var(--accent)}
+.card button.danger{color:var(--warn);border-color:var(--warn)}
+.card .device-form{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.card .device-form label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
+.card .device-form input[type=text],.card .device-form input:not([type]),.card .device-form textarea{font:inherit;font-size:14px;padding:6px 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;width:100%}
+.card .device-form #device-clients{display:flex;flex-wrap:wrap;gap:10px}
+.card .device-form #device-clients label{flex-direction:row;align-items:center;color:var(--ink)}
+.card .device-form details label{flex-direction:row;align-items:center;color:var(--ink);margin-top:4px}
+.card .device-form button{align-self:flex-start}
 .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px}
 .slots .slot{display:block;border:1px solid var(--line);border-radius:var(--pb-r);padding:8px 10px;color:inherit}
 .slots .slot b{display:block;font-size:12px;color:var(--accent)}.slots .slot.none{color:var(--muted)}
@@ -181,8 +197,50 @@ def _task_meta(database, workspace_id: str, task_ids: set[str]) -> dict[str, dic
     marks = ",".join("?" * len(ids))
     with closing(connect(database)) as conn:
         return {r["id"]: dict(r) for r in conn.execute(
-            f"""SELECT id, title, version, soft_due_at, official_due_at, official_due_local
+            f"""SELECT id, title, state, version, soft_due_at, official_due_at, official_due_local
                 FROM tasks WHERE workspace_id=? AND id IN ({marks})""", (workspace_id, *ids))}
+
+
+def _is_standing_card(database, workspace_id: str, task: dict) -> bool:
+    if str(task.get("title") or "").endswith(" 开发进度"):
+        return True
+    with closing(connect(database)) as conn:
+        return bool(conn.execute(
+            "SELECT 1 FROM coding_device_clients WHERE workspace_id=? AND card_id=?",
+            (workspace_id, task["id"])).fetchone())
+
+
+def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
+    """Open delegated non-standing tasks whose latest Agent dispatch completed (reported final=True) and await owner review."""
+    with closing(connect(database)) as conn:
+        return [dict(r) for r in conn.execute(
+            """SELECT t.id, t.title, t.state, t.version, t.done_summary, t.updated_at,
+                      r.current_executor_id AS executor_id, MAX(w.updated_at) AS reported_at
+               FROM tasks t
+               JOIN task_responsibilities r
+                 ON r.workspace_id=t.workspace_id AND r.task_id=t.id AND r.status='active'
+               JOIN principals p ON p.id=r.current_executor_id AND p.kind='agent'
+               JOIN wake_events w
+                 ON w.workspace_id=t.workspace_id AND w.task_id=t.id
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                AND w.status='completed'
+               WHERE t.workspace_id=?
+                 AND t.state NOT IN ('DONE','CANCELLED')
+                 AND t.title NOT LIKE '% 开发进度'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM coding_device_clients c
+                   WHERE c.workspace_id=t.workspace_id AND c.card_id=t.id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM wake_events w2
+                   WHERE w2.workspace_id=t.workspace_id AND w2.task_id=t.id
+                     AND w2.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                     AND w2.status IN ('pending','leased','deferred')
+                 )
+               GROUP BY t.id
+               ORDER BY reported_at DESC
+               LIMIT 20""",
+            (workspace_id,))]
 
 
 def _watches_for(database, workspace_id: str, task_id: str) -> list[dict]:
@@ -445,7 +503,7 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
 
 
 def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", task_meta: dict | None = None,
-                back: str = "/") -> str:
+                back: str = "/", agent_reviews: list[dict] = ()) -> str:
     task_meta = task_meta or {}
     focus = [(s, ov["focus"].get(s)) for s in ("NOW", "NEXT1", "NEXT2")]
     if any(t for _, t in focus):
@@ -498,11 +556,24 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                     if ref_str.startswith(("http://", "https://")) else e(ref_str))
         meta = task_meta.get(d["task_id"])
-        act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back)
+        act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
+                                       task_state=meta.get("state", ""))
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
         return (f"<a href='/task/{e(d['task_id'])}'><b>{e(d['title'])}</b></a> "
                 f"<span class='chip {cls}'>{e(lbl)}</span> <span class=meta>v{d['revision']}</span>"
                 f"{f'<div class=meta>{ref_html}</div>' if ref_html else ''}{act}")
+
+    def agent_review_item(item):
+        who = names.get(item.get("executor_id"), item.get("executor_id") or "Agent")
+        blocks = _split_progress_blocks(item.get("done_summary") or "")
+        snippet = blocks[0][:220] if blocks else ""
+        snip_html = f"<div class=pcard>{e(snippet)}</div>" if snippet else ""
+        act = (rework_task_form(owner_csrf, item["id"], item["version"], back=back, task_state=item["state"])
+               if owner_csrf else "")
+        return (f"<a href='/task/{e(item['id'])}'><b>{e(item['title'])}</b></a> "
+                f"<span class='chip ok'>已汇报待验收</span>"
+                f"<div class=meta>执行：{e(who)} · 汇报于 {_local(item.get('reported_at'), tz)}</div>"
+                f"{snip_html}{act}")
 
     def unknown_item(u):
         tlink = f" · <a href='/task/{e(u['task_id'])}'>查看任务</a>" if u.get("task_id") else ""
@@ -540,8 +611,9 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         ("待审批", ov["my_approvals"], approval_item),
         ("结果不明、需要核对", ov["unknown_outcomes"], unknown_item),
         ("需要我处理", ov["my_human_actions"], human_item),
+        ("交付物待验收", ov["deliverables_pending"], deliverable_item),
+        ("Agent 已汇报待验收", list(agent_reviews), agent_review_item),
         ("承诺", ov["commitments_open"], commitment_item),
-        ("交付物", ov["deliverables_pending"], deliverable_item),
         ("即将催促 / 提醒", ov["upcoming_followups"], followup_item),
         ("停滞与反复延期", stuck, lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>"),
         ("排期过载的日子", [d for d in load["days"] if d["overloaded"]],
@@ -601,7 +673,7 @@ def _split_progress_blocks(raw: str) -> list[str]:
 
 
 def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watches: list[dict] = (),
-               back: str = "") -> str:
+               back: str = "", is_standing: bool = False) -> str:
     t = view["task"]
     back = back or f"/task/{t['id']}"
     open_deps = [d for d in view["dependencies"] if d.get("status") == "open"]
@@ -674,8 +746,8 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
         r_status = {"active": "生效中", "paused": "已暂停", "revoked": "已撤回"}.get(resp["status"], resp["status"])
         resp_html = (f"<h3 class=sub-h>委托状态</h3><div class=meta>执行：{e(names.get(resp['current_executor_id'], resp['current_executor_id']))} · "
                      f"类别 {e(resp['work_class'])} · 级别 {e(resp['autonomy_level'])} · {e(r_status)}（v{resp['profile_version']}）</div>")
-        if owner_csrf and resp["status"] == "active" and resp.get("autonomy_level") != "human_executes" and t["state"] != "CANCELLED":
-            resp_html += rework_task_form(owner_csrf, t["id"], t["version"], back=back)
+        if owner_csrf and resp["status"] == "active" and resp.get("autonomy_level") != "human_executes" and t["state"] != "CANCELLED" and not is_standing:
+            resp_html += rework_task_form(owner_csrf, t["id"], t["version"], back=back, task_state=t["state"])
 
     reminders = view.get("reminders") or []
     rem_html = ""
@@ -708,7 +780,7 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
             ref_str = d.get("artifact_ref") or ""
             ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                         if ref_str.startswith(("http://", "https://")) else e(ref_str))
-            act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back)
+            act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"])
                    if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
             return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
                     f"<span class=meta>v{d['revision']}</span><div class=meta>{ref_html}</div>{act}</div>")
@@ -810,7 +882,9 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
                                      holder=_holder(opened, actor, names),
                                      responsibility=view.get("responsibility")), slot, tz)
         watches = view.get("watches") or ()
-        right = _task_pane(view, actor, names, tz, now, panel, owner_csrf=owner_csrf, watches=watches, back=back_url)
+        is_standing = _is_standing_card(database, actor.workspace_id, view["task"])
+        right = _task_pane(view, actor, names, tz, now, panel, owner_csrf=owner_csrf, watches=watches,
+                           back=back_url, is_standing=is_standing)
     else:
         since = (datetime.fromisoformat(now[:-1]) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
         recent = [i for i in views.timeline(database, actor=actor, start=since, end=_plus_seconds(now, 1), limit=40)["items"]
@@ -822,8 +896,10 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
                     | {h["task_id"] for h in ov["my_human_actions"] if h.get("task_id")}
                     | {d["task_id"] for d in ov["deliverables_pending"] if d.get("task_id")})
         tmeta = _task_meta(database, actor.workspace_id, need_ids)
+        agent_reviews = _agent_ready_for_review(database, actor.workspace_id)
         right = _today_pane(ov, recent, stagnation(database, actor=actor, now=now),
-                            load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url)
+                            load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url,
+                            agent_reviews=agent_reviews)
     body = (f"<div class='mail{' has-sel' if selected else ''}'>"
             f"{_rail(ov, actor, names, tz, now, selected, owner_html, projects=projects, search=search, project=project, link_suffix=link_suffix)}"
             f"<section class=pane>{notice}{right}</section></div>")
@@ -847,11 +923,13 @@ CAL_TAGS = {"official_due": ("official", "官方 DDL"), "soft_due": ("soft", "So
 def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = "week",
                     project: str | None = None, requester: str | None = None, owner: bool = False) -> str:
     tz, names = _ctx(actor, database)
+    is_req = actor.role == "requester"
+    cal_sub = "只显示你发起的派单截止与待你回复项" if is_req else "官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议"
     range_kind = range_kind if range_kind in ("week", "month") else "week"
     first, after = range_window(range_kind, now, tz)
     cal = views.calendar(database, actor=actor, start=_utc(first, tz), end=_utc(after, tz),
                          project_id=project, requester_id=requester)
-    load = schedule_load(database, actor=actor, now=now, days=max(1, (after - _today(now, tz)).days + 1))
+    load = {"days": []} if is_req else schedule_load(database, actor=actor, now=now, days=max(1, (after - _today(now, tz)).days + 1))
     weight = {d["date"]: d for d in load["days"]}
     by_day = {d["date"]: d["items"] for d in cal["days"]}
 
@@ -883,7 +961,7 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         pads_after = "<div class=cal-pad></div>" * (6 - last_wd)
         grid = f"<div class=cal-grid>{headers}{pads_before}{''.join(cells)}{pads_after}</div>"
         return _page("日历", "calendar", head + form + grid, now, tz,
-                     sub="官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议", owner=owner, wide=True)
+                     sub=cal_sub, owner=owner, requester=is_req, wide=True)
 
     rows, day = [], first
     while day < after:
@@ -894,8 +972,6 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
                     f"{_list(by_day.get(key, []), item, empty='空')}</section>")
         day += timedelta(days=1)
     body = head + form + (f"<div class=grid>{''.join(rows)}</div>" if rows else '<p class="empty">这段时间没有期限和提醒</p>')
-    is_req = actor.role == "requester"
-    cal_sub = "只显示你发起的派单截止与待你回复项" if is_req else "官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议"
     return _page("日历", "calendar", body, now, tz, sub=cal_sub, owner=owner, requester=is_req)
 
 
