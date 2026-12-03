@@ -269,11 +269,13 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
             "<button>停止监控</button></form>")
 
 
-def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/") -> str:
+def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
+                            *, task_state: str = "") -> str:
+    done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
+                if task_state != "DONE" else "")
     accept_only = (f"<form method=post action=/owner/ops class=inline-act>"
                    f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-                   "<button class=primary name=status value=ACCEPTED>验收通过</button>"
-                   "<button class=primary name=accept_done value=1>验收并完结任务</button></form>")
+                   f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
     rework = (f"<form method=post action=/owner/ops class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
               "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
@@ -281,14 +283,15 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
     return accept_only + rework
 
 
-def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/") -> str:
+def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/", *, task_state: str = "") -> str:
     done_btn = (f"<form method=post action=/owner/ops class=inline-act>"
                 f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='DONE', reason='主人验收完成')}"
-                "<button class=primary>✅ 验收完结 (DONE)</button></form>")
+                "<button class=primary>✅ 验收完结 (DONE)</button></form>") if task_state != "DONE" else ""
+    btn_label = "🔄 重新打开并退回返工 / 唤醒 Agent" if task_state == "DONE" else "🔄 退回返工 / 唤醒 Agent"
     rework_btn = (f"<form method=post action=/owner/ops class=inline-act>"
                   f"{_hidden(csrf, back, action='rework_task', task_id=task_id, version=version)}"
                   "<input type=text name=feedback placeholder='退回返工或追加指令（自动唤醒执行 Agent）' required maxlength=800>"
-                  "<button class=danger>🔄 退回返工 / 唤醒 Agent</button></form>")
+                  f"<button class=danger>{btn_label}</button></form>")
     return f"<div class=review-bar>{done_btn}{rework_btn}</div>"
 
 
@@ -716,6 +719,8 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         ops = [{"op": "update_deliverable", "task_id": tid, "expected_version": version,
                 "deliverable_id": did, "status": status, **base, "reason": why}]
         if accept_done:
+            if form.get("_task_state") == "DONE":
+                return ops, "交付物已验收通过（任务已完结）"
             ops.append({"op": "transition", "task_id": tid, "to": "DONE", **base, "reason": why})
             return ops, "已验收通过并完结任务"
         if status == "ACCEPTED":

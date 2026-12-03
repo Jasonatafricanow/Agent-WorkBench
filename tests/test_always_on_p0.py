@@ -305,6 +305,85 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertEqual(len(inbox3["result"]["assignments"]), 1)
         self.assertEqual(inbox3["result"]["assignments"][0]["origin"], "workbench.resume")
 
+    def test_frontend_ui_and_workflow_guards(self):
+        # 1. Requester calendar (week & month) and timeline stay isolated and return 200 (never 403/404)
+        for path in ("/calendar", "/calendar?range=month", "/timeline"):
+            st, _, html = self._req("GET", path, headers={"Authorization": self._basic("gao", self.gao_tok)})
+            self.assertEqual(st, 200, f"requester GET {path} failed with {st}")
+            txt = html.decode("utf-8")
+            self.assertIn("协作端", txt)
+            self.assertIn("我的派单", txt)
+            self.assertNotIn("设备与 Agent", txt)
+            self.assertNotIn("项目池", txt)
+
+        # 2. Requester mobile has-sel & details collapse when a task is selected
+        tid_gao, _ = self._assign_task_to_agy("高老师协作核对单", requester_id="gao")
+        st, _, g_home = self._req("GET", "/", headers={"Authorization": self._basic("gao", self.gao_tok)})
+        self.assertEqual(st, 200)
+        self.assertIn("<details open>", g_home.decode("utf-8"))
+        st, _, g_task = self._req("GET", f"/task/{tid_gao}", headers={"Authorization": self._basic("gao", self.gao_tok)})
+        self.assertEqual(st, 200)
+        g_task_txt = g_task.decode("utf-8")
+        self.assertIn("class='mail has-sel'", g_task_txt)
+        self.assertNotIn("<details open>", g_task_txt)
+
+        # 3. Standing progress card hides rework/DONE bar and rejects rework_task on backend
+        tid_stand, _ = self._assign_task_to_agy("Antigravity (agy) 开发进度")
+        st, _, s_html = self._req("GET", f"/task/{tid_stand}", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertEqual(st, 200)
+        self.assertNotIn("class=review-bar", s_html.decode("utf-8"))
+        self.assertNotIn("验收完结 (DONE)", s_html.decode("utf-8"))
+        tver_s = self.app.tasks.read(actor=self.owner, task_id=tid_stand)["task"]["version"]
+        st, hdrs, _ = self._owner_post({
+            "nonce": "rwk-stand", "back": f"/task/{tid_stand}", "action": "rework_task",
+            "task_id": tid_stand, "version": str(tver_s), "feedback": "不应该允许",
+        })
+        self.assertEqual(st, 303)
+        self.assertIn("err=", hdrs.get("Location", ""))
+
+        # 4. Agent final=True report surfaces on Owner '/' under 'Agent 已汇报待验收'
+        tid_fin, aid_fin = self._assign_task_to_agy("自动巡检报告")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "cf1", "assignment_id": aid_fin})
+        st, dlv_res = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "df1", "assignment_id": aid_fin,
+            "title": "巡检报告", "artifact_ref": "reports/check.md",
+        })
+        self.assertEqual(st, 200)
+        did_fin = dlv_res["result"]["deliverable_id"]
+        self._exec(self.tok_agy, "report", {
+            "idempotency_key": "rf1", "assignment_id": aid_fin,
+            "text": "巡检完成，无异常", "final": True,
+        })
+        st, _, o_home = self._req("GET", "/", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertEqual(st, 200)
+        o_home_txt = o_home.decode("utf-8")
+        self.assertIn("Agent 已汇报待验收", o_home_txt)
+        self.assertIn("自动巡检报告", o_home_txt)
+
+        # 5. Close task first -> DONE task hides '验收完结 (DONE)' and deliverable accept_done=1 still succeeds
+        tver = self.app.tasks.read(actor=self.owner, task_id=tid_fin)["task"]["version"]
+        self._owner_post({"nonce": "close1", "back": "/", "action": "move", "task_id": tid_fin,
+                          "version": str(tver), "to": "DONE", "reason": "验收完成"})
+        st, _, done_html = self._req("GET", f"/task/{tid_fin}", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        done_txt = done_html.decode("utf-8")
+        self.assertNotIn("验收完结 (DONE)", done_txt)
+        self.assertIn("重新打开并退回返工", done_txt)
+        self.assertNotIn("验收并完结任务", done_txt)
+        tver2 = self.app.tasks.read(actor=self.owner, task_id=tid_fin)["task"]["version"]
+        st, hdrs2, _ = self._owner_post({
+            "nonce": "acc-already-done", "back": f"/task/{tid_fin}", "action": "deliverable_review",
+            "deliverable_id": did_fin, "task_id": tid_fin, "version": str(tver2), "accept_done": "1",
+        })
+        self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs2.get("Location", ""))
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tid_fin)["deliverables"][0]["status"], "ACCEPTED")
+
+        # 6. /devices page includes styled .device-form and .card button CSS
+        st, _, dev_html = self._req("GET", "/devices", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        dev_txt = dev_html.decode("utf-8")
+        self.assertIn("class=device-form", dev_txt)
+        self.assertIn(".card button.primary", dev_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

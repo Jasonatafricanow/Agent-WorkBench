@@ -389,6 +389,12 @@ class WorkbenchApp:
                                     (ws, form["task_id"])).fetchone()
             if trow is not None:
                 form = dict(form, version=str(trow["version"]))
+        if action == "deliverable_review" and form.get("accept_done") == "1" and form.get("task_id"):
+            with closing(connect(self.db)) as conn:
+                trow = conn.execute("SELECT state FROM tasks WHERE workspace_id=? AND id=?",
+                                    (ws, form["task_id"])).fetchone()
+            if trow is not None:
+                form = dict(form, _task_state=trow["state"])
         with closing(connect(self.db)) as conn:
             row = conn.execute("SELECT timezone FROM workspaces WHERE id=?", (ws,)).fetchone()
             people = dict(assignable(conn, ws))
