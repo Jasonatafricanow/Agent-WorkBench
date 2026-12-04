@@ -254,7 +254,7 @@ def run_requester_form(app, actor, form: dict) -> str:
             ws, f"wake-{secrets.token_hex(16)}", f"workbench.requester:{actor.principal_id}",
             f"create:{tid}", "user_message", src, now, task_id=tid))
         app.delivery.enqueue(
-            workspace_id=ws, task_id=tid, recipient_principal_id=owner_id, channel="telegram",
+            workspace_id=ws, task_id=tid, recipient_id=owner_id, channel="telegram",
             payload={"kind": "requester_task", "text": f"收到 {req_name} 新派单：{title}"},
             dedupe_key=f"req:create:{tid}")
         return "已提交派单，对方将会收到提醒"
@@ -273,7 +273,7 @@ def run_requester_form(app, actor, form: dict) -> str:
             ws, f"wake-{secrets.token_hex(16)}", f"workbench.requester:{actor.principal_id}",
             f"note:{res['event_id']}", "user_message", src, now, task_id=tid))
         app.delivery.enqueue(
-            workspace_id=ws, task_id=tid, recipient_principal_id=owner_id, channel="telegram",
+            workspace_id=ws, task_id=tid, recipient_id=owner_id, channel="telegram",
             payload={"kind": "requester_note", "text": f"{req_name} 留言：{text[:200]}"},
             dedupe_key=f"req:note:{res['event_id']}")
         return "留言已发送"
@@ -283,11 +283,15 @@ def run_requester_form(app, actor, form: dict) -> str:
         reply = (form.get("reply") or "").strip()
         if not hid or not reply:
             raise InvalidOperation("请填写回复内容", field="reply")
-        app.tasks.apply(actor=actor, idempotency_key=f"req:{actor.principal_id}:{nonce}", operations=[{
+        res = app.tasks.apply(actor=actor, idempotency_key=f"req:{actor.principal_id}:{nonce}", operations=[{
             "op": "respond_human_action", "human_action_id": hid,
             "response": {"reply": reply}, "reason": reply,
             "evidence_type": "explicit_user", "source_ref": src,
-        }])
+        }])[0]
+        app.delivery.enqueue(
+            workspace_id=ws, task_id=res.get("task_id"), recipient_id=owner_id, channel="telegram",
+            payload={"kind": "requester_reply", "text": f"{req_name} 已回复问题：{reply[:200]}"},
+            dedupe_key=f"req:reply:{hid}")
         return "已发送回复"
 
     if action == "review_deliverable":
@@ -298,11 +302,16 @@ def run_requester_form(app, actor, form: dict) -> str:
             raise InvalidOperation("不支持的验收操作", field="decision")
         if decision in ("REVIEW_REQUIRED", "REJECTED") and not reason:
             raise InvalidOperation("退回修改时请填写意见", field="reason")
-        app.tasks.apply(actor=actor, idempotency_key=f"req:{actor.principal_id}:{nonce}", operations=[{
+        res = app.tasks.apply(actor=actor, idempotency_key=f"req:{actor.principal_id}:{nonce}", operations=[{
             "op": "update_deliverable", "deliverable_id": did, "status": decision,
             "reason": reason or f"{req_name} 验收通过",
             "evidence_type": "explicit_user", "source_ref": src,
-        }])
+        }])[0]
+        app.delivery.enqueue(
+            workspace_id=ws, task_id=res.get("task_id"), recipient_id=owner_id, channel="telegram",
+            payload={"kind": "requester_review",
+                     "text": f"{req_name} 交付物验收结论：{decision}" + (f"（{reason[:160]}）" if reason else "")},
+            dedupe_key=f"req:review:{did}:{nonce}")
         return "已确认验收通过" if decision == "ACCEPTED" else "已退回修改，对方将收到提醒并继续处理"
 
     raise InvalidOperation("不支持的操作", field="action")

@@ -385,6 +385,18 @@ class WorkbenchApp:
             if not res.get("accepted"):
                 raise InvalidOperation(res.get("reason") or "could not retract")
             return "这条消息已作废，关联任务已记下" if not res.get("duplicate") else "这条消息之前已作废"
+        if action == "import_csv":
+            from .governance_ui import run_import_csv_form
+            return run_import_csv_form(self, form)
+        if action == "publish_profile":
+            from .governance_ui import run_publish_profile_form
+            return run_publish_profile_form(self, form)
+        if action == "run_promotion_review":
+            from .promotion import review_delegations
+            res = review_delegations(self.db, now=self.clock())
+            auto_cnt = sum(1 for r in res if "promoted_to" in r)
+            rev_cnt = sum(1 for r in res if "review_requested" in r)
+            return f"已完成委托晋级评估：自动晋级 {auto_cnt} 项，生成待批建议 {rev_cnt} 项"
         if action == "human_apply":
             from .owner_ui import apply_human_request_ops
             hid = (form.get("human_action_id") or "").strip()
@@ -396,7 +408,10 @@ class WorkbenchApp:
                 task_row = (conn.execute("SELECT * FROM tasks WHERE workspace_id=? AND id=?",
                                          (ws, req_row["task_id"])).fetchone()
                             if req_row["task_id"] else None)
-            ops, message = apply_human_request_ops(req_row, task_row, form)
+                resp_row = (conn.execute("SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=?",
+                                         (ws, req_row["task_id"])).fetchone()
+                            if req_row["task_id"] else None)
+            ops, message = apply_human_request_ops(req_row, task_row, form, resp_row=resp_row)
             self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{form.get('nonce', '')}", operations=ops)
             return message
         from zoneinfo import ZoneInfo
@@ -439,7 +454,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
     from contextlib import closing
     from .owner_ui import assignable, csrf_value, notice, quick_add_form, task_panel
     from .storage import connect
-    pages = {"/calendar", "/timeline", "/projects", "/schedules", "/life", "/devices", "/devices/config", "/devices/client.zip"}
+    pages = {"/calendar", "/timeline", "/projects", "/schedules", "/life", "/devices", "/devices/config",
+             "/devices/client.zip", "/governance"}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "WorkBench/1"
@@ -500,6 +516,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             owner = who == "owner"
             csrf = csrf_value(app.owner_token) if owner else ""
             try:
+                if route == "/governance":
+                    if not owner:
+                        return self._send(403, {"code": "FORBIDDEN"})
+                    from .governance_ui import render as render_governance
+                    page = render_governance(app.db, app.owner_actor, now, csrf, notice(q))
+                    return self._send(200, page.encode("utf-8"), "text/html")
                 if route in ("/devices", "/devices/config", "/devices/client.zip"):
                     if not owner:
                         return self._send(403, {"code": "FORBIDDEN"})
@@ -577,7 +599,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if origin and origin != "null" and urlparse(origin).hostname not in hosts:
                 return self._send(403, {"code": "CROSS_ORIGIN"})
             length = int(self.headers.get("Content-Length") or 0)
-            if length > 20_000:
+            if length > 500_000:
                 return self._send(413, {"code": "TOO_LARGE"})
             form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items() if v}
             if not hmac.compare_digest(form.get("csrf", ""), csrf_value(app.owner_token)):
