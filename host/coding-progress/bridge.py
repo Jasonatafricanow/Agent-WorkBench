@@ -186,7 +186,8 @@ def http_call(config, agent, action, data):
     if status != 200:
         raise TransportError(status)
     result = envelope["result"]
-    if result.get("executor_id") != expected:
+    eid = result.get("executor_id")
+    if eid != expected and not (eid is None and action in ("memory_search", "memory_write")):
         raise TransportError("executor mismatch")
     return result
 

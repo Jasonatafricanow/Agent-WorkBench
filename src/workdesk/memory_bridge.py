@@ -116,6 +116,7 @@ class MemoryBridge:
         })
         if status == 200:
             return {
+                "executor_id": actor.principal_id,
                 "memory_user_id": user_id,
                 "mode": data.get("mode", mode),
                 "items": data.get("items") or [],
@@ -123,6 +124,7 @@ class MemoryBridge:
         if 400 <= status < 500:
             raise InvalidOperation(f"memory search rejected ({status}): {data.get('error', '')}")
         return {
+            "executor_id": actor.principal_id,
             "memory_user_id": user_id,
             "unavailable": True,
             "items": [],
@@ -175,6 +177,7 @@ class MemoryBridge:
         status, data = self._post("/upsert", payload)
         if status == 200:
             return {
+                "executor_id": actor.principal_id,
                 "id": entry_id,
                 "memory_user_id": user_id,
                 "queued": False,
@@ -196,6 +199,7 @@ class MemoryBridge:
                  json.dumps(payload, ensure_ascii=False), str(data.get("error") or status)[:200], now, now),
             )
         return {
+            "executor_id": actor.principal_id,
             "id": entry_id,
             "memory_user_id": user_id,
             "queued": True,
