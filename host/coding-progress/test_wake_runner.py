@@ -150,6 +150,10 @@ class WakeRunnerTests(unittest.TestCase):
         self.assertIn("work_memory_search", prompt)
         self.assertIn("work_memory_write", prompt)
         self.assertIsNotNone(mcp_srv)
+        import bridge
+        for act in ("memory_search", "memory_write"):
+            self.assertIn(act, bridge.ALLOWED_ACTIONS)
+            self.assertIn(act, bridge.REMOTE_EXECUTOR)
 
 
 if __name__ == "__main__":
