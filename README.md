@@ -9,6 +9,8 @@
 
 工作台是持续运转的个人工作系统：人类是工作循环中的一等参与者，但不是系统持续推进的前置条件；已授权工作在用户离线时继续，需人工判断的事项进入持久 Human Action Inbox。Progressive Delegation 允许按工作类别和证据逐步转移执行责任。SQL 记录项目、任务、执行历史、责任分配、授权范围、延期原因、等待对象与提醒；MR-Mem 提供经宿主授权的用户语义上下文，不能替代 SQL 当前任务状态。Telegram 接收需求和进度，Agent 通过固定工具门面操作，Dashboard 只读。
 
+在工作台「设备与 Agent」可手动登记每台机器的 Codex、Claude Code、Antigravity (agy) 或自定义客户端。每个执行人有独立的收件箱和开发进度卡。[多设备注册、同步范围和校验方法](host/coding-progress/README.md)
+
 ## 分支与仓库
 
 - `main`：已合入模块化后端与只读看板（[#1](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/1)、[#4](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/4)、[#5](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/5)），`quality` 工作流 172 项离线测试通过

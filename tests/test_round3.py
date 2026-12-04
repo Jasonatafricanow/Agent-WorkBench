@@ -130,6 +130,23 @@ class Round3(Base):
         self.assertEqual(view["latest_checkpoint"]["next_action"], "run integration tests")
         self.assertEqual(self.q("SELECT kind FROM wake_events WHERE id=?", out["wake_event_id"])[0][0], "agent_handoff")
 
+    def test_first_assignment_wakes_once_and_pause_withdraws_unclaimed_work(self):
+        DelegationProfileAdmin(self.db, clock=self.clock).publish(
+            owner=self.owner, work_class="reports", max_autonomy_level="agent_supervised", allowed_actions=[])
+        task = self.task()
+        assign = {"op": "assign_responsibility", "task_id": task, "expected_version": 1, "executor_id": "agent",
+                  "work_class": "reports", "autonomy_level": "agent_supervised", "reason": "check",
+                  "source_ref": SRC, "evidence_type": "explicit_user"}
+        first = self.apply(self.owner, "assign", assign)
+        self.assertEqual(first, self.apply(self.owner, "assign", assign))
+        self.assertEqual(self.q("SELECT kind,status FROM wake_events WHERE task_id=?", task),
+                         [("responsibility_changed", "pending")])
+        self.apply(self.owner, "pause", {"op": "set_responsibility_status", "status": "paused", "task_id": task,
+                                       "expected_version": 2, "reason": "wait", "source_ref": SRC,
+                                       "evidence_type": "explicit_user"})
+        self.assertEqual(self.q("SELECT status,host_run_ref FROM wake_events WHERE task_id=?", task),
+                         [("completed", "superseded")])
+
     def test_projects(self):
         p = self.apply(self.owner, "p", {"op": "create_project", "title": "Client X", "evidence_type": "explicit_user"})[0]
         self.task(key="t2", project_id=p["project_id"])
