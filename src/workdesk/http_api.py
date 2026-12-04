@@ -217,11 +217,11 @@ class WorkbenchApp:
             raise Forbidden("memory access denied")
         return {"allowed": True, "memory_user_id": f"workbench:{actor.workspace_id}"}
 
-    def check_host(self, header: str | None) -> bool:
+    def check_host(self, header: str | None, *, worker: str | None = None) -> bool:
         expected = f"Bearer {self.host_token}"
         ok = bool(header) and hmac.compare_digest(header, expected)
-        if ok:
-            self.host_seen_at = time.time()  # Host liveness for the status indicator
+        if ok and (worker or "").strip().lower() != "delivery-outbox":
+            self.host_seen_at = time.time()  # Host liveness for the status indicator (cron delivery worker excluded)
         return ok
 
     def check_status(self, header: str | None) -> bool:
@@ -250,7 +250,7 @@ class WorkbenchApp:
 
     COMPANION_ROUTES = frozenset({"/v1/tools/list_tasks", "/v1/tools/get_task", "/v1/tools/change_tasks",
                                   "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval",
-                                  "/v1/tools/record_credential_use"})
+                                  "/v1/tools/record_credential_use", "/v1/approvals/decide"})
 
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
@@ -258,7 +258,9 @@ class WorkbenchApp:
             return False
         if not hmac.compare_digest(header, f"Bearer {self.companion_token}"):
             return False
-        bot = (body.get("identity") or {}).get("bot_id") if path.startswith("/v1/tools/") else body.get("bot_id")
+        bot = ((body.get("identity") or {}).get("bot_id")
+               if (path.startswith("/v1/tools/") or path == "/v1/approvals/decide")
+               else body.get("bot_id"))
         return bot == self.companion_bot_id
 
     def companion_message(self, body: dict) -> dict:
@@ -649,7 +651,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
                 return self._send(401, {"code": "UNAUTHORIZED"})
-            host = not executor_route and app.check_host(auth)
+            host = not executor_route and app.check_host(auth, worker=self.headers.get("X-WorkBench-Worker"))
             # Nothing is read from a caller holding neither token; a companion is checked against the body below.
             if not executor and not host and not (app.companion_token and auth and hmac.compare_digest(auth, f"Bearer {app.companion_token}")):
                 return self._send(401, {"code": "UNAUTHORIZED"})
