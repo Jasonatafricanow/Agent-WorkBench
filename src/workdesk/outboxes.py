@@ -105,8 +105,8 @@ class DeliveryOutbox:
     def settle(self, *, workspace_id: str, delivery_id: str, status: str,
                provider_message_id: str | None = None) -> None:
         # "simulated": a local CLI run printed it; nothing was delivered, so it can never serve as a receipt.
-        if status not in ("sent", "failed", "unknown", "simulated"):
-            raise InvalidOperation("status must be sent, failed, unknown or simulated")
+        if status not in ("sent", "failed", "unknown", "simulated", "cancelled"):
+            raise InvalidOperation("status must be sent, failed, unknown, simulated or cancelled")
         if status == "simulated":
             status, provider_message_id = "cancelled", "cli-simulated"
         if status == "sent" and not provider_message_id:

@@ -105,9 +105,11 @@ def main() -> int:
             failed += 1
             continue
         if not ident:
-            # Recipient has no Telegram binding (e.g. web-only Portal requester); settle cleanly as skipped/failed
-            wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
-            failed += 1
+            # Recipient has no Telegram binding (uses fnOS Web Requester Portal); settle cleanly as cancelled
+            wb_post("/v1/delivery/settle", wb_token, {
+                "workspace_id": workspace, "delivery_id": did,
+                "status": "cancelled", "provider_message_id": "web-portal-only",
+            })
             continue
         bot_id, chat_id = ident
         token = workbot_token if (bot_id != "xiyue" and workbot_token) else companion_bot_token

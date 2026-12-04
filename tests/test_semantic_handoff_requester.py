@@ -160,7 +160,7 @@ class SemanticHandoffAndRequesterTests(unittest.TestCase):
 
         gao_auth = self._basic("gao", self.gao_tok)
         # Gao cannot open owner-only pages
-        for forbidden in ("/devices", "/projects", "/schedules", "/life"):
+        for forbidden in ("/devices", "/governance", "/projects", "/schedules", "/life"):
             st, _, _ = self._req("GET", forbidden, headers={"Authorization": gao_auth})
             self.assertEqual(st, 403, f"expected 403 on {forbidden}")
         # Gao cannot read owner's private task
@@ -185,6 +185,7 @@ class SemanticHandoffAndRequesterTests(unittest.TestCase):
             "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}",
         }, body=form)
         self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs.get("Location", ""), hdrs.get("Location", ""))
 
         # Verify task exists for gao AND owner, plus wake_event + outbox notice
         st, _, body2 = self._req("GET", "/", headers={"Authorization": gao_auth})
@@ -199,13 +200,121 @@ class SemanticHandoffAndRequesterTests(unittest.TestCase):
             "csrf": csrf, "nonce": "n2", "back": f"/task/{req_tid}",
             "action": "requester_note", "task_id": req_tid, "text": "补充：已上传扫描件到网盘",
         }).encode()
-        st, _, _ = self._req("POST", "/requester/ops", headers={
+        st, hdrs2, _ = self._req("POST", "/requester/ops", headers={
             "Authorization": gao_auth, "Content-Type": "application/x-www-form-urlencoded",
             "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}",
         }, body=note_form)
         self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs2.get("Location", ""), hdrs2.get("Location", ""))
         st, _, detail = self._req("GET", f"/task/{req_tid}", headers={"Authorization": gao_auth})
         self.assertIn("补充：已上传扫描件到网盘", detail.decode("utf-8"))
+
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.db)) as c:
+            notices = [r[0] for r in c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE task_id=? AND recipient_principal_id='owner'",
+                (req_tid,)).fetchall()]
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(any("新派单" in n for n in notices))
+        self.assertTrue(any("留言" in n for n in notices))
+
+    def test_owner_governance_csv_import_and_delegation_profile_admin(self):
+        import sqlite3
+        from contextlib import closing
+        from workdesk.owner_ui import csrf_value
+
+        owner_auth = self._basic("owner", self.owner_tok)
+        viewer_auth = self._basic("viewer", self.dash_tok)
+        self.assertEqual(self._req("GET", "/governance", headers={"Authorization": viewer_auth})[0], 403)
+        st, _, gov_html = self._req("GET", "/governance", headers={"Authorization": owner_auth})
+        self.assertEqual(st, 200)
+        self.assertIn("业务表 CSV 批量导入与差异对账", gov_html.decode("utf-8"))
+        self.assertIn("渐进式委托策略管理", gov_html.decode("utf-8"))
+
+        def owner_post(fields):
+            body = urlencode({"csrf": csrf_value(self.owner_tok), **fields}).encode()
+            return self._req("POST", "/owner/ops", headers={
+                "Authorization": owner_auth,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Host": f"127.0.0.1:{self.port}",
+                "Origin": f"http://127.0.0.1:{self.port}",
+            }, body=body)
+
+        # 1. Import initial CSV batch -> 2 tasks created
+        st, hdrs, _ = owner_post({
+            "nonce": "imp-1", "back": "/governance", "action": "import_csv",
+            "source_name": "专利官文表", "period": "2026-12",
+            "mapping": "案号=external_key,名称=title,官方期限=official_due_local,目标=goal",
+            "csv_text": "案号,名称,官方期限,目标\nCN-01,一通答复,2026-12-15,核对权利要求\nCN-02,年费缴纳,2026-12-20,确认费减备案\n",
+        })
+        self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs.get("Location", ""))
+
+        # 2. Import updated CSV batch -> CN-01 due moved, CN-02 missing -> owner applies both in 1 click!
+        st, hdrs, _ = owner_post({
+            "nonce": "imp-2", "back": "/governance", "action": "import_csv",
+            "source_name": "专利官文表", "period": "2026-12-B",
+            "csv_text": "案号,名称,官方期限,目标\nCN-01,一通答复,2026-12-25,核对权利要求\n",
+        })
+        self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs.get("Location", ""))
+
+        ov = self.app.tasks.overview(actor=self.owner, limit=50)
+        due_req = next(h for h in ov["my_human_actions"] if "官方截止日变了" in h["title"])
+        miss_req = next(h for h in ov["my_human_actions"] if "新表里没有了" in h["title"])
+
+        st, hdrs, _ = owner_post({"nonce": "ap-due", "back": "/", "action": "human_apply",
+                                  "human_action_id": due_req["id"], "delay_kind": "external_wait"})
+        self.assertIn("ok=", hdrs.get("Location", ""))
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=due_req["task_id"])["task"]["official_due_local"], "2026-12-25")
+
+        st, hdrs, _ = owner_post({"nonce": "ap-miss", "back": "/", "action": "human_apply",
+                                  "human_action_id": miss_req["id"]})
+        self.assertIn("ok=", hdrs.get("Location", ""))
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=miss_req["task_id"])["task"]["state"], "DONE")
+
+        # 3. Publish delegation profile via web UI + run promotion review + 1-click approve promotion
+        st, hdrs, _ = owner_post({
+            "nonce": "prof-1", "back": "/governance", "action": "publish_profile",
+            "work_class": "code-delivery", "max_autonomy_level": "agent_bounded",
+            "allowed_actions": "run_tests,open_pr", "reversible_actions": "run_tests",
+            "review_actions": "open_pr", "approval_conditions": "prod_deploy",
+            "min_verified_successes": "1", "min_acceptance_ratio": "1.0",
+            "max_rework_ratio": "0.0", "max_policy_violations": "0",
+        })
+        self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs.get("Location", ""))
+
+        # Delegate task under code-delivery at agent_supervised, submit & accept deliverable
+        res = self.app.tasks.apply(actor=self.owner, idempotency_key="del-code-1", operations=[
+            {"op": "create_task", "ref": "tc", "title": "构建自动检查流", "state": "READY",
+             "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "test"},
+            {"op": "assign_responsibility", "task_id": "$tc", "executor_id": "agy",
+             "work_class": "code-delivery", "autonomy_level": "agent_supervised",
+             "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "assign"},
+        ])
+        tc_id, tc_aid = res[0]["task_id"], res[1]["wake_event_id"]
+        self._exec(self.tok_b, "claim", {"idempotency_key": "cc-1", "assignment_id": tc_aid})
+        _, dlv = self._exec(self.tok_b, "submit_deliverable", {
+            "idempotency_key": "dc-1", "assignment_id": tc_aid,
+            "title": "CI 脚本", "artifact_ref": "ci.yml",
+        })
+        tver = self.app.tasks.read(actor=self.owner, task_id=tc_id)["task"]["version"]
+        owner_post({"nonce": "acc-c1", "back": "/", "action": "deliverable_review",
+                    "deliverable_id": dlv["result"]["deliverable_id"], "task_id": tc_id,
+                    "version": str(tver), "status": "ACCEPTED"})
+
+        # Trigger promotion review via UI -> generates promotion_review -> owner applies in 1 click!
+        st, hdrs, _ = owner_post({"nonce": "promo-scan", "back": "/governance", "action": "run_promotion_review"})
+        self.assertIn("ok=", hdrs.get("Location", ""))
+        ov2 = self.app.tasks.overview(actor=self.owner, limit=50)
+        promo_req = next(h for h in ov2["my_human_actions"] if "委托升级建议" in h["title"])
+        st, hdrs, _ = owner_post({"nonce": "promo-apply", "back": "/", "action": "human_apply",
+                                  "human_action_id": promo_req["id"]})
+        self.assertIn("ok=", hdrs.get("Location", ""))
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tc_id)["responsibility"]["autonomy_level"],
+                         "agent_bounded")
 
 
 if __name__ == "__main__":

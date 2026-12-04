@@ -532,8 +532,10 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             raise InvalidOperation("请指定一位已接入的 Agent，或单独填写其他接手人")
     def delegate(task_id):
         from .executors import REPORT_WORK_CLASS
-        return {"op": "assign_responsibility", "task_id": task_id, "executor_id": receiver, "work_class": REPORT_WORK_CLASS,
-                "autonomy_level": "agent_supervised", "allowed_actions": [], **base, "reason": "主人指派执行 Agent"}
+        wclass = (form.get("work_class") or "").strip() or REPORT_WORK_CLASS
+        alevel = (form.get("autonomy_level") or "").strip() or "agent_supervised"
+        return {"op": "assign_responsibility", "task_id": task_id, "executor_id": receiver, "work_class": wclass,
+                "autonomy_level": alevel, "allowed_actions": [], **base, "reason": "主人指派执行 Agent"}
     if action == "create":
         op = {"op": "create_task", "ref": "new", "title": form.get("title", ""), "state": form.get("state") or "READY",
               "priority": int(form.get("priority") or 2), **base, "reason": "主人在网页工作台新建"}
@@ -806,7 +808,7 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
     raise InvalidOperation("unknown action", field="action")
 
 
-def apply_human_request_ops(req_row, task_row, form: dict) -> tuple[list[dict], str]:
+def apply_human_request_ops(req_row, task_row, form: dict, resp_row=None) -> tuple[list[dict], str]:
     """Build atomic operations to respond to a decision/import human request and apply its proposed changes."""
     if not req_row["task_id"] or task_row is None:
         raise InvalidOperation("这条待办没有关联任务，请直接点确认处理", field="human_action_id")
@@ -847,8 +849,26 @@ def apply_human_request_ops(req_row, task_row, form: dict) -> tuple[list[dict], 
         if not mutate_ops:
             raise InvalidOperation("这条提议没有可应用的修改字段", field="human_action_id")
         message = "已确认并应用修改"
+    elif kind == "import_missing":
+        if task_row["state"] not in ("DONE", "CANCELLED"):
+            mutate_ops.append({
+                "op": "transition", "task_id": tid, "expected_version": expected_version,
+                "to": "DONE", **base, "reason": (form.get("reason") or "").strip() or "导入对账确认该事项已结案",
+            })
+        message = "已确认结案并完结任务"
+    elif kind == "promotion_review":
+        target_lvl = (payload.get("target_level") or "").strip()
+        if not target_lvl or resp_row is None:
+            raise InvalidOperation("缺少当前任务委托记录或目标级别", field="human_action_id")
+        mutate_ops.append({
+            "op": "assign_responsibility", "task_id": tid, "expected_version": expected_version,
+            "executor_id": resp_row["current_executor_id"], "work_class": resp_row["work_class"],
+            "autonomy_level": target_lvl, **base,
+            "reason": (form.get("reason") or "").strip() or f"主人批准委托晋级至 {target_lvl}",
+        })
+        message = f"已批准委托晋级至 {target_lvl}"
     else:
         raise InvalidOperation("这种待办不支持直接应用修改", field="human_action_id")
     respond_op = {"op": "respond_human_action", "human_action_id": req_row["id"], "status": "completed",
                   "response": {"applied": True}, **base, "reason": reason}
-    return [*mutate_ops, respond_op], message
+    return ([respond_op, *mutate_ops] if kind == "import_missing" else [*mutate_ops, respond_op]), message

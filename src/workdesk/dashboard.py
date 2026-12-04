@@ -299,7 +299,9 @@ REQ_NAV = (("work", "/", "我的派单"), ("calendar", "/calendar", "日历"), (
 
 def _page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *, sub: str = "", owner: bool = False,
           requester: bool = False, wide: bool = False) -> str:
-    entries = REQ_NAV if requester else ((*NAV, ("devices", "/devices", "设备与 Agent")) if owner else NAV)
+    entries = (REQ_NAV if requester
+               else ((*NAV, ("devices", "/devices", "设备与 Agent"), ("governance", "/governance", "导入与治理"))
+                     if owner else NAV))
     tabs = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'>{label}</a>" for key, href, label in entries)
     stamp = _local(now, tz, "%Y-%m-%d %H:%M")
     mode = "协作端" if requester else ("主人模式" if owner else "只读视图")
@@ -495,9 +497,11 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
         can_apply, needs_delay = bool(h.get("task_id") and payload.get("imported")), True
     elif kind == "import_missing":
         bits.append(f"导入表未再出现（{e(payload.get('external_key'))}），确认是否已结案")
+        can_apply = bool(h.get("task_id"))
     elif kind == "promotion_review":
         ev = payload.get("evidence") or {}
         bits.append(f"建议升到 {e(payload.get('target_level'))}（成功 {ev.get('verified_successes', 0)}/{ev.get('completed_runs', 0)}，返工 {ev.get('rework_count', 0)}）")
+        can_apply = bool(h.get("task_id") and payload.get("target_level"))
     detail = f"<div class=meta>{' · '.join(bits)}</div>" if bits else ""
     return detail, can_apply, needs_delay
 
