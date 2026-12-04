@@ -19,7 +19,7 @@ from pathlib import Path
 
 from bridge import database, digest, flush, http_call, principals, send_heartbeats, settings, state_dir, TransportError
 from device_store import store
-from sources import find_repo_dir, sanitize_text
+from sources import discover_repos, find_repo_dir, sanitize_text
 
 
 def _utc_now():
@@ -226,17 +226,35 @@ def build_prompt(agent, job, config):
     return "\n".join(lines)
 
 
+def _match_repo_from_job(job, roots):
+    root_paths = [Path(r) for r in roots]
+    if job.get("project_title"):
+        repo = find_repo_dir(job["project_title"], root_paths)
+        if repo:
+            return str(repo)
+    haystack = f"{job.get('title', '')} {job.get('goal', '')} {job.get('next_action', '')}".lower()
+    if haystack.strip():
+        candidates = []
+        for item in discover_repos(roots):
+            name = item.get("name") or ""
+            if len(name) >= 3 and name.lower() in haystack:
+                repo = find_repo_dir(name, root_paths)
+                if repo:
+                    candidates.append((len(name), str(repo)))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+    return None
+
+
 def build_command(agent, exe, prompt, config, job, agent_cfg):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
-    cwd = roots[0] if roots else str(Path.home())
-    if job.get("project_title"):
-        repo = find_repo_dir(job["project_title"], [Path(r) for r in roots])
-        if repo:
-            cwd = str(repo)
+    matched_repo = _match_repo_from_job(job, roots) if roots else None
+    cwd = matched_repo or (roots[0] if roots else str(Path.home()))
     timeout_s = int(agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900)
     if agent == "agy":
         settings_file = state_dir() / "agy-wake-settings.json"
-        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)"]
+        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)"]
         settings_file.write_text(json.dumps({"permissions": {"allow": allow}}, ensure_ascii=False, indent=2), encoding="utf-8")
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
         mode = agent_cfg.get("mode", "accept-edits")
@@ -245,7 +263,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
         model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
-        for r in roots[:4]:
+        add_dirs = [matched_repo] if (matched_repo and not agent_cfg.get("include_all_roots")) else roots[:4]
+        for r in add_dirs:
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
     if agent == "claude":
