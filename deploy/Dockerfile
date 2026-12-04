@@ -5,7 +5,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY db ./db
 COPY host/coding-progress ./host/coding-progress
-RUN pip install --no-cache-dir -e . tzdata
+RUN chmod -R a+rX /app && pip install --no-cache-dir --root-user-action=ignore -e . tzdata && chmod -R a+rX /app
 ENV WORKBENCH_DB=/data/workbench.sqlite PYTHONUNBUFFERED=1
 VOLUME ["/data"]
 EXPOSE 8790
