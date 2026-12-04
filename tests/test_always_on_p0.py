@@ -537,7 +537,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
                 f"const aprTxt = await wb.decideApproval({{ update_id: 501, chat: {{ id: 777001 }}, message_id: 801 }}, {json.dumps(apr_id)}, true);"
                 "console.log(JSON.stringify({ boardTxt, aprTxt }));"
             )
-            proc = subprocess.run([node_bin, "--input-type=module", "-e", script], env=env, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run([node_bin, "--input-type=module", "-e", script], env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             js_out = json.loads(proc.stdout.strip())
             self.assertIn("【待审批】", js_out["boardTxt"])
@@ -587,7 +587,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
                 f"const repTxt = await wb.replyHuman({{ update_id: 502, chat: {{ id: 777001 }}, message_id: 802 }}, {json.dumps(hum_id)}, '同意，先停写30秒并备份');"
                 "console.log(JSON.stringify({ repTxt }));"
             )
-            proc2 = subprocess.run([node_bin, "--input-type=module", "-e", script2], env=env, capture_output=True, text=True, timeout=15)
+            proc2 = subprocess.run([node_bin, "--input-type=module", "-e", script2], env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
             self.assertEqual(proc2.returncode, 0, proc2.stderr)
             self.assertIn("已记录答复", json.loads(proc2.stdout.strip())["repTxt"])
 

@@ -99,6 +99,37 @@ def _bump(conn, ws: str, task_id: str, now: str) -> None:
                  (now, ws, task_id))
 
 
+def _strand_expired_runs(conn, wake_ids: list[str], now: str) -> None:
+    """An Agent Run whose lease ran out without a final or failed report (crashed runner, old client,
+    machine asleep) must not leave its task silently in DOING: hand it back as READY and tell the owner,
+    the same as an explicit failed report does."""
+    marks = ",".join("?" * len(wake_ids))
+    rows = conn.execute(
+        f"""SELECT w.id, w.workspace_id, w.task_id, w.host_run_ref, t.state, t.title, ws.owner_id
+            FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+            JOIN workspaces ws ON ws.id=w.workspace_id
+            WHERE w.id IN ({marks}) AND w.host_run_ref LIKE 'executor:%'""", tuple(wake_ids)).fetchall()
+    for r in rows:
+        who = r["host_run_ref"].split(":")[1] if r["host_run_ref"].count(":") >= 2 else r["host_run_ref"]
+        if r["state"] == "DOING":
+            conn.execute("UPDATE tasks SET state='READY', version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+                         (now, r["workspace_id"], r["task_id"]))
+            conn.execute(
+                """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
+                     reason,evidence_type,source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"evt-{uuid.uuid4().hex}", r["workspace_id"], r["task_id"], SYSTEM_PRINCIPAL, "state_changed",
+                 json.dumps({"state": "DOING"}), json.dumps({"state": "READY"}),
+                 "Agent 自动执行超时未汇报，待人工核对", "system", r["id"], now, now))
+        conn.execute(
+            """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
+                 dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (f"dlv-out-{uuid.uuid4().hex}", r["workspace_id"], r["task_id"], r["owner_id"], "telegram",
+             json.dumps({"kind": "executor_unknown", "task_id": r["task_id"],
+                         "text": f"⚠️ Agent 自动执行超时未汇报，需核对\n任务：{r['title']}\n执行：{who}\n可在工作台「重新唤醒」或改派"},
+                        ensure_ascii=False),
+             f"exec-unknown:{r['id']}", now, now))
+
+
 def fire_due(database: str | Path, *, now: str, batch: int = 100) -> dict:
     """Fire every due reminder and schedule occurrence once; safe to run concurrently."""
     fired, cancelled, scheduled, expired_leases = [], [], [], []
@@ -112,6 +143,7 @@ def fire_due(database: str | Path, *, now: str, batch: int = 100) -> dict:
             conn.execute(
                 f"UPDATE wake_events SET status='unknown', lease_until=NULL, updated_at=? WHERE id IN ({marks}) AND status='leased'",
                 (now, *expired_leases))
+            _strand_expired_runs(conn, expired_leases, now)
         reminders = conn.execute(
             """SELECT r.*, t.state AS task_state, t.title AS task_title, t.requester_id, d.status AS dep_status,
                       d.awaited_outcome, m.role AS recipient_role FROM reminders r

@@ -1318,6 +1318,7 @@ class _Batch:
                         job["task_id"],
                         f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
                         dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+                    self._resume_delegators(job["task_id"], event_id, evidence)
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
@@ -1739,8 +1740,63 @@ class _Batch:
             "source_ref": f"agent-delegate:{self.actor.principal_id}",
         }, evidence, after={"from": self.actor.principal_id, "to": target, "parent_task_id": parent_task_id})
         wake_id = self._notify_executor(task_id, event_id, "agent_handoff")
-        return {"task_id": task_id, "assignment_id": wake_id, "from_executor_id": self.actor.principal_id,
-                "to_executor_id": target, "event_id": event_id, "executor_id": self.actor.principal_id}
+        result = {"task_id": task_id, "assignment_id": wake_id, "from_executor_id": self.actor.principal_id,
+                  "to_executor_id": target, "event_id": event_id, "executor_id": self.actor.principal_id}
+        if parent_task_id and not self._is_standing_card(parent_task_id):
+            result.update(self._wait_on_delegate(parent_job, task_id, target, title, evidence))
+        return result
+
+    def _wait_on_delegate(self, parent_job, child_id: str, target: str, title: str, evidence: str) -> dict:
+        """The delegating Run pauses on its own task until the delegate finishes: a prerequisite_task
+        dependency links parent -> child, the parent's wake is deferred (like ask_human), and the child's
+        final report wakes the parent again with the child's result (see _resume_delegators)."""
+        parent = self.c.execute("SELECT * FROM tasks WHERE workspace_id=? AND id=?",
+                                (self.ws, parent_job["task_id"])).fetchone()
+        if parent is None or parent["state"] in ("DONE", "CANCELLED"):
+            return {}
+        self.touched.setdefault(parent["id"], parent["version"])
+        dep_id = self.s._new_id("dep")
+        target_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (target,)).fetchone()
+        holder = (target_row["display_name"] if target_row else target)[:80]
+        awaited = f"等 {holder} 完成子任务：{title}"[:400]
+        self.c.execute(
+            """INSERT INTO dependencies(id,workspace_id,task_id,kind,awaited_outcome,
+                 responsible_principal_id,related_task_id,holder_name,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (dep_id, self.ws, parent["id"], "prerequisite_task", awaited, target, child_id, holder, self.now))
+        src = {"reason": awaited, "source_ref": parent_job["id"]}
+        self.event(parent["id"], "dependency_added", src, evidence,
+                   after={"dependency_id": dep_id, "kind": "prerequisite_task", "related_task_id": child_id,
+                          "responsible_principal_id": target, "awaited_outcome": awaited})
+        next_action = f"子任务完成后自动唤醒继续：{title}"
+        self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, parent["id"]))
+        if parent["state"] != "WAITING":
+            self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, parent["id"]))
+            self.event(parent["id"], "state_changed", src, evidence,
+                       before={"state": parent["state"]}, after={"state": "WAITING"})
+        if parent_job["status"] in ("leased", "unknown", "pending"):
+            self.c.execute("""UPDATE wake_events SET status='deferred', deferred_ref=?, lease_until=NULL, updated_at=?
+                              WHERE workspace_id=? AND id=?""", (child_id, self.now, self.ws, parent_job["id"]))
+        return {"parent_task_id": parent["id"], "parent_dependency_id": dep_id, "parent_status": "deferred"}
+
+    def _resume_delegators(self, child_id: str, event_id: str, evidence: str) -> list[str]:
+        """A delegated child finished: release every parent waiting on it and wake the parent's Agent."""
+        woken = []
+        deps = self.c.execute(
+            """SELECT id, task_id FROM dependencies WHERE workspace_id=? AND kind='prerequisite_task'
+               AND related_task_id=? AND status='open'""", (self.ws, child_id)).fetchall()
+        for dep in deps:
+            parent = self.c.execute("SELECT * FROM tasks WHERE workspace_id=? AND id=?",
+                                    (self.ws, dep["task_id"])).fetchone()
+            if parent is None:
+                continue
+            self.touched.setdefault(parent["id"], parent["version"])
+            op = {"source_ref": f"workdesk://{self.ws}/tasks/{child_id}/{event_id}", "reason": "委派的子任务已完成"}
+            self._release_wait(parent, dep["id"], op, evidence)
+            if self._has_active_agent_executor(parent["id"]):
+                ev = self.event(parent["id"], "delegate_completed", op, evidence,
+                                after={"child_task_id": child_id, "dependency_id": dep["id"]})
+                woken.append(self._notify_executor(parent["id"], ev, "agent_handoff", origin="workbench.resume"))
+        return woken
 
     def op_set_focus(self, op: dict, evidence: str) -> dict:
         self.owner_only("set NOW/NEXT focus", op)

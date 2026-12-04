@@ -203,6 +203,11 @@ def build_prompt(agent, job, config):
             lines.append("- 当前交付物列表：")
             for d in dlvs:
                 lines.append(f"  - `{d.get('id')}` {d.get('title')} (v{d.get('revision')}, {d.get('status')}) -> {d.get('artifact_ref')}")
+        for c in rctx.get("delegated_results") or []:
+            lines.append(f"- 你委派的子任务「{c.get('title')}」（{c.get('executor')} · {c.get('state')}"
+                         f"{' · 仍在等待' if c.get('waiting') else ' · 已完成'}）结果：{c.get('result') or '（无汇报）'}")
+            for d in c.get("deliverables") or []:
+                lines.append(f"  - 子任务交付物 `{d.get('id')}` {d.get('title')} (v{d.get('revision')}, {d.get('status')}) -> {d.get('artifact_ref')}")
     if job.get("done_summary"):
         tail = str(job["done_summary"]).strip()[-1000:]
         lines.append("")
@@ -219,7 +224,9 @@ def build_prompt(agent, job, config):
         f"   - 若任务全部完成并验证通过：调用 `report_progress(checkpoint_id='...', summary='中文清晰总结改了什么+验证结果', assignment_id='{job.get('assignment_id')}', final=True)` 结单；",
         f"   - 若需要主人确认/补充信息：调用 `ask_human(assignment_id='{job.get('assignment_id')}', question='...', details='...')` 挂起等待（人类答复后会自动再次唤醒你）；",
         f"   - 若需要主人显式审批高风险操作：调用 `request_approval(assignment_id='{job.get('assignment_id')}', summary='...', tool_name='...')` 挂起等待审批；",
-        f"   - 若需要转交给另一台机器或另一个 Agent：先 `list_agents()`（查看各机在线状态和本地 git 仓库）再调用 `handoff_task(...)` 交接；",
+        f"   - 若需要转交给另一台机器或另一个 Agent：先 `list_agents()`（查看各机在线状态和本地 git 仓库）再调用 `handoff_task(...)` 整单交接；",
+        f"   - 若要别的 Agent 先做一部分、做完你再继续：调用 `delegate_task(..., parent_assignment_id='{job.get('assignment_id')}')`，然后结束本轮；对方结单后你会被自动唤醒，结果在上方「委派的子任务」里；",
+        "   - 若这张任务是别人委派给你的：做完后用 `report_progress(final=True)` 结单就是回复，派单方会自动被唤醒；不要另建回执任务派回去。",
         "   - 可按需调用 `work_memory_search(query='...')` 检索历史语义上下文，并在结单前用 `work_memory_write(summary='...', task_id=..., assignment_id=...)` 沉淀关键事实结论。",
         "4. 严禁泄露任何密码、Token 或私钥到汇报中。",
     ])

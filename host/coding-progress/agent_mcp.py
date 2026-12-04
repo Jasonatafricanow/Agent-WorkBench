@@ -133,7 +133,13 @@ def server(agent):
                       parent_assignment_id: str = "", priority: int = 2,
                       completed_steps: list[str] | None = None, reason: str = "",
                       delegation_id: str = "") -> dict:
-        """Create and assign a new task (or sub-task) to another active Agent (from list_agents)."""
+        """Create and assign a new task (or sub-task) to another active Agent (from list_agents).
+
+        Pass parent_assignment_id (your current assignment) when you need the result back: your task then
+        pauses (WAITING) and you are woken automatically with the delegate's result in
+        resume_context.delegated_results once it finishes - end your Run after delegating. As the receiving
+        Agent, "replying" means finishing your own assignment with report_progress(final=True) (plus
+        submit_deliverable if any); never create a separate receipt/reply task back to the delegator."""
         config = settings()
         key = delegation_id.strip() or digest("delegate", agent, title, to_executor_id, next_action, parent_assignment_id)[:32]
         payload = {
