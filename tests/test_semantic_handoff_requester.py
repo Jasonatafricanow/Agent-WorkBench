@@ -151,6 +151,68 @@ class SemanticHandoffAndRequesterTests(unittest.TestCase):
         self.assertNotIn("进展 → 进展", text)
         self.assertIn("交接：Antigravity (agy) → Codex", text)
 
+    def test_delegate_with_parent_waits_and_child_final_resumes_delegator(self):
+        # A parent task owned by agy (delegated by codex without waiting), claimed by agy.
+        st, body = self._exec(self.tok_a, "delegate", {
+            "idempotency_key": "p-1", "title": "跨机实测父任务", "to_executor_id": "agy",
+            "next_action": "让 codex 先跑子任务再继续"})
+        self.assertEqual(st, 200)
+        parent_id, parent_aid = body["result"]["task_id"], body["result"]["assignment_id"]
+        self.assertNotIn("parent_task_id", body["result"])  # no parent -> nobody waits
+        st, _ = self._exec(self.tok_b, "claim", {"idempotency_key": "pc", "assignment_id": parent_aid})
+        self.assertEqual(st, 200)
+
+        # agy delegates a child to codex and needs the result back.
+        st, body = self._exec(self.tok_b, "delegate", {
+            "idempotency_key": "c-1", "title": "子任务：在另一台机器跑测试", "to_executor_id": "codex",
+            "next_action": "跑测试并回报", "parent_assignment_id": parent_aid})
+        self.assertEqual(st, 200, body)
+        child_id, child_aid = body["result"]["task_id"], body["result"]["assignment_id"]
+        self.assertEqual(body["result"]["parent_status"], "deferred")
+        st, agy_inbox = self._exec(self.tok_b, "inbox")
+        self.assertEqual(agy_inbox["result"]["assignments"], [])  # parent Run ended cleanly, not "unknown"
+        with write_transaction(self.db) as c:
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id=?", (parent_id,)).fetchone()[0], "WAITING")
+
+        # codex finishes the child: that final report IS the reply.
+        self.now = "2026-12-02T12:10:00Z"
+        st, b = self._exec(self.tok_a, "claim", {"idempotency_key": "cc", "assignment_id": child_aid})
+        self.assertEqual(st, 200, b)
+        st, b = self._exec(self.tok_a, "report", {"idempotency_key": "cf", "assignment_id": child_aid,
+                                                   "text": "测试 14 项全部通过", "final": True})
+        self.assertEqual(st, 200, b)
+
+        # agy is woken again on the parent with the child's result.
+        st, agy_inbox = self._exec(self.tok_b, "inbox")
+        jobs = agy_inbox["result"]["assignments"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["task_id"], parent_id)
+        self.assertEqual((jobs[0]["wake_kind"], jobs[0]["origin"]), ("agent_handoff", "workbench.resume"))
+        self.assertEqual(jobs[0]["state"], "READY")
+        res = jobs[0]["resume_context"]["delegated_results"][0]
+        self.assertEqual(res["task_id"], child_id)
+        self.assertFalse(res["waiting"])
+        self.assertIn("测试 14 项全部通过", res["result"])
+
+    def test_expired_executor_lease_hands_task_back_and_tells_owner(self):
+        from workdesk.scheduler import fire_due
+        st, body = self._exec(self.tok_a, "delegate", {
+            "idempotency_key": "x-1", "title": "会超时的任务", "to_executor_id": "agy", "next_action": "做事"})
+        aid, tid = body["result"]["assignment_id"], body["result"]["task_id"]
+        st, _ = self._exec(self.tok_b, "claim", {"idempotency_key": "xc", "assignment_id": aid, "lease_seconds": 60})
+        self.assertEqual(st, 200)
+        fire_due(self.db, now="2026-12-02T13:00:00Z")
+        with write_transaction(self.db) as c:
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()[0], "READY")
+            self.assertEqual(c.execute("SELECT status FROM wake_events WHERE id=?", (aid,)).fetchone()[0], "unknown")
+            notes = [json.loads(r[0]) for r in c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE task_id=? AND recipient_principal_id='owner'", (tid,))]
+        self.assertTrue(any(n["kind"] == "executor_unknown" and "超时" in n["text"] for n in notes))
+        fire_due(self.db, now="2026-12-02T14:00:00Z")  # idempotent: no second notice
+        with write_transaction(self.db) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM delivery_outbox WHERE dedupe_key=?",
+                                       (f"exec-unknown:{aid}",)).fetchone()[0], 1)
+
     def test_requester_portal_isolation_and_dispatch(self):
         # Owner creates a private task (gao must never see it)
         priv = self.app.tasks.apply(actor=self.owner, idempotency_key="priv-1", operations=[{
