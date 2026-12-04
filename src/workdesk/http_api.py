@@ -325,16 +325,32 @@ class WorkbenchApp:
             return "已批准" if approve else "已拒绝"
         if action == "reconcile_wake":
             status = form.get("status")
-            if status not in ("completed", "failed"):
-                raise InvalidOperation("status must be completed or failed", field="status")
+            if status not in ("completed", "failed", "rewake"):
+                raise InvalidOperation("status must be completed, failed or rewake", field="status")
             event_id = (form.get("event_id") or "").strip()
             with closing(connect(self.db)) as conn:
-                row = conn.execute("SELECT status FROM wake_events WHERE workspace_id=? AND id=?",
+                row = conn.execute("SELECT status, task_id FROM wake_events WHERE workspace_id=? AND id=?",
                                    (ws, event_id)).fetchone()
             if row is None:
                 raise NotFound("wake event not found")
             if row["status"] != "unknown":
                 raise InvalidOperation(f"wake event is already {row['status']}")
+            if status == "rewake":
+                if not row["task_id"]:
+                    raise InvalidOperation("wake event is not linked to a task")
+                self.dispatcher.settle(ws, event_id, HostOutcome("failed", f"owner-rewake:{form.get('nonce', '')}"))
+                with closing(connect(self.db)) as conn:
+                    trow = conn.execute("SELECT version FROM tasks WHERE workspace_id=? AND id=?",
+                                        (ws, row["task_id"])).fetchone()
+                if trow is None:
+                    raise NotFound("task not found")
+                feedback = (form.get("reason") or "").strip() or "主人核对异常运行后手动重新唤醒继续执行"
+                self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-rewake:{form.get('nonce', '')}", operations=[{
+                    "op": "rework_task", "task_id": row["task_id"], "expected_version": trow["version"],
+                    "feedback": feedback, "evidence_type": "explicit_user",
+                    "source_ref": f"owner-web:{form.get('nonce', '')}", "reason": feedback,
+                }])
+                return "已标记旧运行异常并重新唤醒 Agent"
             self.dispatcher.settle(ws, event_id, HostOutcome(status, f"owner-web:{form.get('nonce', '')}"))
             return "已核实完成" if status == "completed" else "已核实失败"
         if action == "reconcile_delivery":
@@ -659,8 +675,11 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         if action in ("claim", "report"):
                             op = {"op": "executor_receipt", "assignment_id": body.get("assignment_id"), "action": action,
                                   "evidence_type": "system" if action == "claim" else "reported_third_party"}
+                            if action == "claim" and "lease_seconds" in body:
+                                op["lease_seconds"] = body["lease_seconds"]
                             if action == "report":
-                                op.update(text=body.get("text"), final=body.get("final", False))
+                                op.update(text=body.get("text"), final=body.get("final", False),
+                                          failed=bool(body.get("failed", False)))
                         elif action == "checkpoint":
                             op = {"op": "executor_checkpoint", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "next_action", "completed_steps",

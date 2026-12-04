@@ -101,9 +101,17 @@ def _bump(conn, ws: str, task_id: str, now: str) -> None:
 
 def fire_due(database: str | Path, *, now: str, batch: int = 100) -> dict:
     """Fire every due reminder and schedule occurrence once; safe to run concurrently."""
-    fired, cancelled, scheduled = [], [], []
+    fired, cancelled, scheduled, expired_leases = [], [], [], []
     with write_transaction(database) as conn:
         _ensure_system(conn, now)
+        expired_leases = [r[0] for r in conn.execute(
+            "SELECT id FROM wake_events WHERE status='leased' AND lease_until IS NOT NULL AND lease_until<=? ORDER BY lease_until, id LIMIT ?",
+            (now, batch)).fetchall()]
+        if expired_leases:
+            marks = ",".join("?" * len(expired_leases))
+            conn.execute(
+                f"UPDATE wake_events SET status='unknown', lease_until=NULL, updated_at=? WHERE id IN ({marks}) AND status='leased'",
+                (now, *expired_leases))
         reminders = conn.execute(
             """SELECT r.*, t.state AS task_state, t.title AS task_title, t.requester_id, d.status AS dep_status,
                       d.awaited_outcome, m.role AS recipient_role FROM reminders r
@@ -166,7 +174,8 @@ def fire_due(database: str | Path, *, now: str, batch: int = 100) -> dict:
             (now, batch)).fetchall()
         for rule in rules:
             scheduled.extend(_fire_rule(conn, rule, now))
-    return {"reminders_fired": fired, "reminders_cancelled": cancelled, "schedule_occurrences": scheduled}
+    return {"reminders_fired": fired, "reminders_cancelled": cancelled,
+            "schedule_occurrences": scheduled, "leases_expired": expired_leases}
 
 
 def _fire_rule(conn, rule, now: str) -> list[dict]:

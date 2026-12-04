@@ -200,9 +200,11 @@ def reconcile_unknown_form(csrf: str, item: dict, back: str = "/") -> str:
                 "<input type=text name=receipt placeholder='回执编号（确认已发时必填）' maxlength=120>"
                 "<button class=primary name=status value=sent>核实已发出</button>"
                 "<button class=danger name=status value=failed>标记未发失败</button></form>")
+    rewake = ("<button name=status value=rewake>🔄 重新唤醒 Agent</button>" if item.get("task_id") else "")
     return (f"<form method=post action=/owner/ops class=inline-act>"
             f"{_hidden(csrf, back, action='reconcile_wake', event_id=item['id'])}"
             "<button class=primary name=status value=completed>核实已完成</button>"
+            f"{rewake}"
             "<button class=danger name=status value=failed>核实失败</button></form>")
 
 

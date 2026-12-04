@@ -384,6 +384,79 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertIn("class=device-form", dev_txt)
         self.assertIn(".card button.primary", dev_txt)
 
+    def test_executor_lease_expiry_doing_state_fallback_and_rewake(self):
+        from workdesk.scheduler import fire_due
+
+        # 1. Standing progress card claim keeps lease_until=NULL and stays READY
+        tid_stand, aid_stand = self._assign_task_to_agy("Antigravity (agy) 开发进度")
+        st, _ = self._exec(self.tok_agy, "claim", {"idempotency_key": "cs-1", "assignment_id": aid_stand})
+        self.assertEqual(st, 200)
+        with closing(sqlite3.connect(self.db)) as c:
+            row_s = c.execute("SELECT status, lease_until FROM wake_events WHERE id=?", (aid_stand,)).fetchone()
+        self.assertEqual(row_s, ("leased", None))
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tid_stand)["task"]["state"], "READY")
+
+        # 2. Real task claim sets bounded lease_until and moves READY -> DOING
+        tid, aid = self._assign_task_to_agy("长耗时编译打包任务")
+        st, _ = self._exec(self.tok_agy, "claim", {"idempotency_key": "cl-1", "assignment_id": aid, "lease_seconds": 120})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tid)["task"]["state"], "DOING")
+        with closing(sqlite3.connect(self.db)) as c:
+            row_l = c.execute("SELECT status, lease_until FROM wake_events WHERE id=?", (aid,)).fetchone()
+        self.assertEqual(row_l, ("leased", "2026-12-03T01:02:00Z"))
+
+        # 3. Scheduler expires overdue executor lease -> unknown (standing card untouched!)
+        self.now = "2026-12-03T01:03:00Z"
+        fired = fire_due(self.db, now=self.now)
+        self.assertIn(aid, fired["leases_expired"])
+        self.assertNotIn(aid_stand, fired["leases_expired"])
+
+        # Expired unknown assignment leaves active inbox (no auto-retry storm), but late report still succeeds
+        _, inbox_exp = self._exec(self.tok_agy, "inbox")
+        self.assertFalse(any(j["assignment_id"] == aid for j in inbox_exp["result"]["assignments"]))
+        st, _ = self._exec(self.tok_agy, "report", {
+            "idempotency_key": "late-rep-1", "assignment_id": aid,
+            "text": "超时前的部分构建日志", "final": False,
+        })
+        self.assertEqual(st, 200)
+
+        # 4. Owner sees '🔄 重新唤醒 Agent' on '/' and triggers rewake -> settles unknown & issues workbench.resume
+        st, _, home = self._req("GET", "/", headers={"Authorization": self._basic("owner", self.owner_tok)})
+        self.assertIn("重新唤醒 Agent", home.decode("utf-8"))
+        st, hdrs, _ = self._owner_post({"nonce": "rwk-unk-1", "back": "/", "action": "reconcile_wake",
+                                        "event_id": aid, "status": "rewake"})
+        self.assertEqual(st, 303)
+        self.assertIn("ok=", hdrs.get("Location", ""))
+        with closing(sqlite3.connect(self.db)) as c:
+            old_st = c.execute("SELECT status FROM wake_events WHERE id=?", (aid,)).fetchone()[0]
+        self.assertEqual(old_st, "failed")
+
+        # Dispatcher.claim() must NOT steal the executor's workbench.resume wake event!
+        self.assertIsNone(self.app.dispatcher.claim("work"))
+
+        _, inbox_res = self._exec(self.tok_agy, "inbox")
+        resumed = [j for j in inbox_res["result"]["assignments"] if j["task_id"] == tid]
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]["origin"], "workbench.resume")
+        aid2 = resumed[0]["assignment_id"]
+
+        # 5. Claim resumed job -> fallback report(failed=True) moves wake_event to unknown, DOING -> READY, alerts owner
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "cl-2", "assignment_id": aid2})
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tid)["task"]["state"], "DOING")
+        st, _ = self._exec(self.tok_agy, "report", {
+            "idempotency_key": "fb-fail-1", "assignment_id": aid2,
+            "text": "【自动唤醒 Run 结束】agy · exit=1", "final": False, "failed": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(self.app.tasks.read(actor=self.owner, task_id=tid)["task"]["state"], "READY")
+        with closing(sqlite3.connect(self.db)) as c:
+            st2 = c.execute("SELECT status, lease_until FROM wake_events WHERE id=?", (aid2,)).fetchone()
+            unk_notice = c.execute("SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                                   (f"exec-unknown:{aid2}",)).fetchone()
+        self.assertEqual(st2, ("unknown", None))
+        self.assertIsNotNone(unk_notice)
+        self.assertIn("未结单需核对", unk_notice[0])
+
 
 if __name__ == "__main__":
     unittest.main()
