@@ -1273,25 +1273,41 @@ class _Batch:
             raise Forbidden("use the registered executor channel")
         job = assignment(self.c, self.actor, op.get("assignment_id"))
         task_op = {"task_id": job["task_id"], "expected_version": job["version"], "source_ref": job["id"]}
+        is_standing = self._is_standing_card(job["task_id"])
         if op["action"] == "claim":
             if job["status"] != "pending":
                 raise VersionConflict("assignment has already been accepted")
-            self.task(task_op)
+            task = self.task(task_op)
             run = f"executor:{self.actor.principal_id}:{job['assignment_version']}"
-            self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,attempts=attempts+1,updated_at=?
-                              WHERE workspace_id=? AND id=?""", (run, self.now, self.ws, job["id"]))
+            lease_until = None
+            if not is_standing:
+                raw_lease = op.get("lease_seconds")
+                lease_sec = max(60, min(7200, int(raw_lease))) if type(raw_lease) is int else 1800
+                lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,lease_until=?,attempts=attempts+1,updated_at=?
+                              WHERE workspace_id=? AND id=?""", (run, lease_until, self.now, self.ws, job["id"]))
+            if not is_standing and task["state"] == "READY":
+                self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
+                self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
+                           evidence, before={"state": "READY"}, after={"state": "DOING"})
             event_id = self.event(job["task_id"], "executor_accepted", task_op, evidence, after={"executor_id": self.actor.principal_id})
         else:
-            if job["status"] != "leased":
+            if job["status"] not in ("leased", "unknown"):
                 raise InvalidOperation("accept the assignment before reporting")
             text = _text(op.get("text"), "text", required=True)
             if len(text) > 16000 or type(op.get("final")) is not bool:
                 raise InvalidOperation("a report needs up to 16000 characters and a boolean final flag")
+            task = self.task(task_op)
             event_id = self.op_append_progress(dict(task_op, text=text), evidence)["event_id"]
             if op["final"]:
-                self.c.execute("UPDATE wake_events SET status='completed',updated_at=? WHERE workspace_id=? AND id=?",
+                self.c.execute("UPDATE wake_events SET status='completed',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
-                if not self._is_standing_card(job["task_id"]):
+                if not is_standing:
+                    if task["state"] == "DOING":
+                        self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                                       (self.ws, job["task_id"]))
+                        self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已完成汇报，待主人验收"),
+                                   evidence, before={"state": "DOING"}, after={"state": "READY"})
                     trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
                                           (self.ws, job["task_id"])).fetchone()
                     prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
@@ -1302,6 +1318,28 @@ class _Batch:
                         job["task_id"],
                         f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
                         dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+            elif op.get("failed") and not is_standing:
+                self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
+                               (self.now, self.ws, job["id"]))
+                if task["state"] == "DOING":
+                    self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                                   (self.ws, job["task_id"]))
+                    self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 自动执行未结单，待人工核对"),
+                               evidence, before={"state": "DOING"}, after={"state": "READY"})
+                trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                      (self.ws, job["task_id"])).fetchone()
+                prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                      (self.actor.principal_id,)).fetchone()
+                who_name = prow["display_name"] if prow else self.actor.principal_id
+                snippet = text.strip().replace("\n", " ")[:240]
+                self._enqueue_owner_notice(
+                    job["task_id"],
+                    f"⚠️ Agent 自动执行未结单需核对\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
+                    dedupe_key=f"exec-unknown:{job['id']}", kind="executor_unknown")
+            elif not is_standing and job["status"] == "leased":
+                lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=1800)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self.c.execute("UPDATE wake_events SET lease_until=?,updated_at=? WHERE workspace_id=? AND id=?",
+                               (lease_until, self.now, self.ws, job["id"]))
         return {"task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
                 "executor_id": self.actor.principal_id}
 
@@ -1406,7 +1444,7 @@ class _Batch:
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
             self.event(task["id"], "state_changed", {"reason": f"等待人类答复：{question}", "source_ref": job["id"]},
                        evidence, before={"state": task["state"]}, after={"state": "WAITING"})
-        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, updated_at=? WHERE workspace_id=? AND id=?",
+        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=?",
                        (req_id, self.now, self.ws, job["id"]))
         ev_id = self.event(task["id"], "human_action_requested", {"reason": question, "source_ref": job["id"]}, evidence,
                            after={"human_action_id": req_id, "assignee": assignee, "kind": kind, "urgency": urgency})
@@ -1474,7 +1512,7 @@ class _Batch:
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
             self.event(task["id"], "state_changed", {"reason": f"挂起等待审批：{summary}", "source_ref": job["id"]},
                        evidence, before={"state": task["state"]}, after={"state": "WAITING"})
-        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, updated_at=? WHERE workspace_id=? AND id=?",
+        self.c.execute("UPDATE wake_events SET status='deferred', deferred_ref=?, lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=?",
                        (approval_id, self.now, self.ws, job["id"]))
         ev_id = self.event(task["id"], "approval_requested", {"reason": summary, "source_ref": job["id"]}, evidence,
                            after={"approval_id": approval_id, "tool_name": tool_name, "summary": summary})
@@ -1609,9 +1647,15 @@ class _Batch:
             "source_ref": job["id"],
         }
         res = self.op_handoff(handoff_op, evidence)
+        cur_state = self.c.execute("SELECT state FROM tasks WHERE workspace_id=? AND id=?",
+                                   (self.ws, job["task_id"])).fetchone()
+        if cur_state and cur_state["state"] == "DOING":
+            self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
+            self.event(job["task_id"], "state_changed", {"reason": "交接给下一位执行人等待认领", "source_ref": job["id"]},
+                       evidence, before={"state": "DOING"}, after={"state": "READY"})
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
                        (_text(op.get("next_action"), "next_action", required=True), self.ws, job["task_id"]))
-        self.c.execute("UPDATE wake_events SET status='completed', updated_at=? WHERE workspace_id=? AND id=?",
+        self.c.execute("UPDATE wake_events SET status='completed', lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=?",
                        (self.now, self.ws, job["id"]))
         return {"task_id": job["task_id"], "assignment_id": res["wake_event_id"],
                 "from_executor_id": self.actor.principal_id, "to_executor_id": res["to_executor_id"],

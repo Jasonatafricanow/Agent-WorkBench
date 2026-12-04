@@ -81,6 +81,63 @@ class WakeRunnerTests(unittest.TestCase):
             repos = sources.discover_repos([tmp])
             self.assertEqual([r["name"] for r in repos], ["demo-repo"])
 
+    def test_claude_mode_normalization_and_windows_cmd_shim(self):
+        self.assertEqual(wake_runner._normalize_claude_mode("accept-edits"), "acceptEdits")
+        self.assertEqual(wake_runner._normalize_claude_mode("bypass-permissions"), "bypassPermissions")
+        self.assertEqual(wake_runner._normalize_claude_mode(""), "acceptEdits")
+
+        cmd, _, _ = wake_runner.build_command(
+            "claude", "/usr/bin/claude", "hello", {"roots": []}, {}, {"mode": "accept-edits"}
+        )
+        self.assertIn("acceptEdits", cmd)
+        self.assertNotIn("accept-edits", cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shim_dir = Path(tmp)
+            js_dir = shim_dir / "node_modules/@openai/codex/bin"
+            js_dir.mkdir(parents=True)
+            js_file = js_dir / "codex.js"
+            js_file.write_text("console.log('ok');", encoding="utf-8")
+            node_exe = shim_dir / "node.exe"
+            node_exe.write_text("", encoding="utf-8")
+            shim = shim_dir / "codex.cmd"
+            shim.write_text('@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+            with mock.patch.object(wake_runner.os, "name", "nt"):
+                wrapped = wake_runner._wrap_windows_cmd([str(shim), "exec", "--full-auto", "prompt\nline2"])
+            self.assertEqual(wrapped[0], str(node_exe))
+            self.assertEqual(wrapped[1], str(js_file))
+            self.assertEqual(wrapped[-1], "prompt\nline2")
+
+    def test_execute_assignment_fallback_passes_failed_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_exe = tmp_path / "fake_agy.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            cfg = {
+                "principals": {"agy": "dev-agy"},
+                "assignments": {"agy": "wake-stand"},
+                "wake_runner": {"enabled": True, "agents": {"agy": {"enabled": True, "exe": str(fake_exe)}}},
+                "roots": [tmp],
+            }
+            calls = []
+
+            def fake_call(c, agent, action, payload):
+                calls.append((action, payload))
+                if action == "inbox":
+                    return {"assignments": [{"assignment_id": "wake-job-9", "task_id": "t9", "status": "pending", "title": "测试任务"}]}
+                return {"ok": True}
+
+            fake_proc = mock.Mock(returncode=1, stdout="partial out", stderr="boom")
+            with mock.patch.object(wake_runner, "state_dir", return_value=tmp_path), \
+                 mock.patch.object(wake_runner, "settings", return_value=cfg), \
+                 mock.patch.object(wake_runner.subprocess, "run", return_value=fake_proc):
+                res = wake_runner.execute_assignment("agy", "wake-job-9", call=fake_call)
+            self.assertEqual(res["status"], "reported_fallback")
+            reports = [p for act, p in calls if act == "report"]
+            self.assertEqual(len(reports), 1)
+            self.assertIs(reports[0]["final"], False)
+            self.assertIs(reports[0]["failed"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

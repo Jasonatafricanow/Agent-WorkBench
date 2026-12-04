@@ -65,7 +65,8 @@ def register_digest(database, workspace, principal, name, digest, *, connection=
             WHERE r.workspace_id=? AND r.current_executor_id=? AND r.status='active' AND r.autonomy_level!='human_executes'
               AND t.state NOT IN ('DONE','CANCELLED') AND NOT EXISTS (SELECT 1 FROM wake_events w
                 WHERE w.workspace_id=r.workspace_id AND w.task_id=r.task_id
-                AND w.origin IN ('workbench.assignment','workbench.handoff') AND w.status IN ('pending','leased','unknown'))""",
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                AND w.status IN ('pending','leased','unknown','deferred'))""",
                      (now, now, workspace, principal))
 
 
@@ -315,8 +316,12 @@ def inbox(database, actor):
 
 
 def assignment(conn, actor, assignment_id):
+    assign_rows = DISPATCH_ROWS.replace(
+        "AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
+        "AND (w.status='pending' OR (w.status IN ('leased','unknown') AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
+    )
     row = conn.execute("SELECT w.id,w.status,t.id AS task_id,t.version,r.version AS assignment_version " +
-                       DISPATCH_ROWS + " AND w.id=?", (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
+                       assign_rows + " AND w.id=?", (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
     if row is None:
         raise NotFound("assignment is no longer in this executor's inbox")
     return row

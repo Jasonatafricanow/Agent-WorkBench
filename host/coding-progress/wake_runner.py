@@ -79,24 +79,70 @@ def _release_lock(f):
         pass
 
 
+_CLAUDE_MODE_ALIASES = {
+    "accept-edits": "acceptEdits",
+    "acceptedits": "acceptEdits",
+    "bypass-permissions": "bypassPermissions",
+    "bypasspermissions": "bypassPermissions",
+    "dont-ask": "dontAsk",
+    "dontask": "dontAsk",
+}
+
+
+def _normalize_claude_mode(mode):
+    raw = (mode or "").strip()
+    if not raw:
+        return "acceptEdits"
+    return _CLAUDE_MODE_ALIASES.get(raw.lower(), raw)
+
+
+def _wrap_windows_cmd(cmd):
+    """Ensure .cmd/.bat shims work reliably under CreateProcess on Windows without cmd.exe newline mangling."""
+    if os.name != "nt" or not cmd:
+        return cmd
+    exe = str(cmd[0])
+    if not exe.lower().endswith((".cmd", ".bat")):
+        return cmd
+    shim = Path(exe)
+    if shim.is_file():
+        try:
+            import re as _re
+            txt = shim.read_text(encoding="utf-8", errors="ignore")
+            m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
+            if m:
+                script = shim.parent / m.group(1).replace("\\", "/")
+                sibling_node = shim.parent / "node.exe"
+                node_bin = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
+                if script.is_file() and node_bin:
+                    return [node_bin, str(script), *cmd[1:]]
+        except OSError:
+            pass
+    return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
+
+
 def detect_executable(agent, runner_cfg=None):
     runner_cfg = runner_cfg or {}
     explicit = (runner_cfg.get("exe") or "").strip()
     if explicit and Path(explicit).is_file():
         return explicit
+    npm_root = Path.home() / "AppData/Roaming/npm"
     candidates = {
         "agy": [
             str(Path.home() / "AppData/Local/agy/bin/agy.exe"),
             shutil.which("agy") or "",
         ],
         "claude": [
-            shutil.which("claude") or "",
             str(Path.home() / ".local/bin/claude.exe"),
-            str(Path.home() / "AppData/Roaming/npm/claude.cmd"),
+            str(Path.home() / "AppData/Local/Programs/claude/claude.exe"),
+            shutil.which("claude") or "",
+            str(npm_root / "claude.cmd"),
         ],
         "codex": [
+            str(npm_root / "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
+            str(npm_root / "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe"),
+            str(Path.home() / ".codex/.sandbox-bin/codex.exe"),
             shutil.which("codex") or "",
-            str(Path.home() / "AppData/Roaming/npm/codex.cmd"),
+            str(npm_root / "codex.cmd"),
         ],
     }
     for cand in candidates.get(agent, []):
@@ -202,10 +248,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
     if agent == "claude":
-        cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", agent_cfg.get("mode", "acceptEdits")]
+        cmode = _normalize_claude_mode(agent_cfg.get("mode"))
+        cmd = _wrap_windows_cmd([exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode])
         return cmd, cwd, timeout_s
     if agent == "codex":
-        cmd = [exe, "exec", "--full-auto", "-C", cwd, prompt]
+        cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
         return cmd, cwd, timeout_s
     raise ValueError(f"unsupported wake runner agent: {agent}")
 
@@ -345,6 +392,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
                     "idempotency_key": "wakerun-" + digest(assignment_id, started)[:24],
                     "text": note,
                     "final": False,
+                    "failed": True,
                 })
             except TransportError:
                 pass
@@ -420,7 +468,7 @@ def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None):
         if exe:
             acfg["exe"] = exe
         if mode and ag in ("agy", "claude"):
-            acfg["mode"] = mode
+            acfg["mode"] = _normalize_claude_mode(mode) if ag == "claude" else mode
         if model and ag == "agy":
             acfg["model"] = model
     store(path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
