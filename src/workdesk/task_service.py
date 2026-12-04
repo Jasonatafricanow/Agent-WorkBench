@@ -1438,6 +1438,8 @@ class _Batch:
         msg = f"💬 {who_name} 需要你答复（回复后自动唤醒继续）\n任务：{task['title']}\n问题：{question}"
         if details:
             msg += f"\n详情：{details[:400]}"
+        if assignee == self.owner_id:
+            msg += f"\n快捷回复：/reply {req_id} 你的答复内容"
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg)
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":
@@ -1505,7 +1507,7 @@ class _Batch:
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         self._enqueue_owner_notice(
             task["id"],
-            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}\n审批单：{approval_id}",
+            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
             dedupe_key=f"approval:{approval_id}", kind="approval_request")
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":

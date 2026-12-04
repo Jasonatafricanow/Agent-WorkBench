@@ -47,10 +47,15 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.owner_tok = "owner-secret-token-12345"
         self.dash_tok = "viewer-secret-token-12345"
         self.gao_tok = "gao-requester-secret-token-99999"
+        self.host_tok = "host-secret-token-1234567890"
+        self.comp_tok = "C" * 32
+        from workdesk.identity import bind_identity
+        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="777001", principal_id="owner")
         self.app = WorkbenchApp(
-            self.db, host_token="host-secret-token-1234567890",
+            self.db, host_token=self.host_tok,
             dashboard_token=self.dash_tok, dashboard_workspace="work", dashboard_principal="owner",
             owner_token=self.owner_tok, requester_tokens={"gao": self.gao_tok},
+            companion_token=self.comp_tok, companion_bot_id="xiyue",
             clock=lambda: self.now,
         )
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
@@ -456,6 +461,141 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertEqual(st2, ("unknown", None))
         self.assertIsNotNone(unk_notice)
         self.assertIn("未结单需核对", unk_notice[0])
+
+    def test_companion_telegram_approve_reply_and_host_liveness(self):
+        import os
+        import shutil
+        import subprocess
+
+        # 1. Delivery outbox cron worker header does NOT spoof Host liveness!
+        self.assertIsNone(self.app.host_seen_at)
+        st, _, _ = self._req(
+            "POST", "/v1/delivery/claim",
+            headers={
+                "Authorization": f"Bearer {self.host_tok}",
+                "X-WorkBench-Worker": "delivery-outbox",
+                "Content-Type": "application/json",
+            },
+            body=json.dumps({"workspace_id": "work", "limit": 5}).encode(),
+        )
+        self.assertEqual(st, 200)
+        self.assertIsNone(self.app.host_seen_at)
+
+        # Real Host call updates host_seen_at
+        st, _, _ = self._req(
+            "POST", "/v1/wake/claim",
+            headers={"Authorization": f"Bearer {self.host_tok}", "Content-Type": "application/json"},
+            body=json.dumps({"workspace_id": "work"}).encode(),
+        )
+        self.assertEqual(st, 200)
+        self.assertIsNotNone(self.app.host_seen_at)
+
+        # 2. Agent requests approval -> Telegram notice contains /approve & /deny commands
+        tid, aid = self._assign_task_to_agy("线上数据库迁移审批")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "ca-1", "assignment_id": aid})
+        _, apr_body = self._exec(self.tok_agy, "request_approval", {
+            "idempotency_key": "apr-tg-1",
+            "assignment_id": aid,
+            "summary": "执行 0012 迁移",
+            "tool_name": "db_migrate",
+        })
+        apr_id = apr_body["result"]["approval_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            apr_notice = c.execute("SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                                   (f"approval:{apr_id}",)).fetchone()[0]
+        self.assertIn(f"/approve {apr_id}", apr_notice)
+
+        # Forged companion decide without recorded owner Telegram message fails with 422
+        st_bad, _, _ = self._req(
+            "POST", "/v1/approvals/decide",
+            headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
+            body=json.dumps({
+                "workspace_id": "work",
+                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "777001"},
+                "approval_id": apr_id, "approve": True, "source_ref": "tg://xiyue/777001/999999",
+            }).encode(),
+        )
+        self.assertEqual(st_bad, 422)
+
+        # 3. Exercise Xiyue workbench.mjs directly via Node (or HTTP fallback if node unavailable)
+        wb_mjs = Path(__file__).resolve().parents[1] / "host/xiyue-companion/workbench.mjs"
+        node_bin = shutil.which("node")
+        if node_bin and wb_mjs.is_file():
+            env = os.environ.copy()
+            env.update({
+                "WORKBENCH_URL": f"http://127.0.0.1:{self.port}",
+                "WORKBENCH_COMPANION_TOKEN": self.comp_tok,
+                "WORKBENCH_WORKSPACE": "work",
+                "WORKBENCH_COMPANION_BOT_ID": "xiyue",
+            })
+            DummyType = "const Type={Object:()=>({}),Optional:()=>({}),Integer:()=>({}),String:()=>({}),Array:()=>({}),Record:()=>({}),Any:()=>({})};"
+            script = (
+                f"import {{ createWorkbench }} from {json.dumps(wb_mjs.as_uri())};"
+                f"{DummyType}"
+                "const wb = createWorkbench({ Type, owner: '777001' });"
+                "const boardTxt = await wb.board();"
+                f"const aprTxt = await wb.decideApproval({{ update_id: 501, chat: {{ id: 777001 }}, message_id: 801 }}, {json.dumps(apr_id)}, true);"
+                "console.log(JSON.stringify({ boardTxt, aprTxt }));"
+            )
+            proc = subprocess.run([node_bin, "--input-type=module", "-e", script], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            js_out = json.loads(proc.stdout.strip())
+            self.assertIn("【待审批】", js_out["boardTxt"])
+            self.assertIn("已批准", js_out["aprTxt"])
+        else:
+            self._req("POST", "/v1/companion/message",
+                      headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
+                      body=json.dumps({
+                          "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                          "update_id": "501", "chat_id": "777001", "message_id": "801",
+                          "external_user_id": "777001", "raw_source_ref": "tg://xiyue/777001/801",
+                      }).encode())
+            self._req("POST", "/v1/approvals/decide",
+                      headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
+                      body=json.dumps({
+                          "workspace_id": "work",
+                          "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "777001"},
+                          "approval_id": apr_id, "approve": True, "source_ref": "tg://xiyue/777001/801",
+                      }).encode())
+
+        # Agent immediately wakes with approved status!
+        _, inbox_after_apr = self._exec(self.tok_agy, "inbox")
+        resumed1 = [j for j in inbox_after_apr["result"]["assignments"] if j["task_id"] == tid]
+        self.assertEqual(len(resumed1), 1)
+        self.assertEqual(resumed1[0]["resume_context"]["latest_approval"]["status"], "approved")
+
+        # 4. Agent claims resumed job, asks owner a question -> owner replies via /reply -> auto-wakes Agent!
+        aid_r1 = resumed1[0]["assignment_id"]
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "ca-2", "assignment_id": aid_r1})
+        _, ask_body = self._exec(self.tok_agy, "ask_human", {
+            "idempotency_key": "ask-tg-1",
+            "assignment_id": aid_r1,
+            "question": "迁移前是否先停写 30 秒？",
+            "target": "owner",
+        })
+        hum_id = ask_body["result"]["human_action_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            hum_notice = c.execute("SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                                   (f"human:{hum_id}",)).fetchone()[0]
+        self.assertIn(f"/reply {hum_id}", hum_notice)
+
+        if node_bin and wb_mjs.is_file():
+            script2 = (
+                f"import {{ createWorkbench }} from {json.dumps(wb_mjs.as_uri())};"
+                f"{DummyType}"
+                "const wb = createWorkbench({ Type, owner: '777001' });"
+                f"const repTxt = await wb.replyHuman({{ update_id: 502, chat: {{ id: 777001 }}, message_id: 802 }}, {json.dumps(hum_id)}, '同意，先停写30秒并备份');"
+                "console.log(JSON.stringify({ repTxt }));"
+            )
+            proc2 = subprocess.run([node_bin, "--input-type=module", "-e", script2], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertIn("已记录答复", json.loads(proc2.stdout.strip())["repTxt"])
+
+        _, inbox_after_rep = self._exec(self.tok_agy, "inbox")
+        resumed2 = [j for j in inbox_after_rep["result"]["assignments"] if j["task_id"] == tid]
+        self.assertEqual(len(resumed2), 1)
+        self.assertEqual(resumed2[0]["resume_context"]["latest_human_response"]["response"]["reply"],
+                         "同意，先停写30秒并备份")
 
 
 if __name__ == "__main__":
