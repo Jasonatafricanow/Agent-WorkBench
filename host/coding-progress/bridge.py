@@ -126,12 +126,13 @@ class NoRedirect(HTTPRedirectHandler):
 ALLOWED_ACTIONS = (
     "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
     "heartbeat", "ask_human", "request_approval", "submit_deliverable",
+    "memory_search", "memory_write",
 )
 
 REMOTE_EXECUTOR = """import http.client,json,sys
 request=json.load(sys.stdin)
 action=request["action"]
-if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable"):
+if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","memory_search","memory_write"):
     sys.exit(2)
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
 client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),
