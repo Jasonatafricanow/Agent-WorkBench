@@ -52,6 +52,16 @@ def register_digest(database, workspace, principal, name, digest, *, connection=
             raise Forbidden("existing identity is not an active agent editor")
         existing = conn.execute("SELECT token_hash FROM executor_bindings WHERE workspace_id=? AND principal_id=?",
                                 (workspace, principal)).fetchone()
+        w_owner = conn.execute("SELECT owner_id FROM workspaces WHERE id=?", (workspace,)).fetchone()
+        if w_owner:
+            for cap in ("memory.read", "memory.write"):
+                conn.execute(
+                    """INSERT OR IGNORE INTO memory_context_grants(
+                         workspace_id, actor_principal_id, memory_user_id, capability,
+                         granted_by_principal_id, grant_source_ref, created_at
+                       ) VALUES(?,?,?,?,?,?,?)""",
+                    (workspace, principal, f"workbench:{workspace}", cap, w_owner[0], f"executor-enroll:{principal}", now),
+                )
         if existing:
             if existing[0] != digest:
                 raise InvalidOperation("a different credential is already registered for this executor")

@@ -153,7 +153,9 @@ def main(argv=None) -> int:
                            owner_token=os.environ.get("WORKBENCH_OWNER_TOKEN"),
                            companion_token=os.environ.get("WORKBENCH_COMPANION_TOKEN"),
                            companion_bot_id=os.environ.get("WORKBENCH_COMPANION_BOT_ID", "xiyue"),
-                           requester_tokens=req_tokens)
+                           requester_tokens=req_tokens,
+                           mrmem_url=os.environ.get("MRMEM_URL"),
+                           mrmem_token=os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN"))
         serve(app, host=a.host, port=a.port)
     return 0
 

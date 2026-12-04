@@ -24,7 +24,8 @@ def server(agent):
         "call ask_human or request_approval — this pauses the task cleanly and automatically wakes you once the human responds. "
         "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
         "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
-        "then handoff_task or delegate_task. Only pass final=True on an explicitly assigned business task after verification."))
+        "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
+        "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification."))
 
     def native_session(value):
         key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
@@ -210,6 +211,29 @@ def server(agent):
         if deliverable_id.strip():
             payload["deliverable_id"] = deliverable_id.strip()
         return http_call(config, agent, "submit_deliverable", payload)
+
+    @mcp.tool()
+    def work_memory_search(query: str, limit: int = 5) -> dict:
+        """Search workspace semantic memory (MR-Mem) for historical architecture decisions, conventions, and prior Run context.
+        Background reference only — current task state always comes from my_assignments."""
+        return http_call(settings(), agent, "memory_search", {"query": query, "limit": limit})
+
+    @mcp.tool()
+    def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",
+                          source_ref: str = "", session_id: str = "", note_id: str = "") -> dict:
+        """At wrap-up, write a concise factual handoff note into workspace semantic memory (MR-Mem aml-compiled-v1).
+        Record only verified facts/decisions and their source, never secrets or speculation."""
+        config = settings()
+        sess = native_session(session_id)
+        key = note_id.strip() or digest("mem-write", agent, task_id, assignment_id, summary)[:32]
+        return http_call(config, agent, "memory_write", {
+            "idempotency_key": "mem-" + key,
+            "summary": summary,
+            "task_id": task_id or None,
+            "assignment_id": assignment_id or None,
+            "session_id": sess or None,
+            "source_ref": source_ref or None,
+        })
 
     return mcp
 
