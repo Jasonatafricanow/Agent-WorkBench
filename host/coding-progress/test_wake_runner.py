@@ -155,6 +155,35 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertIn(act, bridge.ALLOWED_ACTIONS)
             self.assertIn(act, bridge.REMOTE_EXECUTOR)
 
+    def test_agy_headless_allows_command_and_scopes_matched_repo(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state"
+            state_path.mkdir()
+            roots_dir = tmp_path / "projects"
+            repo_a = roots_dir / "Agent-WorkBench"
+            repo_b = roots_dir / "OtherRepo"
+            (repo_a / ".git").mkdir(parents=True)
+            (repo_b / ".git").mkdir(parents=True)
+
+            job = {
+                "assignment_id": "w-agy-1",
+                "task_id": "t-agy-1",
+                "title": "拉取 Agent-WorkBench 最新分支并运行测试",
+                "goal": "",
+                "next_action": "git fetch origin",
+            }
+            with mock.patch.object(wake_runner, "state_dir", return_value=state_path):
+                cmd, cwd, _ = wake_runner.build_command(
+                    "agy", "C:/agy.exe", "prompt", {"roots": [str(roots_dir)]}, job, {}
+                )
+            self.assertEqual(cwd, str(repo_a))
+            settings_doc = json.loads((state_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
+            self.assertIn("command(*)", settings_doc["permissions"]["allow"])
+            add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--add-dir"]
+            self.assertEqual(add_dirs, [str(repo_a)])
+
 
 if __name__ == "__main__":
     unittest.main()
