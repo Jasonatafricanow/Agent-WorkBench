@@ -42,7 +42,8 @@ class WorkbenchApp:
                  dashboard_workspace: str | None = None, dashboard_principal: str | None = None,
                  clock: Callable[[], str] = utc_now, life_adapter=None, status_token: str | None = None,
                  owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "xiyue",
-                 requester_tokens: dict[str, str] | None = None):
+                 requester_tokens: dict[str, str] | None = None,
+                 mrmem_url: str | None = None, mrmem_token: str | None = None):
         if not host_token or len(host_token) < 16:
             raise ValueError("WORKBENCH_HOST_TOKEN must be set (16+ chars)")
         self.db = str(database)
@@ -71,8 +72,10 @@ class WorkbenchApp:
         self.tasks = SqliteTaskService(self.db, clock=clock)
         self.identities = SqlIdentityProvider(self.db)
         self.approvals = ApprovalService(self.db, clock=clock)
+        from .memory_bridge import MemoryBridge
         self.delivery = DeliveryOutbox(self.db, clock=clock)
         self.memory = MemoryPointerQueue(self.db, clock=clock)
+        self.memory_bridge = MemoryBridge(self.db, mrmem_url=mrmem_url, mrmem_token=mrmem_token, clock=clock)
         self.dispatcher = Dispatcher(self.db, host=None, clock=clock)  # Host pulls; no push port here
 
     # ----------------------------------------------------------------- routing
@@ -163,6 +166,14 @@ class WorkbenchApp:
             "/v1/memory/claim": lambda: self.memory.claim(workspace_id=ws),
             "/v1/memory/settle": lambda: self.memory.settle(workspace_id=ws, pointer_id=body["pointer_id"],
                                                             status=body["status"]),
+            "/v1/memory/replay": lambda: self.memory_bridge.replay_pending(limit=int(body.get("limit", 20))),
+            "/v1/tools/memory_search": lambda: self.memory_bridge.search(
+                self.actor(body), query=body.get("query", ""), limit=int(body.get("limit", 5)),
+                mode=body.get("mode", "auto")),
+            "/v1/tools/memory_write": lambda: self.memory_bridge.write(
+                self.actor(body), summary=body.get("summary", ""), idempotency_key=body["idempotency_key"],
+                task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
+                session_id=body.get("session_id"), source_ref=body.get("source_ref")),
             "/v1/timers/fire": lambda: fire_due(self.db, now=now),
             "/v1/notices/sweep": lambda: __import__("workdesk.notices", fromlist=["sweep"]).sweep(self.db, now=now),
             "/v1/imports/rows": lambda: __import__("workdesk.imports", fromlist=["import_rows"]).import_rows(
@@ -250,7 +261,8 @@ class WorkbenchApp:
 
     COMPANION_ROUTES = frozenset({"/v1/tools/list_tasks", "/v1/tools/get_task", "/v1/tools/change_tasks",
                                   "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval",
-                                  "/v1/tools/record_credential_use", "/v1/approvals/decide"})
+                                  "/v1/tools/record_credential_use", "/v1/approvals/decide",
+                                  "/v1/tools/memory_search", "/v1/tools/memory_write"})
 
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
@@ -668,7 +680,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
-                "/v1/executor/submit_deliverable",
+                "/v1/executor/submit_deliverable", "/v1/executor/memory_search", "/v1/executor/memory_write",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
@@ -692,6 +704,18 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = executors.roster_details(app.db, executor, now=app.clock())
                     elif action == "heartbeat":
                         result = executors.record_heartbeat(app.db, executor, body, now=app.clock())
+                    elif action == "memory_search":
+                        result = app.memory_bridge.search(
+                            executor, query=body.get("query", ""),
+                            limit=int(body.get("limit", 5)), mode=body.get("mode", "auto"),
+                        )
+                    elif action == "memory_write":
+                        result = app.memory_bridge.write(
+                            executor, summary=body.get("summary", ""),
+                            idempotency_key=body.get("idempotency_key", ""),
+                            task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
+                            session_id=body.get("session_id"), source_ref=body.get("source_ref"),
+                        )
                     else:
                         key = body.get("idempotency_key")
                         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:
@@ -809,7 +833,8 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
         while not stop.wait(timer_seconds):
             ticks += 1
             jobs = [("timers", lambda: fire_due(app.db, now=app.clock())),
-                    ("notices", lambda: sweep(app.db, now=app.clock()))]
+                    ("notices", lambda: sweep(app.db, now=app.clock())),
+                    ("memory retry", lambda: app.memory_bridge.replay_pending(limit=10))]
             if ticks % max(1, 300 // timer_seconds) == 0:       # every ~5 minutes
                 jobs.append(("watches", lambda: poll_watches(app.db, now=app.clock())))
             if ticks % max(1, 86400 // timer_seconds) == 1:     # once a day (and at start)

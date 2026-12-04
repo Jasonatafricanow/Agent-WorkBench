@@ -138,6 +138,19 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertIs(reports[0]["final"], False)
             self.assertIs(reports[0]["failed"], True)
 
+    def test_agent_mcp_exposes_memory_tools(self):
+        import agent_mcp
+        cfg = {
+            "principals": {"agy": "dev-agy"},
+            "assignments": {"agy": "wake-stand"},
+        }
+        with mock.patch.object(agent_mcp, "settings", return_value=cfg):
+            mcp_srv = agent_mcp.server("agy")
+        prompt = wake_runner.build_prompt("agy", {"assignment_id": "w1", "task_id": "t1", "title": "t"}, {"roots": []})
+        self.assertIn("work_memory_search", prompt)
+        self.assertIn("work_memory_write", prompt)
+        self.assertIsNotNone(mcp_srv)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -150,6 +150,11 @@ def revoke(database, owner, device, client=None):
             AND (? IS NULL OR client=?)""", (ws, device, client, client)).fetchall()
         if not ids:
             raise NotFound("未找到此设备或客户端")
+        now = utc_now()
         c.executemany("UPDATE memberships SET active=0 WHERE workspace_id=? AND principal_id=?", [(ws, r[0]) for r in ids])
+        c.executemany(
+            "UPDATE memory_context_grants SET revoked_at=COALESCE(revoked_at,?) WHERE workspace_id=? AND actor_principal_id=?",
+            [(now, ws, r[0]) for r in ids],
+        )
         if client is None:
-            c.execute("UPDATE coding_devices SET revoked_at=COALESCE(revoked_at,?) WHERE id=? AND workspace_id=?", (utc_now(), device, ws))
+            c.execute("UPDATE coding_devices SET revoked_at=COALESCE(revoked_at,?) WHERE id=? AND workspace_id=?", (now, device, ws))
