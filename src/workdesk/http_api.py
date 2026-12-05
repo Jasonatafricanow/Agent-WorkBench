@@ -583,7 +583,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                            owner=owner, **narrow)
                 elif route == "/timeline":
                     page = render_timeline(app.tasks, actor, app.db, now, range_kind=q.get("range", "week"),
-                                           owner=owner, **narrow)
+                                           owner=owner, kind=q.get("kind"), **narrow)
                 elif route == "/projects":
                     page = render_projects(app.tasks, actor, app.db, now, owner=owner,
                                            owner_csrf=csrf, notice=notice(q) if owner else "", **narrow)

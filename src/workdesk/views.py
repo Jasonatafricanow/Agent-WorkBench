@@ -122,12 +122,33 @@ def calendar(database: str | Path, *, actor: ActorContext, start: str, end: str,
     return {"start": start, "end": end, "items": items, "days": [{"date": d, "items": v} for d, v in sorted(days.items())]}
 
 
+TIMELINE_KIND_GROUPS = {
+    "progress": ("progress", "checkpoint_saved", "requester_note"),
+    "state": ("state_changed", "created", "delayed"),
+    "handoff": ("handoff", "responsibility_changed", "executor_accepted",
+                "human_action_requested", "human_action_responded"),
+    "deliverable": ("deliverable_submitted", "deliverable_acknowledged", "deliverable_accepted",
+                    "deliverable_rejected", "deliverable_review_required", "deliverable_registered"),
+    "waiting": ("dependency_added", "dependency_resolved", "approval_requested", "approval_decided",
+                "reminder_set", "reminder_cancelled"),
+    "run": (),  # agent runs are a separate table; handled below
+}
+
+
 def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
-             project_id: str | None = None, requester_id: str | None = None, limit: int = 300) -> dict:
-    """Task history (created, changed, delayed, delivered, done...) plus Agent runs, newest first."""
+             project_id: str | None = None, requester_id: str | None = None,
+             kind_group: str | None = None, limit: int = 300) -> dict:
+    """Task history (created, changed, delayed, delivered, done...) plus Agent runs, newest first.
+
+    kind_group narrows to a broad bucket (progress/state/handoff/deliverable/waiting/run). "run" means
+    only Agent execution records; the other groups suppress the agent_runs section.
+    """
     start, end = _window(start, end)
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise InvalidOperation("limit must be 1-1000", field="limit")
+    if kind_group is not None and kind_group not in TIMELINE_KIND_GROUPS:
+        raise InvalidOperation("kind_group must be one of " + ",".join(TIMELINE_KIND_GROUPS),
+                               field="kind_group", allowed=list(TIMELINE_KIND_GROUPS))
     conn, role, tz = _open(database, actor)
     with closing(conn):
         where, args = _task_filter(conn, actor, role, project_id, requester_id)
@@ -135,14 +156,22 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
         member = role in READ_ALL_ROLES
         # A requester sees the shared requester rule (their own events + outward milestones).
         scope, scope_args = ("", []) if member else (REQUESTER_EVENT_SCOPE, [actor.principal_id, actor.principal_id])
-        rows = conn.execute(
-            f"""SELECT e.id, e.task_id, t.title, t.state AS task_state, t.created_at AS task_created_at, e.kind,
-                       t.goal AS task_goal, t.next_action AS task_next,
-                       e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,
-                       e.occurred_at FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
-                WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow}
-                ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?""",
-            (actor.workspace_id, start, end, *scope_args, *narrow_args, limit)).fetchall()
+        kind_clause, kind_args = "", []
+        if kind_group and kind_group != "run":
+            kinds = TIMELINE_KIND_GROUPS[kind_group]
+            kind_clause = f" AND e.kind IN ({','.join('?' for _ in kinds)})"
+            kind_args = list(kinds)
+        if kind_group == "run":  # skip the task_events query entirely
+            rows = []
+        else:
+            rows = conn.execute(
+                f"""SELECT e.id, e.task_id, t.title, t.state AS task_state, t.created_at AS task_created_at, e.kind,
+                           t.goal AS task_goal, t.next_action AS task_next,
+                           e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,
+                           e.occurred_at FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
+                    WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow} {kind_clause}
+                    ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?""",
+                (actor.workspace_id, start, end, *scope_args, *narrow_args, *kind_args, limit)).fetchall()
         items = []
         for r in rows:
             after = json.loads(r["after_json"] or "{}") if r["after_json"] else {}
@@ -173,7 +202,8 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                     item["summary"] = _progress_headline(after["progress"])
                     item["local_hour"] = _hour(r["occurred_at"], tz)
             items.append(item)
-        if member:  # Agent execution record: background Runs that touched a task
+        skip_runs = kind_group is not None and kind_group != "run"
+        if member and not skip_runs:  # Agent execution record: background Runs that touched a task
             for r in conn.execute(
                     f"""SELECT w.id, w.kind, w.status, w.host_run_ref, w.updated_at, t.id AS task_id, t.title,
                                t.state AS task_state, t.created_at AS task_created_at

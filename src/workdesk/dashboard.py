@@ -322,7 +322,11 @@ def _pills(base: str, current: str, options, extra: dict) -> str:
     return f"<div class=pills>{''.join(links)}</div>"
 
 
-def _filters(base: str, actor, database, current: dict, extra: dict) -> str:
+TIMELINE_KIND_FILTERS = (("", "全部"), ("progress", "进展"), ("state", "状态/创建"), ("handoff", "交接/人工"),
+                         ("deliverable", "交付"), ("waiting", "等待/提醒"), ("run", "执行记录"))
+
+
+def _filters(base: str, actor, database, current: dict, extra: dict, *, kind_options: tuple | None = None) -> str:
     """Plain GET form; the values only narrow the caller's own view (checked again in `views`)."""
     if actor.role == "requester":
         return ""
@@ -337,9 +341,16 @@ def _filters(base: str, actor, database, current: dict, extra: dict) -> str:
         opts = "".join(f"<option value='{e(r[0])}' {'selected' if current.get(name) == r[0] else ''}>{e(r[1])}</option>"
                        for r in rows)
         return f"<label>{label} <select name={name}><option value=''>全部</option>{opts}</select></label>"
+
+    def select_kind():
+        opts = "".join(f"<option value='{e(k)}'{' selected' if current.get('kind') == k else ''}>{e(lbl)}</option>"
+                       for k, lbl in kind_options)
+        return f"<label>类型 <select name=kind>{opts}</select></label>"
+
+    kind_html = select_kind() if kind_options else ""
     hidden = "".join(f"<input type=hidden name='{e(k)}' value='{e(v)}'>" for k, v in extra.items() if v)
     return (f"<form class=filters method=get action='{base}'>{hidden}{select('project', '项目', projects)}"
-            f"{select('requester', '请求人', requesters)}<button type=submit>筛选</button></form>")
+            f"{select('requester', '请求人', requesters)}{kind_html}<button type=submit>筛选</button></form>")
 
 
 def _event_line(ev, tz, names) -> str:
@@ -983,16 +994,20 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
 
 # ------------------------------------------------------------------------------- Timeline
 def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = "week",
-                    project: str | None = None, requester: str | None = None, owner: bool = False) -> str:
+                    project: str | None = None, requester: str | None = None,
+                    kind: str | None = None, owner: bool = False) -> str:
     tz, names = _ctx(actor, database)
     range_kind = range_kind if range_kind in ("today", "week", "month") else "week"
+    kind_group = kind if kind in {k for k, _ in TIMELINE_KIND_FILTERS if k} else None
     first, after = range_window(range_kind, now, tz)
     tl = views.timeline(database, actor=actor, start=_utc(first, tz), end=_utc(after, tz),
-                        project_id=project, requester_id=requester)
+                        project_id=project, requester_id=requester, kind_group=kind_group)
     sections = "".join(_line_card(dict(line, owner_id=actor.principal_id), tz, names) for line in tl["lines"])
     head = _pills("/timeline", range_kind, (("today", "今天"), ("week", "本周"), ("month", "本月")),
-                  {"project": project, "requester": requester})
-    form = _filters("/timeline", actor, database, {"project": project, "requester": requester}, {"range": range_kind})
+                  {"project": project, "requester": requester, "kind": kind_group or ""})
+    form = _filters("/timeline", actor, database,
+                    {"project": project, "requester": requester, "kind": kind_group or ""},
+                    {"range": range_kind}, kind_options=TIMELINE_KIND_FILTERS)
     body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class="empty">这段时间没有记录</p>')
     is_req = actor.role == "requester"
     return _page("时间线", "timeline", body, now, tz, sub="一个任务一条线", owner=owner, requester=is_req)
@@ -1396,7 +1411,24 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
 
     form = _filters("/projects", actor, database, {"project": project, "requester": requester}, {})
     create = project_create_form(owner_csrf, back="/projects") if owner_csrf else ""
-    body = notice + create + form + (f"<div class=grid>{''.join(card(p) for p in pool)}</div>" if pool else '<p class="empty">没有项目</p>')
+    # Default: active/paused live in the main grid; done/cancelled fold away so they stop pulling attention.
+    # The filter stays authoritative: if the owner has picked a specific project, show whatever matched.
+    def _is_closed(p):
+        return p.get("state") in ("done", "cancelled")
+    if project:
+        active_pool, closed_pool = pool, []
+    else:
+        active_pool = [p for p in pool if not _is_closed(p)]
+        closed_pool = [p for p in pool if _is_closed(p)]
+    active_html = (f"<div class=grid>{''.join(card(p) for p in active_pool)}</div>"
+                   if active_pool else '<p class="empty">没有进行中的项目</p>')
+    closed_html = ""
+    if closed_pool:
+        closed_cards = "".join(card(p) for p in closed_pool)
+        closed_html = (f"<details class='owner' style='margin-top:12px'>"
+                       f"<summary>已完成/已取消的项目（{len(closed_pool)}）</summary>"
+                       f"<div class=grid style='margin-top:8px'>{closed_cards}</div></details>")
+    body = notice + create + form + active_html + closed_html
     return _page("项目池", "projects", body, now, tz, owner=owner)
 
 
@@ -1410,15 +1442,21 @@ def render_schedules(tasks, actor, database: str, now: str, *, project: str | No
 
     def sched_card(s):
         tpl = s.get("template") or {}
-        freq = FREQ_LABELS.get(s["frequency"], s["frequency"])
-        every = f"每 {s['interval_n']} 次 · " if (s.get("interval_n") or 1) > 1 else ""
+        n = s.get("interval_n") or 1
+        # Plain-Chinese cadence: n=1 → "每天/每周/每月 HH:MM"; n>1 → "每 N 天/周/月 HH:MM"
+        unit = {"daily": "天", "weekly": "周", "monthly": "月"}.get(s["frequency"], s["frequency"])
+        cadence = f"每 {n} {unit}" if n > 1 else FREQ_LABELS.get(s["frequency"], s["frequency"])
         st_tag = f"<span class='tag {'ok' if s['active'] else ''}'>{'启用' if s['active'] else '停用'}</span>"
-        lim = f" / {s['max_occurrences']}" if s.get("max_occurrences") else ""
+        used = s["occurrences"]
+        if s.get("max_occurrences"):
+            run_line = f" · 已触发 {used}/{s['max_occurrences']} 次（还剩 {max(0, s['max_occurrences'] - used)} 次）"
+        else:
+            run_line = f" · 已触发 {used} 次"
         proj_line = f" · 项目 {e(proj_map.get(tpl.get('project_id'), tpl.get('project_id')))}" if tpl.get("project_id") else ""
         btn = schedule_toggle_button(owner_csrf, s["id"], bool(s["active"]), back="/schedules") if owner_csrf else ""
         return (f"{st_tag}<b>{e(s['title'])}</b>"
-                f"<div class=meta>{every}{e(freq)} {e(s['local_time'])} · 下次 {e(s['next_fire_local'])}"
-                f" · 已触发 {s['occurrences']}{lim} 次{proj_line}</div>{btn}")
+                f"<div class=meta>{e(cadence)} {e(s['local_time'])} · 下次 {e(s['next_fire_local'])}"
+                f"{run_line}{proj_line}</div>{btn}")
 
     def watch_card(w):
         k = WATCH_KIND_LABELS.get(w["source_kind"], w["source_kind"])
