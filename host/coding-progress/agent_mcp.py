@@ -18,8 +18,11 @@ def server(agent):
     mcp = MCPServer("workbench-dev", instructions=(
         "This WorkBench identity belongs to " + AGENTS.get(agent, agent) + ". "
         "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
-        "and accept_assignment to bind your session. At meaningful milestones, blockers or verifications, call "
-        "report_progress with a concise, human-readable summary in the user's language (what changed, why, verification, next step). "
+        "and accept_assignment to bind your session. Report like a team member handing in work, not a running log: call "
+        "report_progress once per hand-in — when you finish an assigned task (final=True), or right before you hand it over or pause it "
+        "(ask_human, request_approval, handoff_task, delegate_task). Write it in the user's language and cover the whole stint since you took "
+        "the task: summary = what you did, done = what is now finished/verified, difficulties = problems you hit, blocker = where it is stuck, "
+        "next_step = what comes next. Do not report every milestone. "
         "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
         "call ask_human or request_approval — this pauses the task cleanly and automatically wakes you once the human responds. "
         "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
@@ -61,11 +64,18 @@ def server(agent):
 
     @mcp.tool()
     def report_progress(checkpoint_id: str, summary: str, next_step: str = "", blocker: str = "",
-                        assignment_id: str = "", session_id: str = "", final: bool = False) -> dict:
-        """Queue a human-readable development milestone, blocker or verification result. Reuse checkpoint_id when retrying.
-        Without assignment_id use the linked session or this client's progress card. final requires an explicit task."""
-        if not checkpoint_id.strip() or len(checkpoint_id) > 160 or not summary.strip() or max(map(len, (summary, next_step, blocker))) > 2000:
+                        assignment_id: str = "", session_id: str = "", final: bool = False,
+                        done: str = "", difficulties: str = "") -> dict:
+        """Hand in a report on this stint of work, the way a team member reports to their lead — once when the task
+        is finished (final=True) or when you hand it over / pause it, not at every milestone.
+        summary: what you did since taking the task. done: what is now finished and verified (required with final).
+        difficulties: problems you ran into. blocker: where it is stuck. next_step: what comes next.
+        Reuse checkpoint_id when retrying. Without assignment_id use the linked session or this client's progress card."""
+        fields = (summary, next_step, blocker, done, difficulties)
+        if not checkpoint_id.strip() or len(checkpoint_id) > 160 or not summary.strip() or max(map(len, fields)) > 2000:
             raise ValueError("provide a checkpoint ID (1–160) and a short progress summary (up to 2000 characters per field)")
+        if final and not done.strip():
+            raise ValueError("final requires done: what is now finished and verified")
         config = settings()
         session = native_session(session_id)
         with database(state_dir() / "outbox.sqlite") as db:
@@ -74,11 +84,9 @@ def server(agent):
             if final and (not assignment_id or dest == config["assignments"][agent]):
                 raise ValueError("final requires an explicitly assigned business task")
             uid = digest("checkpoint", agent, dest, session, checkpoint_id)
-            details = [summary.strip()]
-            if blocker.strip():
-                details.append("阻塞：" + blocker.strip())
-            if next_step.strip():
-                details.append("下一步：" + next_step.strip())
+            details = [label + value.strip() for label, value in (
+                ("做了什么：", summary), ("完成了什么：", done), ("遇到的困难：", difficulties),
+                ("卡在：", blocker), ("下一步：", next_step)) if value.strip()]
             payload = "\n".join(details)
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT body,final,sent FROM outbox WHERE id=?", (uid,)).fetchone()

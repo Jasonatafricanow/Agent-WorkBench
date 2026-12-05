@@ -221,7 +221,9 @@ def build_prompt(agent, job, config):
         f"2. 该任务已自动认领（assignment_id=`{job.get('assignment_id')}`）。请直接执行任务目标并做真实验证。",
         "3. 完成后务必调用 `workbench-dev` MCP 工具：",
         f"   - 若产出了具体交付物（代码提交/PR/文档/构建包）：先调用 `submit_deliverable(assignment_id='{job.get('assignment_id')}', title='...', artifact_ref='...')`（返工重提可传原 `deliverable_id` 自动升级版本号）；",
-        f"   - 若任务全部完成并验证通过：调用 `report_progress(checkpoint_id='...', summary='中文清晰总结改了什么+验证结果', assignment_id='{job.get('assignment_id')}', final=True)` 结单；",
+        "   - 汇报以交单为界：本轮只在结单、或交出去/挂起之前（ask_human、request_approval、handoff_task、delegate_task）调用一次 `report_progress`，不要每个小步骤都汇报。"
+        "汇报像下属向领导交差，覆盖领到任务以来的全过程：summary=做了什么，done=完成了什么（已验证的结果），difficulties=遇到过的困难，blocker=卡在哪，next_step=下一步；",
+        f"   - 若任务全部完成并验证通过：调用 `report_progress(checkpoint_id='...', summary='...', done='...', difficulties='...', assignment_id='{job.get('assignment_id')}', final=True)` 结单；",
         f"   - 若需要主人确认/补充信息：调用 `ask_human(assignment_id='{job.get('assignment_id')}', question='...', details='...')` 挂起等待（人类答复后会自动再次唤醒你）；",
         f"   - 若需要主人显式审批高风险操作：调用 `request_approval(assignment_id='{job.get('assignment_id')}', summary='...', tool_name='...')` 挂起等待审批；",
         f"   - 若需要转交给另一台机器或另一个 Agent：先 `list_agents()`（查看各机在线状态和本地 git 仓库）再调用 `handoff_task(...)` 整单交接；",
