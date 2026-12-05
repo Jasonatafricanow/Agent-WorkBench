@@ -65,6 +65,10 @@ def _day(ts: str, tz: ZoneInfo) -> str:
     return datetime.fromisoformat(ts[:-1] + "+00:00").astimezone(tz).date().isoformat()
 
 
+def _hour(ts: str, tz: ZoneInfo) -> str:
+    return datetime.fromisoformat(ts[:-1] + "+00:00").astimezone(tz).strftime("%Y-%m-%dT%H")
+
+
 def calendar(database: str | Path, *, actor: ActorContext, start: str, end: str,
              project_id: str | None = None, requester_id: str | None = None) -> dict:
     """Official dues, soft dues, planned starts, follow-ups and human requests in [start, end), each its
@@ -154,7 +158,9 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                 item["evidence_type"] = r["evidence_type"]
                 item["source_ref"] = r["source_ref"]
                 if r["kind"] == "progress" and isinstance(after.get("progress"), str):
+                    item["progress"] = parse_progress(after["progress"])
                     item["summary"] = _progress_headline(after["progress"])
+                    item["local_hour"] = _hour(r["occurred_at"], tz)
             items.append(item)
         if member:  # Agent execution record: background Runs that touched a task
             for r in conn.execute(
@@ -169,9 +175,26 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                               "wake_event_id": r["id"], "task_id": r["task_id"], "title": r["title"],
                               "task_state": r["task_state"], "task_created_at": r["task_created_at"],
                               "kind": r["kind"], "status": r["status"], "run_ref": r["host_run_ref"]})
+        templates = _template_topics_db(conn, actor.workspace_id) if member else set()
     items.sort(key=lambda i: i["at"], reverse=True)
     items = items[:limit]
-    return {"start": start, "end": end, "items": items, "lines": task_lines(items, start)}
+    return {"start": start, "end": end, "items": items, "lines": task_lines(items, start, templates)}
+
+
+def _template_topics_db(conn, workspace_id: str, scan: int = 3000) -> set[str]:
+    """Session openers seen word for word in 3+ different sessions across recent history are templates."""
+    seen: dict[str, set] = {}
+    for (after_json,) in conn.execute(
+            """SELECT after_json FROM task_events WHERE workspace_id=? AND kind='progress'
+               AND after_json LIKE '%主题：%' ORDER BY recorded_at DESC LIMIT ?""", (workspace_id, scan)):
+        try:
+            text = json.loads(after_json or "{}").get("progress") or ""
+        except ValueError:
+            continue
+        pr = parse_progress(text) if isinstance(text, str) else {}
+        if pr.get("topic") and pr.get("session"):
+            seen.setdefault(pr["topic"][:40], set()).add(pr["session"])
+    return {k for k, sessions in seen.items() if len(sessions) >= 3}
 
 
 def _progress_headline(raw: str) -> str:
@@ -187,10 +210,94 @@ def _progress_headline(raw: str) -> str:
     return f"{first} · {second}"[:180]
 
 
-def task_lines(items: list[dict], start: str) -> list[dict]:
+_FACT = re.compile(r"^(完成步骤|检查通过|检查失败|已修改|发起文件编辑|当前焦点|摘要)(?:（\d+）)?：(.*)$")
+_LATEST_ONLY = ("当前焦点", "摘要")  # a state, not a list: the newest report replaces it
+_RUN_END = re.compile(r"^【自动唤醒 Run 结束】(\S+) · exit=(-?\d+)")
+_RUN_CAUSES = (
+    ("headless mode cannot prompt", "无头模式没有执行命令的权限，Agent 没干活就退出了"),
+    ("Not logged in", "命令行没有登录"),
+    ("timed out", "运行超时"),
+    ("Failed to launch", "启动 Agent 程序失败"),
+)
+
+
+def parse_progress(raw: str) -> dict:
+    """Split a coding-progress report into the parts a reader needs: which session (head), what it is about
+    (topic, shown once per session), and what actually happened (facts: files changed, checks run).
+    A wake-runner end note becomes a plain-Chinese conclusion; the raw output stays as detail."""
+    lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip() and not ln.strip().startswith("来源时间")]
+    out: dict = {"head": "", "session": "", "topic": "", "facts": [], "commit": "", "text": "", "detail": ""}
+    if not lines:
+        return out
+    m = _RUN_END.match(lines[0])
+    if m:
+        body = " ".join(lines[1:])
+        cause = next((zh for key, zh in _RUN_CAUSES if key in body), "")
+        open_ = "尚未结单" in body
+        verdict = "自动执行结束，任务没有结单" if open_ else "自动执行结束"
+        if cause:
+            verdict += f"：{cause}"
+        elif m.group(2) != "0":
+            verdict += f"：异常退出（退出码 {m.group(2)}）"
+        out.update(text=verdict, detail=body[:600])
+        return out
+    if lines[0].startswith("【") and "会话" in lines[0]:
+        out["head"] = lines[0]
+        sm = re.search(r"会话 (\S+)", lines[0])
+        out["session"] = sm.group(1) if sm else lines[0]
+        rest = lines[1:]
+    else:
+        rest = lines
+    free = []
+    for ln in rest:
+        if ln.startswith("主题："):
+            out["topic"] = ln[3:].strip()
+        elif ln.startswith("最近提交："):
+            out["commit"] = ln[5:].strip()
+        else:
+            fm = _FACT.match(ln)
+            if fm:
+                val = fm.group(2).strip()
+                whole = "（如" in val or fm.group(1) in _LATEST_ONLY
+                out["facts"].append([fm.group(1), [val] if whole else [x for x in val.split("、") if x]])
+            else:
+                free.append(ln)
+    out["text"] = " ".join(free)[:400]
+    return out
+
+
+def _merge_facts(into: list, facts: list) -> None:
+    for action, values in facts:
+        slot = next((f for f in into if f[0] == action), None)
+        if action in _LATEST_ONLY:
+            if slot is None:
+                into.append([action, values[-1:]])
+            else:
+                slot[1] = values[-1:]
+            continue
+        if slot is None:
+            into.append([action, list(dict.fromkeys(values))])
+        else:
+            slot[1].extend(v for v in values if v not in slot[1])
+
+
+def template_topics(items: list[dict]) -> set[str]:
+    """Openers that recur word for word across several sessions are system templates ("This session is
+    being continued…"), not what the session is about: found by frequency, not by a hand-kept list."""
+    seen: dict[str, set] = {}
+    for it in items:
+        pr = it.get("progress") or {}
+        if pr.get("topic") and pr.get("session"):
+            seen.setdefault(pr["topic"][:40], set()).add(pr["session"])
+    return {k for k, sessions in seen.items() if len(sessions) >= 3}
+
+
+def task_lines(items: list[dict], start: str, templates: set[str] | None = None) -> list[dict]:
     """One task = one line (the shape MR-Mem uses for one thing moving forward): its stages in time order,
     grouped by local day; changes made together (same day, same person, same action/minute) are one step.
-    Distinct progress reports sharing a standing assignment wake_id stay separate or carry their summaries."""
+    Coding-progress reports of one session within the same local hour fold into one step whose facts
+    (files changed, checks) are merged; the session topic is shown on that session's first step only."""
+    templates = (templates or set()) | template_topics(items)
     lines: dict[str, dict] = {}
     for item in sorted(reversed(items), key=lambda i: i["at"]):  # oldest first, ties in recorded order
         line = lines.setdefault(item["task_id"], {
@@ -202,23 +309,48 @@ def task_lines(items: list[dict], start: str) -> list[dict]:
             line["days"].append({"date": item["local_date"], "steps": []})
         steps = line["days"][-1]["steps"]
         who = item.get("actor_id") or "agent-run"
+        pr = item.get("progress") or {}
+        session_key = (pr.get("session"), item.get("local_hour")) if pr.get("session") else None
         same_minute = bool(steps and steps[-1]["at"][:16] == item["at"][:16])
         is_standing_wake = bool(item.get("source_ref") and str(item["source_ref"]).startswith("wake-"))
         same_source = bool(steps and item.get("source_ref") and steps[-1]["source_ref"] == item.get("source_ref")
                            and (not is_standing_wake or same_minute))
-        same = bool(steps and steps[-1]["actor_id"] == who and (same_source or same_minute))
+        same_session = bool(session_key and steps and steps[-1].get("session_key") == session_key)
+        same = bool(steps and steps[-1]["actor_id"] == who and (
+            same_session if session_key or steps[-1].get("session_key") else (same_source or same_minute)))
         if not same:
             steps.append({"at": item["at"], "actor_id": who, "source_ref": item.get("source_ref"),
-                          "stages": [], "reasons": [], "summaries": []})
-            step = steps[-1]
-        else:
-            step = steps[-1]
+                          "stages": [], "reasons": [], "summaries": [], "reports": [], "session_key": session_key})
+        step = steps[-1]
+        if session_key:
+            step["until"] = item["at"]
         step["stages"].append({k: item[k] for k in ("type", "kind", "to_state", "status", "from_actor", "to_actor")
                                if item.get(k) is not None})
         if item.get("reason") and item["reason"] not in step["reasons"]:
             step["reasons"].append(item["reason"])
-        if item.get("summary") and item["summary"] not in step["summaries"]:
+        if pr and (pr.get("head") or pr.get("facts") or pr.get("text")):
+            rep = next((r for r in step["reports"] if pr.get("head") and r["head"] == pr["head"]), None)
+            if rep is None:
+                rep = {"head": pr.get("head", ""), "session": pr.get("session"), "topic": "", "facts": [],
+                       "commit": "", "text": "", "detail": ""}
+                step["reports"].append(rep)
+            topic = pr.get("topic") or ""
+            if topic and topic[:40] not in templates:
+                rep["topic"] = topic
+            _merge_facts(rep["facts"], pr.get("facts") or [])
+            rep["commit"] = pr.get("commit") or rep["commit"]
+            if pr.get("text"):
+                rep["text"], rep["detail"] = pr["text"], pr.get("detail", "")
+        elif item.get("summary") and item["summary"] not in step["summaries"]:
             step["summaries"].append(item["summary"])
+    for line in lines.values():  # the page reads newest first: a session's topic sits on its newest step only
+        reps = [rep for day in line["days"] for st in day["steps"] for rep in st.get("reports") or []]
+        topics = {rep["session"]: rep["topic"] for rep in reps if rep.get("session") and rep.get("topic")}
+        placed = set()
+        for rep in reversed(reps):  # newest first
+            sid = rep.get("session")
+            rep["topic"] = topics.get(sid, "") if sid not in placed else ""
+            placed.add(sid)
     return sorted(lines.values(), key=lambda line: line["last_at"], reverse=True)
 
 

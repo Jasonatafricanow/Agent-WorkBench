@@ -104,7 +104,7 @@ ol.thread li.ev.now:before{background:var(--warn);border-color:var(--warn)}
 ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font-weight:500}
 .pre{white-space:pre-wrap;word-break:break-word;margin:0}
 .pcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
-.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
+.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
 .fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:6px 0}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
@@ -996,9 +996,16 @@ def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = 
     return _page("时间线", "timeline", body, now, tz, sub="一个任务一条线", owner=owner, requester=is_req)
 
 
+RUN_KIND_LABELS = {"agent_handoff": "交接后自动执行", "responsibility_changed": "指派后自动执行",
+                   "human_action_completed": "答复后续跑", "approval_decided": "审批后续跑", "user_message": "收到消息后执行"}
+RUN_STATUS_LABELS = {"completed": "已结单", "unknown": "没有结单，待核对", "failed": "失败"}
+SYSTEM_NAMES = {"workbench-system": "工作台系统", "agent-run": "Agent"}
+
+
 def _stage_label(stage: dict, names=None) -> str:
     if stage.get("type") == "agent_run":
-        return f"Agent 执行 {e(stage.get('kind'))} · {e(stage.get('status'))}"
+        kind = RUN_KIND_LABELS.get(stage.get("kind"), "自动执行")
+        return f"{kind}：{RUN_STATUS_LABELS.get(stage.get('status'), e(stage.get('status')))}"
     label = KIND_LABELS.get(stage["kind"], e(stage["kind"]))
     if stage.get("to_state"):
         return f"{label}：{STATE_LABELS.get(stage['to_state'], e(stage['to_state']))}"
@@ -1010,6 +1017,8 @@ def _stage_label(stage: dict, names=None) -> str:
 
 
 def _compact_stages(stages: list[dict], names=None) -> str:
+    if len(stages) > 1:  # a bookmark saved alongside another change is part of that change
+        stages = [x for x in stages if x.get("kind") != "checkpoint_saved"] or stages
     labels = [_stage_label(x, names) for x in stages]
     out = []
     for lbl in labels:
@@ -1020,17 +1029,43 @@ def _compact_stages(stages: list[dict], names=None) -> str:
     return " → ".join(f"{lbl} × {cnt}" if cnt > 1 else lbl for lbl, cnt in out)
 
 
+def _report_html(rep: dict) -> str:
+    head = f"<div class=meta>{e(rep['head'])}</div>" if rep.get("head") else ""
+    topic = f"<div class=tl-topic>在做：{e(rep['topic'][:120])}</div>" if rep.get("topic") else ""
+    facts = []
+    for action, values in rep.get("facts") or []:
+        shown = "、".join(e(v) for v in values[:6])
+        more = f" 等 {len(values)} 项" if len(values) > 6 else ""
+        facts.append(f"<div class=tl-sum>{e(action)}：{shown}{more}</div>")
+    if rep.get("text"):
+        facts.append(f"<div class=tl-sum>{e(rep['text'])}</div>")
+    if rep.get("commit"):
+        facts.append(f"<div class=meta>最近提交：{e(rep['commit'])}</div>")
+    detail = (f"<details class=fold-list><summary>原始输出</summary><div class=meta>{e(rep['detail'])}</div></details>"
+              if rep.get("detail") else "")
+    return head + topic + "".join(facts) + detail
+
+
 def _line_card(line: dict, tz, names) -> str:
     def step(s):
         stages = _compact_stages(s["stages"], names)
+        only_progress = all(x.get("kind") == "progress" for x in s["stages"])
+        if only_progress and s.get("reports"):
+            n = len(s["stages"])
+            stages = f"进展（{n} 次汇报）" if n > 1 else "进展"
         reasons = "；".join(e(r) for r in s["reasons"])
-        who = names.get(s["actor_id"], s["actor_id"]) if s["actor_id"] != "agent-run" else "Agent"
-        src = f" · 来源 {e(s['source_ref'])}" if s.get("source_ref") and not str(s["source_ref"]).startswith("wake-") else ""
+        who = names.get(s["actor_id"]) or SYSTEM_NAMES.get(s["actor_id"], s["actor_id"])
+        ref = str(s.get("source_ref") or "")
+        src = f" · 来源 {e(ref)}" if ref.startswith(("tg://", "telegram:", "http")) else ""
+        reps = "".join(_report_html(r) for r in (s.get("reports") or []))
         sums = "".join(f"<div class=tl-sum>{e(m)}</div>" for m in (s.get("summaries") or [])[:3])
         if len(s.get("summaries") or []) > 3:
             sums += f"<div class=meta>另有 {len(s['summaries']) - 3} 条进展（点进任务查看详情）</div>"
-        return (f"<li class=step><span class=when>{_local(s['at'], tz, '%H:%M')}</span>{stages}"
-                f"{sums}<div class=meta>{e(who)}{' · ' + reasons if reasons else ''}{src}</div></li>")
+        when = _local(s["at"], tz, "%H:%M")
+        if s.get("until") and _local(s["until"], tz, "%H:%M") != when:
+            when += f"–{_local(s['until'], tz, '%H:%M')}"
+        return (f"<li class=step><span class=when>{when}</span>{stages}"
+                f"{reps}{sums}<div class=meta>{e(who)}{' · ' + reasons if reasons else ''}{src}</div></li>")
     def render_day(d):
         day_steps = list(reversed(d["steps"]))
         shown = "".join(step(s) for s in day_steps[:8])
