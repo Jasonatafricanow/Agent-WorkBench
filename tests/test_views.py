@@ -98,6 +98,29 @@ class TimelineFilters(ViewFixture):
                             project_id=self.project)
         self.assertEqual(self.ids(tl), {self.mine})
 
+    def test_kind_group_filter_keeps_only_matching_events(self):
+        self.clock.now = "2026-11-18T03:00:00Z"
+        self.apply(self.owner, "prog", {"op": "append_progress", "task_id": self.internal, "expected_version": 2,
+                                        "text": "step one", "evidence_type": "explicit_user"})
+        win = dict(start="2026-11-01T00:00:00Z", end="2026-12-01T00:00:00Z")
+        progress = views.timeline(self.db, actor=self.owner, kind_group="progress", **win)
+        self.assertTrue(progress["items"] and all(i["kind"] == "progress" for i in progress["items"]))
+        state = views.timeline(self.db, actor=self.owner, kind_group="state", **win)
+        self.assertTrue(state["items"] and all(i["kind"] in ("state_changed", "created", "delayed") for i in state["items"]))
+        waiting = views.timeline(self.db, actor=self.owner, kind_group="waiting", **win)
+        self.assertTrue(all(i["kind"] in ("dependency_added", "dependency_resolved", "approval_requested",
+                                          "approval_decided", "reminder_set", "reminder_cancelled")
+                            for i in waiting["items"]))
+        # Agent-run bucket drops task_events entirely.
+        runs = views.timeline(self.db, actor=self.owner, kind_group="run", **win)
+        self.assertTrue(all(i["type"] == "agent_run" for i in runs["items"]))
+
+    def test_kind_group_invalid_raises(self):
+        from workdesk.errors import InvalidOperation
+        with self.assertRaises(InvalidOperation):
+            views.timeline(self.db, actor=self.owner, start="2026-11-01T00:00:00Z", end="2026-12-01T00:00:00Z",
+                           kind_group="nope")
+
 
 class ProjectPool(ViewFixture):
     def test_owner_pool_groups_tasks_with_executor_and_progress(self):

@@ -230,17 +230,24 @@ def schedule_create_form(csrf: str, projects: list[tuple[str, str]] = (), back: 
     freqs = "".join(f"<option value={k}>{lbl}</option>" for k, lbl in FREQ_LABELS.items())
     proj = _project_select(projects) if projects else ""
     priorities = "".join(f"<option value={p}{' selected' if p == 2 else ''}>优先级 {p}</option>" for p in range(5))
+    # 间隔语义："每 N 个（天/周/月）"，N=1 就是每一个；"每天+2" 读作 "每 2 天一次"。
+    cadence_block = (
+        "<label class=meta>每"
+        "<input type=number name=interval min=1 max=365 value=1 style='width:72px' aria-label='间隔数'>"
+        f"<select name=frequency aria-label='频率单位'>"
+        "<option value=daily>天</option><option value=weekly>周</option><option value=monthly>月</option>"
+        "</select>一次</label>")
     inner = (f"<input type=text name=title placeholder='周期任务名称' required maxlength=200>"
-             f"<select name=frequency aria-label='频率'>{freqs}</select>"
-             "<input type=number name=interval min=1 max=365 value=1 aria-label='间隔'>"
+             f"{cadence_block}"
              "<label class=meta>开始日期 <input type=date name=start_local_date required></label>"
              "<label class=meta>时间 <input type=time name=local_time value='09:00' required></label>"
              f"{proj}<input type=text name=next_action placeholder='默认下一步（可选）' maxlength=400>"
              f"<input type=text name=goal placeholder='默认目标（可选）' maxlength=400>"
              f"<select name=priority>{priorities}</select>"
-             "<input type=number name=max_occurrences min=1 max=500 placeholder='总次数上限（可空）'>"
+             "<label class=meta>总次数上限（空=不限）<input type=number name=max_occurrences min=1 max=500 style='width:96px' placeholder='不限'></label>"
              "<label class=meta><input type=checkbox name=due_at_occurrence value=1 checked> 触发时刻记为期望完成</label>"
-             "<button class=primary>新建周期任务</button>")
+             "<button class=primary>新建周期任务</button>"
+             "<div class=meta style='flex:1 1 100%'>举例：间隔填 2、单位选 周、开始 2026-12-08、时间 09:00，就是从 12 月 8 日起 <b>每 2 周一</b>早上 9 点触发一次。总次数上限只在想限定一个固定次数时填。</div>")
     return f"<section class=owner style='margin-bottom:12px'><h2>新建周期任务</h2>{_post(csrf, back, inner, action='create_schedule')}</section>"
 
 
