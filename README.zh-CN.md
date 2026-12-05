@@ -54,6 +54,13 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 
 尚未完成：真实 Telegram 机器人接线、MR-Mem 消费记忆发件箱、生产部署。这些接通之前，不能算完整的生产系统。
 
+## 设计取舍与已知限制
+
+- **事务里不跑模型。** WorkBench 不调用模型、不发消息，这些归 Agent Host。Webhook、定时器、子 Agent 回写都只是往 `wake_events` 收件箱插一行（按 `(origin, origin_event_id)` 去重），并发唤醒只占毫秒级的写锁，不会让模型调用挡在锁里。
+- **每个 workspace 只有一条后台 lane。** 并发唤醒在派发前排队，而不是在写锁上互相等。代价是吞吐上限就是一个 Run 的时长，一个慢 Run（租约默认 600 秒）会压住后面的定时器和 Webhook。聊天回复走 Host 自己的按会话 lane；聊天和后台 Run 同时改同一任务时，靠 `expected_version` 让后到者重读，代价是浪费一次模型调用。
+- **租约过期变成 `unknown`，从不自动重跑。** WorkBench 无法知道副作用是否已经发生，所以交给人或 Host 账本对账，而不是执行两次。
+- **先 SQLite，后 PostgreSQL。** 单机 SQLite + WAL 适合一个人在 NAS 上用。曾有四条规则只因 SQLite 全库写锁才成立，已在 PostgreSQL 上复现并改成数据库约束（[ADR-0004](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md)）。没有测过的：高负载下的写吞吐，目前没有压测。
+
 ## 延伸阅读
 
 - [ADR-0003：责任转移与人类参与](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)：核心设计
