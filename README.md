@@ -63,6 +63,7 @@ Not finished: live Telegram bot wiring, MR-Mem consuming the memory outbox, and 
 
 ## Read next
 
+- [ARCHITECTURE.md](ARCHITECTURE.md): one-page map of module dependencies, interface contracts and pitfalls already hit
 - [ADR-0003: Progressive Delegation](docs/ADR-0003-PROGRESSIVE-DELEGATION.md): the core design
 - [ADR-0004: concurrency invariants enforced by the database](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md): four rules that only held because SQLite serializes every writer, reproduced on PostgreSQL and moved into database constraints
 - [Project blueprint](docs/PROJECT_BLUEPRINT.md) (Chinese): why the work is split this way, data flow, state machine, failure handling
