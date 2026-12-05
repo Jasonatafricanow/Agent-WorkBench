@@ -137,6 +137,7 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
         scope, scope_args = ("", []) if member else (REQUESTER_EVENT_SCOPE, [actor.principal_id, actor.principal_id])
         rows = conn.execute(
             f"""SELECT e.id, e.task_id, t.title, t.state AS task_state, t.created_at AS task_created_at, e.kind,
+                       t.goal AS task_goal, t.next_action AS task_next,
                        e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,
                        e.occurred_at FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
                 WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow}
@@ -148,7 +149,8 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
             item = {"type": "task_event", "at": r["occurred_at"], "local_date": _day(r["occurred_at"], tz),
                     "event_id": r["id"], "task_id": r["task_id"], "title": r["title"], "kind": r["kind"],
                     "actor_id": r["actor_id"], "reason": r["reason"], "task_state": r["task_state"],
-                    "task_created_at": r["task_created_at"]}
+                    "task_created_at": r["task_created_at"], "task_goal": r["task_goal"] or "",
+                    "task_next": r["task_next"] or ""}
             if r["kind"] == "state_changed":
                 item["to_state"] = after.get("state")
             elif r["kind"] == "handoff":
@@ -313,7 +315,9 @@ def task_lines(items: list[dict], start: str, templates: set[str] | None = None)
         line = lines.setdefault(item["task_id"], {
             "task_id": item["task_id"], "title": item["title"], "state": item.get("task_state"),
             "first_at": item["at"], "last_at": item["at"], "earlier": (item.get("task_created_at") or start) < start,
-            "days": []})
+            "goal": item.get("task_goal") or "", "next_action": item.get("task_next") or "", "days": []})
+        line["goal"] = line["goal"] or item.get("task_goal") or ""
+        line["next_action"] = line["next_action"] or item.get("task_next") or ""
         line["last_at"] = item["at"]
         if not line["days"] or line["days"][-1]["date"] != item["local_date"]:
             line["days"].append({"date": item["local_date"], "steps": []})

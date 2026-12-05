@@ -106,7 +106,7 @@ ol.thread li.ev.now:before{background:var(--warn);border-color:var(--warn)}
 ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font-weight:500}
 .pre{white-space:pre-wrap;word-break:break-word;margin:0}
 .pcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
-.story{margin:6px 0;font-size:14px;line-height:1.6;color:var(--ink)}.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
+.digest{display:grid;grid-template-columns:4.5em 1fr;gap:2px 10px;margin:6px 0 4px;font-size:14px}.digest dt{color:var(--muted);font-size:12px;line-height:1.7}.digest dd{margin:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.6}.digest-head{margin:10px 0 0;font-size:13px}.muted{color:var(--muted)}.story{margin:6px 0;font-size:14px;line-height:1.6;color:var(--ink)}.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
 .fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:6px 0}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
@@ -1210,6 +1210,114 @@ def _day_story(day: dict, full_names, tz, owner_id=None) -> str:
     return events + "".join(paras)
 
 
+_PROBLEM_KINDS = ("deliverable_rejected", "deliverable_review_required", "rework_requested")
+_RESULT_KINDS = ("deliverable_submitted", "deliverable_registered", "deliverable_accepted",
+                 "delegate_completed", "dependency_resolved", "approval_decided", "human_action_responded")
+
+
+def _bucket(st: dict, text: str) -> str:
+    """Which of the five digest rows an event sentence belongs to."""
+    kind, to_state, reason = st.get("kind"), st.get("to_state"), st.get("reason") or ""
+    if kind in _PROBLEM_KINDS or to_state == "BLOCKED" or (to_state == "READY" and ("超时" in reason or "未结单" in reason)):
+        return "problem"
+    if kind == "progress" and (st.get("said") or "").startswith("自动执行结束"):
+        return "problem" if "没有结单" in st["said"] else ""
+    if kind in _RESULT_KINDS or to_state in ("DONE", "CANCELLED") or (
+            to_state == "READY" and ("完成汇报" in reason or "验收" in reason)):
+        return "result"
+    return "did"
+
+
+def _row(label: str, text: str, empty: str = "") -> str:
+    if not text and not empty:
+        return ""
+    body = e(text) if text else f"<span class=muted>{e(empty)}</span>"
+    return f"<dt>{label}</dt><dd title='{e(text)}'>{body}</dd>"
+
+
+def _chain(items: list[str], keep: int = 4) -> str:
+    items = list(dict.fromkeys(i for i in items if i))
+    if len(items) > keep:
+        items = items[:1] + ["…"] + items[-(keep - 1):]
+    return " → ".join(items)
+
+
+def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bool = False) -> str:
+    """The day at a glance, five fixed rows: 做了什么 / 为什么 / 遇到问题 / 结果 / 停在. Coding sessions
+    get the same five rows per project. Everything else lives in the folded detail."""
+    names = _story_names(full_names, owner_id)
+    did, problems, results, why = [], [], [], ""
+    for s in day["steps"]:
+        kinds = {st.get("kind") for st in s["stages"]}
+        for st in s["stages"]:
+            if st.get("kind") == "handoff" and "created" in kinds:
+                continue
+            if st.get("kind") in ("created", "responsibility_changed", "handoff") and not why and st.get("reason"):
+                why = st["reason"].split("；")[0]
+            if st.get("kind") == "progress" and (st.get("said") or "").startswith("自动执行结束"):
+                cause = st["said"].split("：", 1)[1] if "：" in st["said"] else ""
+                if "没有结单" in st["said"]:
+                    problems.append(f"自动执行没结单{('：' + cause) if cause else ''}")
+                continue
+            text = _sentence(st, names)
+            if st.get("kind") == "created":
+                ho = next((x for x in s["stages"] if x.get("kind") == "handoff"), None)
+                if ho:
+                    text = f"{names.get(ho.get('from_actor'), ho.get('from_actor'))} 派单给 {names.get(ho.get('to_actor'), ho.get('to_actor'))}"
+            if not text:
+                continue
+            text = _with_short_names(text, full_names, names)
+            {"problem": problems, "result": results, "did": did}.get(_bucket(st, text), []).append(text)
+    if any("：" in p for p in problems):  # a concrete cause makes the generic note redundant
+        problems = [p for p in problems if "没做完就退出" not in p]
+    why = why or line.get("goal") or ""
+    if latest:
+        state = STATE_LABELS.get(line.get("state"), line.get("state") or "")
+        stop = f"{state}{('：' + line['next_action']) if line.get('next_action') else ''}"
+    else:
+        stop = (did + results + problems)[-1] if (did or results or problems) else ""
+    out = ""
+    if did or problems or results:
+        out += ("<dl class=digest>" + _row("做了什么", _chain(did)) + _row("为什么", _short(why, 80))
+                + _row("遇到问题", "；".join(dict.fromkeys(problems))) + _row("结果", "；".join(dict.fromkeys(results)), "还没有")
+                + _row("停在", stop) + "</dl>")
+    sessions: dict = {}
+    for s in day["steps"]:
+        for rep in s.get("reports") or []:
+            if not rep.get("head"):
+                continue
+            proj = rep["head"].split("】")[0].lstrip("【")
+            bm = re.search(r"分支 (\S+)", rep["head"])
+            g = sessions.setdefault(proj, {"first": s["at"], "last": s.get("until") or s["at"], "facts": [],
+                                           "topic": "", "commit": "", "branch": ""})
+            g["branch"] = g["branch"] or (bm.group(1) if bm else "")
+            g["last"] = s.get("until") or s["at"]
+            views._merge_facts(g["facts"], rep.get("facts") or [])
+            g["topic"] = rep.get("topic") or g["topic"]
+            g["commit"] = rep.get("commit") or g["commit"]
+    for proj, g in sessions.items():
+        facts = dict((a, v) for a, v in g["facts"])
+        span = _local(g["first"], tz, "%H:%M")
+        if _local(g["last"], tz, "%H:%M") != span:
+            span += f"–{_local(g['last'], tz, '%H:%M')}"
+        done = facts.get("完成步骤") or []
+        files = (facts.get("已修改") or []) + (facts.get("发起文件编辑") or [])
+        did_s = "；".join(_short(x, 30) for x in done[-2:]) + (f" 等 {len(done)} 件" if len(done) > 2 else "")
+        if not did_s and files:
+            did_s = f"改了 {len(files)} 处文件"
+        ok, bad = facts.get("检查通过") or [], facts.get("检查失败") or []
+        res = [x for x in (f"提交 {_short(g['commit'], 60)}" if g["commit"] else "",
+                           f"检查 {len(ok)} 项通过" if ok else "",
+                           f"动了 {len(files)} 处文件" if files and done else "") if x]
+        branch = f" · {g['branch']}" if g["branch"] else ""
+        out += (f"<div class=digest-head><b>{e(proj)}</b>{e(branch)} <span class=muted>{span}</span></div>"
+                "<dl class=digest>" + _row("做了什么", did_s) + _row("为什么", _short(g["topic"], 80))
+                + _row("遇到问题", "检查失败：" + "、".join(bad[:3]) if bad else "")
+                + _row("结果", "；".join(res), "还没有")
+                + _row("停在", _short((facts.get("当前焦点") or [""])[-1], 80)) + "</dl>")
+    return out or "<p class=muted>只有记录性的变动，见明细</p>"
+
+
 def _line_card(line: dict, tz, names) -> str:
     def step(s):
         stages = _compact_stages(s["stages"], names)
@@ -1233,8 +1341,11 @@ def _line_card(line: dict, tz, names) -> str:
     def render_day(d):
         day_steps = list(reversed(d["steps"]))
         detail = "".join(step(x) for x in day_steps[:40])
-        return (f"<li class=day><b>{e(d['date'][5:])}</b>{_day_story(d, names, tz, line.get("owner_id"))}"
-                f"<details class=fold-list><summary>明细 {len(day_steps)} 步</summary><ul>{detail}</ul></details></li>")
+        latest = d is line["days"][-1]
+        return (f"<li class=day><b>{e(d['date'][5:])}</b>"
+                f"{_day_digest(d, line, names, tz, line.get('owner_id'), latest)}"
+                f"<details class=fold-list><summary>明细 {len(day_steps)} 步</summary>"
+                f"{_day_story(d, names, tz, line.get('owner_id'))}<ul>{detail}</ul></details></li>")
     days = "".join(render_day(d) for d in reversed(line["days"]))
     first, last = _local(line["first_at"], tz, "%m-%d"), _local(line["last_at"], tz, "%m-%d")
     span = first if first == last else f"{first} → {last}"
