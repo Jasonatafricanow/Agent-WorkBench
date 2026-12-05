@@ -3,6 +3,21 @@
 > **Standalone SQL-backed workflow and task workbench for multi-agent hosts.**  
 > `main` now holds the modular `src/workdesk/` SQLite backend, progressive delegation (`ADR-0003`), five-view read-only work/life dashboard, `pi-workbot` host reference, and **172 passing offline tests** (`quality` CI green; merged via [#1](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/1), [#4](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/4), [#5](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/5)). Live Telegram bot-token deployment and `MR-Mem` compilation pointer consumption remain in progress ([MR-Mem #22](https://github.com/Jasonatafricanow/MR-Mem/pull/22), open drafts [#2](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/2) / [#3](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/3)).
 
+```mermaid
+flowchart TB
+  EV["Telegram messages /<br/>external events"] --> WB
+  subgraph WB["Agent-WorkBench (SQL authority)"]
+    direction TB
+    T["tasks · events · timers ·<br/>dependencies · reminders"]
+    DL["progressive delegation<br/>(ADR-0003)"]
+    HI["Human Action Inbox"]
+  end
+  WB -->|"durable wake event"| H["Agent host<br/>sessions, runs, tool permissions"]
+  H -->|"fixed tool facade"| WB
+  H -.->|"authorised, read-only context"| MRM["MR-Mem<br/>semantic memory"]
+  WB --> DSH["read-only dashboard<br/>work · calendar · timeline · projects · life"]
+```
+
 **首先阅读：[责任转移与人类参与核心设计 ADR-0003](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)**，然后阅读 [总体蓝图、设计推导与整体框架](docs/PROJECT_BLUEPRINT.md)（为什么这样分工、数据流、状态机、模块依赖、故障与分阶段实施）。对应的跨仓边界见 [协作协议矩阵](docs/CROSS_REPO_INTERFACE_MATRIX.md)。
 
 **GitHub 开发状态：领域内核、HTTP/看板与工作 bot 框架已合入 `main`；真实 Telegram 接线与 MR-Mem 编译消费未完成。**
