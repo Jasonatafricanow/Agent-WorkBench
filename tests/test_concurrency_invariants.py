@@ -9,9 +9,10 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
+from workdesk import dispatcher as dispatcher_mod
 from workdesk.dispatcher import Dispatcher
 from workdesk.runtime_bridge import WakeEvent, WakeEventStore
 from workdesk.storage import SCHEMA, migrate
@@ -82,6 +83,52 @@ class OneBackgroundLeaseTests(Base):
         [t.join() for t in threads]
         self.assertEqual(len([g for g in got if g]), 1)
         self.assertEqual(len(self.q("SELECT 1 FROM wake_events WHERE status='leased'")), 1)
+
+
+class _SkipFastPath:
+    """Connection proxy that hides live leases from Dispatcher.claim's fast-path check, as a second
+    claimer under PostgreSQL READ COMMITTED might, so the lease UPDATE itself meets the index."""
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.lstrip().startswith("SELECT 1 FROM wake_events") and "status='leased'" in sql:
+            return self._conn.execute("SELECT 1 WHERE 0")
+        return self._conn.execute(sql, *args)
+
+
+class ClaimSavepointTests(Base):
+    def _patch_fast_path(self):
+        real = dispatcher_mod.write_transaction
+
+        @contextmanager
+        def wrapped(db):
+            with real(db) as conn:
+                yield _SkipFastPath(conn)
+        dispatcher_mod.write_transaction = wrapped
+        self.addCleanup(setattr, dispatcher_mod, "write_transaction", real)
+
+    def test_lane_conflict_yields_and_keeps_the_expiry_update(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            _wake(c, "live", "leased")
+            c.execute("""INSERT INTO wake_events(id,workspace_id,origin,origin_event_id,kind,source_ref,status,
+                           host_run_ref,lease_until,created_at,updated_at)
+                         VALUES('expired','ws','test','expired','timer_fired','s','leased','inline',?,?,?)""",
+                      ("2026-11-17T00:00:00Z", NOW, NOW))
+            _wake(c, "next")
+        self._patch_fast_path()
+        self.assertIsNone(Dispatcher(self.db, FakeHost(), clock=self.clock).claim("ws"))
+        self.assertEqual(dict(self.q("SELECT id,status FROM wake_events")),
+                         {"live": "leased", "expired": "unknown", "next": "pending"})
+
+    def test_other_integrity_errors_are_not_swallowed(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            _wake(c, "next")
+            c.execute("""CREATE TRIGGER boom BEFORE UPDATE OF status ON wake_events WHEN NEW.status='leased'
+                         BEGIN SELECT RAISE(ABORT, 'some other constraint'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            Dispatcher(self.db, FakeHost(), clock=self.clock).claim("ws")
+        self.assertEqual(self.q("SELECT status FROM wake_events"), [("pending",)])
 
 
 class MigrationPreStepTests(unittest.TestCase):

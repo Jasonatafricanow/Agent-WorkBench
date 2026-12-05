@@ -89,11 +89,13 @@ class DeliveryOutbox:
                     row["task_state"] in ("DONE", "CANCELLED") or row["reminder_status"] == "cancelled"
                     or row["dep_status"] in ("resolved", "cancelled"))
                 if stale:
-                    conn.execute("UPDATE delivery_outbox SET status='cancelled', updated_at=? WHERE id=?", (now, row["id"]))
+                    conn.execute("UPDATE delivery_outbox SET status='cancelled', updated_at=? WHERE id=? AND status='pending'",
+                                 (now, row["id"]))
                     continue
                 later = quiet_until(now, json.loads(row["prefs"] or "{}"), row["tz"])
                 if later:
-                    conn.execute("UPDATE delivery_outbox SET not_before=?, updated_at=? WHERE id=?", (later, now, row["id"]))
+                    conn.execute("UPDATE delivery_outbox SET not_before=?, updated_at=? WHERE id=? AND status='pending'",
+                                 (later, now, row["id"]))
                     continue
                 # `AND status='pending'` + rowcount: without SQLite's global write lock two claimers can select
                 # the same row; only the one whose UPDATE still matches may send it (ADR-0004).
@@ -138,14 +140,16 @@ class MemoryPointerQueue:
     def enqueue(self, *, workspace_id: str, task_event_id: str, scope: str, source_ref: str) -> dict:
         now = self._clock()
         with write_transaction(self._db) as conn:
-            existing = conn.execute("SELECT id FROM memory_outbox WHERE task_event_id=?", (task_event_id,)).fetchone()
-            if existing:
-                return {"pointer_id": existing["id"], "duplicate": True}
+            # Insert first and let task_event_id UNIQUE arbitrate (ADR-0004): a SELECT-then-INSERT gives the
+            # loser an IntegrityError instead of "duplicate" once writers are not globally serialized.
             pointer_id = f"mem-{uuid.uuid4().hex}"
-            conn.execute(
+            if conn.execute(
                 """INSERT INTO memory_outbox(id,task_event_id,workspace_id,scope,source_ref,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?)""", (pointer_id, task_event_id, workspace_id, scope, source_ref, now, now))
-            return {"pointer_id": pointer_id}
+                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(task_event_id) DO NOTHING""",
+                    (pointer_id, task_event_id, workspace_id, scope, source_ref, now, now)).rowcount:
+                return {"pointer_id": pointer_id}
+            existing = conn.execute("SELECT id FROM memory_outbox WHERE task_event_id=?", (task_event_id,)).fetchone()
+            return {"pointer_id": existing["id"], "duplicate": True}
 
     def claim(self, *, workspace_id: str, limit: int = 20, lease_seconds: int = 300) -> list[dict[str, Any]]:
         now = self._clock()

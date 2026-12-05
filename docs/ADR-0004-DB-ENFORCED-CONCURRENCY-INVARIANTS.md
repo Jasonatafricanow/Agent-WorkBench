@@ -54,8 +54,9 @@ conflict as an ordinary outcome:
 | Rule | Before | After |
 |---|---|---|
 | One background Run per workspace | `SELECT … leased` then `UPDATE` | Partial unique index `uq_wake_one_background_lease ON wake_events(workspace_id) WHERE status='leased' AND COALESCE(host_run_ref,'')<>'inline'`. The SELECT stays as a fast path. The lease runs inside `SAVEPOINT lease`; a conflict on *that* index (`is_lane_conflict`) means "lane busy" and `claim` returns `None`; any other integrity error is re-raised. |
-| Idempotency receipt | `SELECT` receipt, run batch, `INSERT` receipt | `INSERT … ON CONFLICT DO NOTHING` the receipt **first** (same transaction), run the batch, fill in the result (asserting exactly one row). A second writer with the same key waits on the key, then reads the committed receipt. An unknown workspace still raises `Forbidden`, not a foreign-key crash. |
-| Outbox lease (`delivery_outbox`, `memory_outbox`) | `UPDATE … WHERE id=?` | `UPDATE … WHERE id=? AND status='pending'`; only rows whose update matched are returned. |
+| Idempotency receipt | `SELECT` receipt, run batch, `INSERT` receipt | `INSERT … ON CONFLICT DO NOTHING` the receipt **first** (same transaction), run the batch, fill in the result (asserting exactly one row). A second writer with the same key waits on the key, then reads the committed receipt. An unknown workspace is checked **before** the insert and raises `Forbidden` (catching the foreign-key error afterwards would not port: PostgreSQL aborts the transaction). |
+| Outbox lease (`delivery_outbox`, `memory_outbox`) | `UPDATE … WHERE id=?` | `UPDATE … WHERE id=? AND status='pending'`; only rows whose update matched are returned. The "stale → cancelled" and quiet-hours updates in the same claim carry the same guard, so they cannot overwrite a row another worker has just leased. |
+| Memory pointer dedupe | `SELECT` then `INSERT` | `INSERT … ON CONFLICT(task_event_id) DO NOTHING`, then read the existing row (`duplicate: true`). |
 | Wake-event dedupe | `SELECT` then `INSERT` | `INSERT … ON CONFLICT(workspace_id,origin,origin_event_id) DO NOTHING`, compare on conflict. |
 
 Inline chat turns (`host_run_ref='inline'`) keep their own lane and are excluded from the index.
@@ -67,21 +68,28 @@ workspace: the one leased earliest (`updated_at`, then id) stays `leased`, the r
 
 ## Verification
 
-- `tests/test_concurrency_invariants.py` (10 tests). Three fail on the previous code: a second lease
-  written directly to the table, `WakeEventStore.claim` (which never had the lane check), and the
-  legacy-data migration. The parallel-dispatch and receipt tests are regression guards: SQLite's lock
+- `tests/test_concurrency_invariants.py` (12 tests). Four fail on the previous code: a second lease
+  written directly to the table, `WakeEventStore.claim` (which never had the lane check), and the two
+  legacy-data migration tests. Two more pin the round-1 fixes: a lane conflict met by the lease UPDATE
+  itself (fast path hidden) yields `None` and keeps the expiry update; a non-lane integrity error is
+  re-raised. On SQLite a failed statement does not abort the transaction, so the first of these guards
+  the behaviour, and case 1c/1d of the PostgreSQL script is the evidence for the savepoint. The parallel-dispatch and receipt tests are regression guards: SQLite's lock
   hides those races, so they pass on both versions, and the PostgreSQL script is the evidence for them.
-- Full suite: 193 tests pass.
-- Two rounds of independent review by agents that had not seen the change. Round 1 found: the lane
-  conflict was swallowed for *any* integrity error, the PostgreSQL transaction-abort trap (1c), a
-  foreign-key crash replacing `Forbidden` for unknown workspaces, and overstated wording in this ADR.
-  All four were fixed in this branch.
+- Full suite: 195 tests pass.
+- Two rounds of independent review by agents that had not seen the change.
+  - Round 1 found: the lane conflict was swallowed for *any* integrity error, the PostgreSQL
+    transaction-abort trap (1c), a foreign-key crash replacing `Forbidden` for unknown workspaces, and
+    overstated wording in this ADR.
+  - Round 2 found nothing blocking. It found: the stale/quiet-hours outbox updates could still overwrite
+    a fresh lease; `MemoryPointerQueue.enqueue` was still SELECT-then-INSERT; the FK fallback would fail
+    on PostgreSQL; no test covered the two round-1 fixes; the lane-conflict match was a substring.
+  All of these were fixed in this branch.
 
 ## Consequences
 
 - Moving to PostgreSQL no longer silently breaks these four rules. What still has to change at that
-  point: `sqlite3.IntegrityError` → the driver's `unique_violation` (and `is_lane_conflict` → the
-  constraint name), `?` placeholders, and the migration pre-step's `strftime(…'now')`.
+  point: `sqlite3.IntegrityError` → the driver's `unique_violation` (and `is_lane_conflict`, which
+  matches SQLite's exact message, → the constraint name), `?` placeholders, and the migration pre-step's `strftime(…'now')`.
 - `WakeEventStore.claim` now also respects the one-lane rule (it used to lease a second event).
 
 ## Not covered (still rely on SQLite's global lock)
@@ -93,5 +101,7 @@ constraint, an explicit row lock (`SELECT … FOR UPDATE` on the owning row), or
 - Responsibility hand-offs and visibility checks that read one row and write another.
 - Outbox claims are correct but not concurrent-friendly: under PostgreSQL they should select with
   `FOR UPDATE SKIP LOCKED` so parallel workers take different rows.
+- A lease that expired becomes `unknown`, and `unknown`/`deferred` events do not hold the lane. A Run
+  that outlives its lease therefore lets a second Run start. This is existing behaviour, unchanged here.
 - Test suites that build their database from `db/schema.sql` alone (e.g. `test_runtime_bridge.py`) run
   without the 0008 index; production paths use `migrate()`.
