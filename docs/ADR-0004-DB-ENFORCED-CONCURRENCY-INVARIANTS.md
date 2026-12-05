@@ -87,6 +87,10 @@ workspace: the one leased earliest (`updated_at`, then id) stays `leased`, the r
 
 ## Consequences
 
+- The receipt rule assumes READ COMMITTED: the losing writer's `ON CONFLICT DO NOTHING` waits for the
+  winner, and its next `SELECT` takes a fresh snapshot. Under REPEATABLE READ that `SELECT` still reads
+  the transaction's first snapshot and finds no receipt. `apply()` raises a clear error in that case;
+  a connection pool must not raise the isolation level for this path (or must retry the transaction).
 - Moving to PostgreSQL no longer silently breaks these four rules. What still has to change at that
   point: `sqlite3.IntegrityError` → the driver's `unique_violation` (and `is_lane_conflict`, which
   matches SQLite's exact message, → the constraint name), `?` placeholders, and the migration pre-step's `strftime(…'now')`.
