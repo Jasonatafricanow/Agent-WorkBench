@@ -7,6 +7,8 @@ the Life view reads Facetide through `LifeStateAdapter` and is shown to the work
 """
 from __future__ import annotations
 
+import re
+
 import json
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -104,7 +106,7 @@ ol.thread li.ev.now:before{background:var(--warn);border-color:var(--warn)}
 ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font-weight:500}
 .pre{white-space:pre-wrap;word-break:break-word;margin:0}
 .pcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
-.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
+.story{margin:6px 0;font-size:14px;line-height:1.6;color:var(--ink)}.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
 .fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:6px 0}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
@@ -987,7 +989,7 @@ def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = 
     first, after = range_window(range_kind, now, tz)
     tl = views.timeline(database, actor=actor, start=_utc(first, tz), end=_utc(after, tz),
                         project_id=project, requester_id=requester)
-    sections = "".join(_line_card(line, tz, names) for line in tl["lines"])
+    sections = "".join(_line_card(dict(line, owner_id=actor.principal_id), tz, names) for line in tl["lines"])
     head = _pills("/timeline", range_kind, (("today", "今天"), ("week", "本周"), ("month", "本月")),
                   {"project": project, "requester": requester})
     form = _filters("/timeline", actor, database, {"project": project, "requester": requester}, {"range": range_kind})
@@ -1046,6 +1048,168 @@ def _report_html(rep: dict) -> str:
     return head + topic + "".join(facts) + detail
 
 
+def _short(text: str, n: int = 60) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[:n] + "…"
+
+
+_CLIENT_NAME = re.compile(r"^(?:.*\()?([A-Za-z][\w-]*)\)?\s*·\s*(\S+)\s*\[[0-9a-f]+\]$")
+
+
+def _story_names(names: dict, owner_id: str | None) -> dict:
+    """Short names for prose: "Antigravity (agy) · JSCSR [18ea8f13]" -> "JSCSR 的 agy", "Antigravity (agy)" -> "agy",
+    the owner reading the page -> "你"."""
+    out = {}
+    for pid, name in names.items():
+        name = str(name or pid)
+        m = _CLIENT_NAME.match(name)
+        if m:
+            out[pid] = f"{m.group(2)} 的 {m.group(1)}"
+        else:
+            m2 = re.match(r"^.+\(([A-Za-z][\w-]*)\)$", name)
+            out[pid] = m2.group(1) if m2 else name
+    if owner_id:
+        out[owner_id] = "你"
+    return out
+
+
+def _with_short_names(text: str, names: dict, short: dict) -> str:
+    for pid, full in sorted(names.items(), key=lambda kv: -len(str(kv[1] or ""))):
+        if full and short.get(pid) and full != short[pid]:
+            text = text.replace(str(full), short[pid])
+    return text
+
+
+def _sp(name: str) -> str:
+    """"agy 接单" but "你接单": a space only after a Latin-script name."""
+    return f"{name} " if name and name[-1].isascii() else name
+
+
+def _sentence(st: dict, names) -> str:
+    """One event as a plain sentence; empty for bookkeeping that the reader does not need."""
+    who = names.get(st.get("who")) or SYSTEM_NAMES.get(st.get("who"), st.get("who") or "")
+    to = names.get(st.get("to_actor"), st.get("to_actor") or "")
+    frm = names.get(st.get("from_actor"), st.get("from_actor") or "")
+    kind, reason = st.get("kind"), st.get("reason") or ""
+    if st.get("type") == "agent_run":
+        return ""
+    if kind == "created":
+        return f"{_sp(who)}建了这张任务"
+    if kind == "responsibility_changed":
+        return f"指派给 {to}" if to else "调整了委托"
+    if kind == "executor_accepted":
+        return f"{_sp(who)}接单开工"
+    if kind == "handoff":
+        return f"由 {frm} 交给 {to}"
+    if kind == "dependency_added":
+        return f"开始等：{_short(st.get('awaited') or reason, 50)}"
+    if kind == "dependency_resolved":
+        return "等的事有了结果"
+    if kind == "delegate_completed":
+        return "委派出去的子任务做完了，回来继续"
+    if kind == "human_action_requested":
+        return f"{_sp(who)}问你：{_short(reason, 50)}"
+    if kind == "human_action_responded":
+        return f"{_sp(who)}回复了"
+    if kind == "approval_requested":
+        return f"{_sp(who)}申请审批：{_short(reason, 50)}"
+    if kind == "approval_decided":
+        return _short(reason, 50) or "审批有了结论"
+    if kind in ("deliverable_submitted", "deliverable_registered"):
+        return f"{_sp(who)}交付了「{_short(st.get('awaited') or reason, 40)}」"
+    if kind == "deliverable_accepted":
+        return "交付验收通过"
+    if kind in ("deliverable_rejected", "deliverable_review_required", "rework_requested"):
+        return f"退回返工：{_short(reason, 50)}"
+    if kind == "progress":
+        return f"{_sp(who)}汇报：{_short(st.get('said'), 70)}" if st.get("said") else ""
+    if kind == "state_changed":
+        to_state = st.get("to_state")
+        if to_state == "DONE":
+            return "完成"
+        if to_state == "CANCELLED":
+            return f"取消{('：' + _short(reason, 40)) if reason else ''}"
+        if to_state == "BLOCKED":
+            return f"卡住了：{_short(reason, 50)}"
+        if to_state == "READY" and "超时" in reason:
+            return "Agent 超时没汇报，退回等你核对"
+        if to_state == "READY" and ("完成汇报" in reason or "验收" in reason):
+            return "Agent 说做完了，等你验收"
+        if to_state == "READY" and "未结单" in reason:
+            return "Agent 没做完就退出了，等你核对"
+        return ""
+    return ""
+
+
+def _day_story(day: dict, full_names, tz, owner_id=None) -> str:
+    """A day of one task told in a few plain sentences (events), plus one paragraph per coding session."""
+    names = _story_names(full_names, owner_id)
+    parts, last_min = [], None
+    for s in day["steps"]:
+        said = []
+        kinds = {st.get("kind") for st in s["stages"]}
+        for st in s["stages"]:
+            if st.get("kind") == "handoff" and "created" in kinds:
+                continue  # folded into "X 派给 Y" below
+            text = _sentence(st, names)
+            if st.get("kind") == "created":
+                ho = next((x for x in s["stages"] if x.get("kind") == "handoff"), None)
+                if ho:
+                    text = f"{names.get(ho.get('from_actor'), ho.get('from_actor'))} 派了这张任务给 "                            f"{names.get(ho.get('to_actor'), ho.get('to_actor'))}"
+            if text:
+                text = _with_short_names(text, full_names, names)
+            if text and text not in said:
+                said.append(text)
+        if not said:
+            continue
+        when = _local(s["at"], tz, "%H:%M")
+        if when == last_min and parts:
+            parts[-1] += "，" + "，".join(said)
+        else:
+            parts.append(f"{when} " + "，".join(said))
+        last_min = when
+    sessions: dict = {}
+    for s in day["steps"]:
+        for rep in s.get("reports") or []:
+            if not rep.get("head"):
+                continue
+            proj = rep["head"].split("】")[0].lstrip("【")
+            bm = re.search(r"分支 (\S+)", rep["head"])
+            g = sessions.setdefault(proj, {"first": s["at"], "last": s.get("until") or s["at"], "n": 0,
+                                           "facts": [], "topic": "", "who": s["actor_id"], "branch": ""})
+            g["branch"] = g["branch"] or (bm.group(1) if bm else "")
+            g["last"] = s.get("until") or s["at"]
+            g["n"] += sum(1 for x in s["stages"] if x.get("kind") == "progress") or 1
+            from .views import _merge_facts
+            _merge_facts(g["facts"], rep.get("facts") or [])
+            g["topic"] = rep.get("topic") or g["topic"]
+    paras = []
+    for head, g in sessions.items():
+        facts = dict((a, v) for a, v in g["facts"])
+        where = f"{head}（分支 {g['branch']}）" if g["branch"] else head
+        span = _local(g["first"], tz, "%H:%M")
+        if _local(g["last"], tz, "%H:%M") != span:
+            span += f"–{_local(g['last'], tz, '%H:%M')}"
+        bits = [f"<b>{e(where)}</b> {span}"]
+        if g["topic"]:
+            bits.append(f"在做「{e(_short(g['topic'], 50))}」")
+        done = facts.get("完成步骤") or []
+        if done:
+            more = f" 等 {len(done)} 件" if len(done) > 3 else ""
+            bits.append("做成了：" + "；".join(e(_short(x, 40)) for x in done[-3:]) + more)
+        files = (facts.get("已修改") or []) + (facts.get("发起文件编辑") or [])
+        if files:
+            bits.append(f"动了 {len(files)} 处文件")
+        checks_ok, checks_bad = facts.get("检查通过") or [], facts.get("检查失败") or []
+        if checks_ok or checks_bad:
+            bits.append(f"检查 {len(checks_ok)} 项通过" + (f"、{len(checks_bad)} 项失败" if checks_bad else ""))
+        if facts.get("当前焦点"):
+            bits.append(f"最后在：{e(_short(facts['当前焦点'][-1], 50))}")
+        paras.append("<p class=story>" + "。".join(bits) + "。</p>")
+    events = f"<p class=story>{e('；'.join(parts))}。</p>" if parts else ""
+    return events + "".join(paras)
+
+
 def _line_card(line: dict, tz, names) -> str:
     def step(s):
         stages = _compact_stages(s["stages"], names)
@@ -1068,11 +1232,9 @@ def _line_card(line: dict, tz, names) -> str:
                 f"{reps}{sums}<div class=meta>{e(who)}{' · ' + reasons if reasons else ''}{src}</div></li>")
     def render_day(d):
         day_steps = list(reversed(d["steps"]))
-        shown = "".join(step(s) for s in day_steps[:8])
-        if len(day_steps) > 8:
-            shown += (f"<li class=step><details class=fold-list><summary>展开当天更早的 {len(day_steps) - 8} 步</summary>"
-                      f"<ul>{''.join(step(s) for s in day_steps[8:40])}</ul></details></li>")
-        return f"<li class=day><b>{e(d['date'][5:])}</b><ul>{shown}</ul></li>"
+        detail = "".join(step(x) for x in day_steps[:40])
+        return (f"<li class=day><b>{e(d['date'][5:])}</b>{_day_story(d, names, tz, line.get("owner_id"))}"
+                f"<details class=fold-list><summary>明细 {len(day_steps)} 步</summary><ul>{detail}</ul></details></li>")
     days = "".join(render_day(d) for d in reversed(line["days"]))
     first, last = _local(line["first_at"], tz, "%m-%d"), _local(line["last_at"], tz, "%m-%d")
     span = first if first == last else f"{first} → {last}"

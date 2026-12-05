@@ -154,6 +154,12 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
             elif r["kind"] == "handoff":
                 item["from_actor"] = after.get("from")
                 item["to_actor"] = after.get("to")
+            elif r["kind"] == "responsibility_changed":
+                item["to_actor"] = after.get("executor_id")
+            elif r["kind"] == "dependency_added":
+                item["awaited"] = after.get("awaited_outcome")
+            elif r["kind"] in ("deliverable_submitted", "deliverable_registered"):
+                item["awaited"] = after.get("title")
             if member:
                 item["evidence_type"] = r["evidence_type"]
                 item["source_ref"] = r["source_ref"]
@@ -210,7 +216,8 @@ def _progress_headline(raw: str) -> str:
     return f"{first} · {second}"[:180]
 
 
-_FACT = re.compile(r"^(完成步骤|检查通过|检查失败|已修改|发起文件编辑|当前焦点|摘要)(?:（\d+）)?：(.*)$")
+_FACT = re.compile(r"^(完成步骤|检查通过|检查失败|已修改|发起文件编辑|当前焦点|摘要)(?:（\d+）)?(?:：|\s+)(.*)$")
+_OLD_HEAD = re.compile(r"^(\S+) · 会话 (\S+)\s*(.*)$")  # older single-line reports: "repo · 会话 id <fact>"
 _LATEST_ONLY = ("当前焦点", "摘要")  # a state, not a list: the newest report replaces it
 _RUN_END = re.compile(r"^【自动唤醒 Run 结束】(\S+) · exit=(-?\d+)")
 _RUN_CAUSES = (
@@ -241,6 +248,9 @@ def parse_progress(raw: str) -> dict:
             verdict += f"：异常退出（退出码 {m.group(2)}）"
         out.update(text=verdict, detail=body[:600])
         return out
+    om = _OLD_HEAD.match(lines[0]) if not lines[0].startswith("【") else None
+    if om:
+        lines = [f"【{om.group(1)}】 · 会话 {om.group(2)}".replace("】 · ", "】"), *( [om.group(3)] if om.group(3) else []), *lines[1:]]
     if lines[0].startswith("【") and "会话" in lines[0]:
         out["head"] = lines[0]
         sm = re.search(r"会话 (\S+)", lines[0])
@@ -324,8 +334,14 @@ def task_lines(items: list[dict], start: str, templates: set[str] | None = None)
         step = steps[-1]
         if session_key:
             step["until"] = item["at"]
-        step["stages"].append({k: item[k] for k in ("type", "kind", "to_state", "status", "from_actor", "to_actor")
-                               if item.get(k) is not None})
+        stage = {k: item[k] for k in ("type", "kind", "to_state", "status", "from_actor", "to_actor", "awaited",
+                                      "reason", "at") if item.get(k) is not None}
+        stage["who"] = who
+        if pr.get("text") and not pr.get("head"):
+            stage["said"] = pr["text"]
+        elif item.get("kind") == "progress" and not pr.get("head") and item.get("summary"):
+            stage["said"] = item["summary"]
+        step["stages"].append(stage)
         if item.get("reason") and item["reason"] not in step["reasons"]:
             step["reasons"].append(item["reason"])
         if pr and (pr.get("head") or pr.get("facts") or pr.get("text")):
