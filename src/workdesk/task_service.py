@@ -463,14 +463,14 @@ class SqliteTaskService:
             # and the loser would fail on the receipt insert instead of getting the stored result.
             # The receipt row is written and filled in this same transaction, so nobody ever reads
             # the placeholder.
-            try:
-                claimed = conn.execute(
-                    """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
-                       VALUES(?,?,?,'null',?) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING""",
-                    (actor.workspace_id, idempotency_key, payload_hash, now)).rowcount
-            except sqlite3.IntegrityError:  # unknown workspace (FK): report it as before, not as a crash
+            # Unknown workspace: answer Forbidden before the insert. Catching the FK error afterwards would
+            # not port, because PostgreSQL aborts the transaction on it and the follow-up query fails too.
+            if conn.execute("SELECT 1 FROM workspaces WHERE id=?", (actor.workspace_id,)).fetchone() is None:
                 self._role(conn, actor)
-                raise
+            claimed = conn.execute(
+                """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
+                   VALUES(?,?,?,'null',?) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING""",
+                (actor.workspace_id, idempotency_key, payload_hash, now)).rowcount
             if not claimed:
                 prior = conn.execute(
                     "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",

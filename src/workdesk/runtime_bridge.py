@@ -95,7 +95,7 @@ class HostOutcome:
 
 def is_lane_conflict(exc: sqlite3.IntegrityError) -> bool:
     """True only for uq_wake_one_background_lease; any other integrity error is a real bug."""
-    return "wake_events.workspace_id" in str(exc)
+    return str(exc) == "UNIQUE constraint failed: wake_events.workspace_id"
 
 
 class AgentHostRunPort(Protocol):
