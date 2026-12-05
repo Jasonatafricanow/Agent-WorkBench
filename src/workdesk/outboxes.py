@@ -95,8 +95,12 @@ class DeliveryOutbox:
                 if later:
                     conn.execute("UPDATE delivery_outbox SET not_before=?, updated_at=? WHERE id=?", (later, now, row["id"]))
                     continue
-                conn.execute("""UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?,
-                                updated_at=? WHERE id=?""", (_plus(now, lease_seconds), now, row["id"]))
+                # `AND status='pending'` + rowcount: without SQLite's global write lock two claimers can select
+                # the same row; only the one whose UPDATE still matches may send it (ADR-0004).
+                if not conn.execute("""UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?,
+                                updated_at=? WHERE id=? AND status='pending'""",
+                                    (_plus(now, lease_seconds), now, row["id"])).rowcount:
+                    continue
                 out.append({"delivery_id": row["id"], "recipient_id": row["recipient_principal_id"],
                             "channel": row["channel"], "payload": json.loads(row["payload_json"]),
                             "task_id": row["task_id"]})
@@ -154,10 +158,13 @@ class MemoryPointerQueue:
                      ON e.workspace_id=m.workspace_id AND e.id=m.task_event_id
                    WHERE m.workspace_id=? AND m.status='pending' ORDER BY m.created_at LIMIT ?""",
                 (workspace_id, limit)).fetchall()
+            claimed = []
             for row in rows:
-                conn.execute("""UPDATE memory_outbox SET status='leased', attempts=attempts+1, lease_until=?,
-                                updated_at=? WHERE id=?""", (_plus(now, lease_seconds), now, row["id"]))
-            return [dict(r) for r in rows]
+                if conn.execute("""UPDATE memory_outbox SET status='leased', attempts=attempts+1, lease_until=?,
+                                   updated_at=? WHERE id=? AND status='pending'""",
+                                (_plus(now, lease_seconds), now, row["id"])).rowcount:
+                    claimed.append(dict(row))
+            return claimed
 
     def settle(self, *, workspace_id: str, pointer_id: str, status: str) -> None:
         if status not in ("sent", "failed", "dead"):
