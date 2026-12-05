@@ -1242,11 +1242,6 @@ def _chain(items: list[str], keep: int = 4) -> str:
     return " → ".join(items)
 
 
-def _goal(line: dict) -> str:
-    """The task goal without the routing prefix delegate_task puts in front of it."""
-    return re.sub(r"^\[由 .*?派发\]\s*", "", line.get("goal") or "")
-
-
 def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bool = False) -> str:
     """The day at a glance, five fixed rows: 做了什么 / 为什么 / 遇到问题 / 结果 / 停在. Coding sessions
     get the same five rows per project. Everything else lives in the folded detail."""
@@ -1261,7 +1256,7 @@ def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bo
         else:
             stop = h.get("stuck") or h.get("next") or ""
         return (f"<div class=digest-head><span class=muted>{e(who)} {_local(h['at'], tz, '%H:%M')} 交单汇报</span></div>"
-                "<dl class=digest>" + _row("做了什么", h.get("did", "")) + _row("为什么", _short(_goal(line), 80))
+                "<dl class=digest>" + _row("做了什么", h.get("did", "")) + _row("为什么", _short(h.get("why", ""), 80))
                 + _row("遇到问题", h.get("trouble", "")) + _row("结果", h.get("done", ""), "还没有")
                 + _row("停在", stop) + "</dl>")
     did, problems, results, why = [], [], [], ""
@@ -1288,7 +1283,6 @@ def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bo
             {"problem": problems, "result": results, "did": did}.get(_bucket(st, text), []).append(text)
     if any("：" in p for p in problems):  # a concrete cause makes the generic note redundant
         problems = [p for p in problems if "没做完就退出" not in p]
-    why = why or _goal(line)
     if latest:
         state = STATE_LABELS.get(line.get("state"), line.get("state") or "")
         stop = f"{state}{('：' + line['next_action']) if line.get('next_action') else ''}"
@@ -1329,7 +1323,7 @@ def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bo
                            f"动了 {len(files)} 处文件" if files and done else "") if x]
         branch = f" · {g['branch']}" if g["branch"] else ""
         out += (f"<div class=digest-head><b>{e(proj)}</b>{e(branch)} <span class=muted>{span}</span></div>"
-                "<dl class=digest>" + _row("做了什么", did_s) + _row("为什么", _short(g["topic"], 80))
+                "<dl class=digest>" + _row("做了什么", did_s) 
                 + _row("遇到问题", "检查失败：" + "、".join(bad[:3]) if bad else "")
                 + _row("结果", "；".join(res), "还没有")
                 + _row("停在", _short((facts.get("当前焦点") or [""])[-1], 80)) + "</dl>")
