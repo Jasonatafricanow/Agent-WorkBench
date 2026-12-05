@@ -263,7 +263,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
     timeout_s = int(agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900)
     if agent == "agy":
         settings_file = state_dir() / "agy-wake-settings.json"
-        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)"]
+        # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
+        # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
+        scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
+                  for tool in ("read_file", "write_file")]
+        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped]
         settings_file.write_text(json.dumps({"permissions": {"allow": allow}}, ensure_ascii=False, indent=2), encoding="utf-8")
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
         mode = agent_cfg.get("mode", "accept-edits")
