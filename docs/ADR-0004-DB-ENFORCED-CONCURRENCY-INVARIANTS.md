@@ -68,11 +68,11 @@ workspace: the one leased earliest (`updated_at`, then id) stays `leased`, the r
 
 ## Verification
 
-- `tests/test_concurrency_invariants.py` (12 tests). Four fail on the previous code: a second lease
-  written directly to the table, `WakeEventStore.claim` (which never had the lane check), and the two
-  legacy-data migration tests. Two more pin the round-1 fixes: a lane conflict met by the lease UPDATE
-  itself (fast path hidden) yields `None` and keeps the expiry update; a non-lane integrity error is
-  re-raised. On SQLite a failed statement does not abort the transaction, so the first of these guards
+- `tests/test_concurrency_invariants.py` (12 tests). Five fail on the previous code (checked by running
+  this file against commit 4ff1de8): a second lease written directly to the table,
+  `WakeEventStore.claim` (which never had the lane check), the two legacy-data migration tests, and a
+  lane conflict met by the lease UPDATE itself (fast path hidden), which must yield `None` and keep the
+  expiry update. Another pins a round-1 fix: a non-lane integrity error is re-raised. On SQLite a failed statement does not abort the transaction, so the first of these guards
   the behaviour, and case 1c/1d of the PostgreSQL script is the evidence for the savepoint. The parallel-dispatch and receipt tests are regression guards: SQLite's lock
   hides those races, so they pass on both versions, and the PostgreSQL script is the evidence for them.
 - Full suite: 195 tests pass.
