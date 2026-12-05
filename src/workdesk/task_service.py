@@ -475,6 +475,12 @@ class SqliteTaskService:
                 prior = conn.execute(
                     "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",
                     (actor.workspace_id, idempotency_key)).fetchone()
+                # Under READ COMMITTED (and SQLite) the conflicting INSERT waits for the winner, and this
+                # SELECT sees its committed receipt. Under REPEATABLE READ or stricter it would still read
+                # the transaction's first snapshot and find nothing: fail loudly instead of crashing on None.
+                if prior is None:
+                    raise RuntimeError("idempotency receipt not visible after conflict; "
+                                       "apply() requires READ COMMITTED (see ADR-0004)")
                 if prior["payload_hash"] != payload_hash:
                     raise IdempotencyConflict("idempotency key reused with a different payload")
                 return json.loads(prior["result_json"])
