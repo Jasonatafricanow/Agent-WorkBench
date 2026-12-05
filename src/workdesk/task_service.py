@@ -463,10 +463,14 @@ class SqliteTaskService:
             # and the loser would fail on the receipt insert instead of getting the stored result.
             # The receipt row is written and filled in this same transaction, so nobody ever reads
             # the placeholder.
-            claimed = conn.execute(
-                """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
-                   VALUES(?,?,?,'null',?) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING""",
-                (actor.workspace_id, idempotency_key, payload_hash, now)).rowcount
+            try:
+                claimed = conn.execute(
+                    """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
+                       VALUES(?,?,?,'null',?) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING""",
+                    (actor.workspace_id, idempotency_key, payload_hash, now)).rowcount
+            except sqlite3.IntegrityError:  # unknown workspace (FK): report it as before, not as a crash
+                self._role(conn, actor)
+                raise
             if not claimed:
                 prior = conn.execute(
                     "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",
@@ -486,10 +490,11 @@ class SqliteTaskService:
                         self._denied(actor, f"apply:{op.get('op')}", exc.code)
                     raise
             batch.finish(results)
-            conn.execute(
-                """UPDATE command_receipts SET result_json=?, created_at=?
-                   WHERE workspace_id=? AND idempotency_key=?""",
-                (_dumps(results), batch.now, actor.workspace_id, idempotency_key))
+            filled = conn.execute(
+                """UPDATE command_receipts SET result_json=? WHERE workspace_id=? AND idempotency_key=?""",
+                (_dumps(results), actor.workspace_id, idempotency_key)).rowcount
+            if filled != 1:  # never commit a placeholder receipt that would replay as None
+                raise RuntimeError("idempotency receipt was not filled")
             return results
 
     # ------------------------------------------------------------------ helpers

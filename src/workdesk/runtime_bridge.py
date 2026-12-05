@@ -93,6 +93,11 @@ class HostOutcome:
             raise ValueError("deferred_ref is only legal for deferred outcomes")
 
 
+def is_lane_conflict(exc: sqlite3.IntegrityError) -> bool:
+    """True only for uq_wake_one_background_lease; any other integrity error is a real bug."""
+    return "wake_events.workspace_id" in str(exc)
+
+
 class AgentHostRunPort(Protocol):
     """Adapter supplied by Hermes or another Agent Host.
 
@@ -181,15 +186,20 @@ class WakeEventStore:
             ).fetchone()
             if row is None:
                 return None
+            conn.execute("SAVEPOINT lease")
             try:
                 conn.execute(
                     """UPDATE wake_events SET status='leased', attempts=attempts+1,
                        lease_until=?,updated_at=? WHERE id=? AND status='pending'""",
                     (lease_until, now, row[1]),
                 )
-            except sqlite3.IntegrityError:
-                # uq_wake_one_background_lease: this workspace already has a live background Run.
-                return None
+            except sqlite3.IntegrityError as exc:
+                conn.execute("ROLLBACK TO lease")
+                conn.execute("RELEASE lease")
+                if is_lane_conflict(exc):  # this workspace already has a live background Run
+                    return None
+                raise
+            conn.execute("RELEASE lease")
             return WakeEvent(*row)
 
     def settle(

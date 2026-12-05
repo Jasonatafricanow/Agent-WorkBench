@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .runtime_bridge import HostOutcome, WakeEvent
+from .runtime_bridge import HostOutcome, WakeEvent, is_lane_conflict
 from .storage import utc_now, write_transaction
 
 
@@ -54,12 +54,20 @@ class Dispatcher:
                 except ValueError:  # a malformed row must not block the whole inbox
                     conn.execute("UPDATE wake_events SET status='failed', updated_at=? WHERE id=?", (now, row[1]))
                     continue
+                # SAVEPOINT: on PostgreSQL a unique violation aborts the whole transaction, which would
+                # also discard the expiry/failed updates above. Rolling back to the savepoint keeps them.
+                conn.execute("SAVEPOINT lease")
                 try:
                     leased = conn.execute(
                         """UPDATE wake_events SET status='leased', attempts=attempts+1, lease_until=?, updated_at=?
                            WHERE id=? AND status='pending'""", (_plus(now, lease_seconds), now, row[1])).rowcount
-                except sqlite3.IntegrityError:  # another claimer holds the lane: not our turn
-                    return None
+                except sqlite3.IntegrityError as exc:
+                    conn.execute("ROLLBACK TO lease")
+                    conn.execute("RELEASE lease")
+                    if is_lane_conflict(exc):  # another claimer holds the lane: not our turn
+                        return None
+                    raise
+                conn.execute("RELEASE lease")
                 if leased:
                     return event
             return None

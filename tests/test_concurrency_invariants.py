@@ -1,8 +1,9 @@
 """Invariants that must not depend on SQLite's whole-database write lock.
 
-Each test bypasses the application-level check (or races it) and asserts the database
-itself still refuses the bad state. `scripts/pg_write_skew_repro.py` shows the same two
-races on a real PostgreSQL READ COMMITTED server.
+The lease tests bypass the application-level check and assert the database itself refuses
+the bad state; they fail on the pre-ADR-0004 code. The parallel and receipt tests are
+regression guards only: SQLite's global lock hides those races, so they also pass on the
+old code. `scripts/pg_write_skew_repro.py` shows the races on PostgreSQL READ COMMITTED.
 """
 import sqlite3
 import tempfile
@@ -100,7 +101,32 @@ class MigrationPreStepTests(unittest.TestCase):
             self.assertEqual(rows, {"old": "leased", "new": "unknown", "chat": "leased"})
 
 
+    def test_ties_other_workspaces_and_empty_run_ref(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            db = Path(d) / "legacy.sqlite"
+            with closing(sqlite3.connect(db)) as c, c:
+                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
+                c.executemany("INSERT INTO workspaces VALUES(?,?,'o','UTC',?)", [("ws", "W", NOW), ("ws2", "W2", NOW)])
+                _wake(c, "b", "leased", updated_at=NOW)
+                _wake(c, "a", "leased", "", updated_at=NOW)  # same time: smaller id wins; '' is background
+                c.execute("""INSERT INTO wake_events(id,workspace_id,origin,origin_event_id,kind,source_ref,status,
+                               lease_until,created_at,updated_at) VALUES('x','ws2','test','x','timer_fired','s','leased',?,?,?)""",
+                          (LATER, NOW, NOW))
+            migrate(db)
+            with closing(sqlite3.connect(db)) as c:
+                rows = dict(c.execute("SELECT id,status FROM wake_events").fetchall())
+            self.assertEqual(rows, {"a": "leased", "b": "unknown", "x": "leased"})
+
+
 class IdempotencyReceiptTests(Base):
+    def test_unknown_workspace_is_forbidden_not_a_crash(self):
+        from workdesk import ActorContext
+        from workdesk.errors import Forbidden
+        with self.assertRaises(Forbidden):
+            self.svc.apply(actor=ActorContext("nope", "owner", "owner", "cli"), idempotency_key="k",
+                           operations=[dict(self.OP)])
+
     OP = {"op": "create_task", "title": "Demo", "state": "DOING", "evidence_type": "explicit_user"}
 
     def test_same_key_in_parallel_runs_the_batch_once_and_both_get_the_result(self):
@@ -120,7 +146,7 @@ class IdempotencyReceiptTests(Base):
         self.assertEqual(len({r[0]["task_id"] for r in results}), 1)
         self.assertEqual(self.q("SELECT COUNT(*) FROM tasks")[0][0], 1)
 
-    def test_receipt_never_exposes_the_placeholder(self):
+    def test_replay_returns_the_filled_receipt(self):
         first = self.apply(self.owner, "k", dict(self.OP))
         self.assertEqual(self.q("SELECT result_json FROM command_receipts")[0][0] != "null", True)
         self.assertEqual(self.apply(self.owner, "k", dict(self.OP)), first)
