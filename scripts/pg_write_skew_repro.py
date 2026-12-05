@@ -1,4 +1,4 @@
-"""Reproduce Agent-WorkBench's two check-then-act races on a real PostgreSQL server (READ COMMITTED),
+"""Reproduce Agent-WorkBench's check-then-act races on a real PostgreSQL server (READ COMMITTED),
 then show the constraint-based fix holding. Synthetic data only; needs `pip install "psycopg[binary]"`.
 
     python scripts/pg_write_skew_repro.py "host=localhost user=postgres dbname=scratch"
@@ -53,6 +53,29 @@ def race_dispatch(with_fix):
     with psycopg.connect(DSN) as c:
         n = c.execute("SELECT count(*) FROM wake_events WHERE status='leased'").fetchone()[0]
     return out, n
+
+def lane_busy_keeps_earlier_writes(use_savepoint):
+    """Dispatcher.claim marks expired leases unknown, then tries to lease. On PostgreSQL a unique
+    violation aborts the transaction, so without a SAVEPOINT the earlier expiry update is lost."""
+    reset(True)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        c.execute("UPDATE wake_events SET status='leased' WHERE id='e1'")
+        c.execute("INSERT INTO wake_events VALUES('stale','ws2','leased',NULL,'0')")
+    c = conn()
+    try:
+        c.execute("UPDATE wake_events SET status='unknown' WHERE id='stale'")  # expiry step
+        if use_savepoint:
+            c.execute("SAVEPOINT lease")
+        try:
+            c.execute("UPDATE wake_events SET status='leased' WHERE id='e2'")
+        except psycopg.errors.UniqueViolation:
+            if use_savepoint:
+                c.execute("ROLLBACK TO SAVEPOINT lease")
+        c.commit()
+    finally:
+        c.close()
+    with psycopg.connect(DSN) as c:
+        return c.execute("SELECT status FROM wake_events WHERE id='stale'").fetchone()[0]
 
 def apply_old(c, key, barrier):
     prior = c.execute("SELECT result_json FROM command_receipts WHERE workspace_id='ws' AND idempotency_key=%s",
@@ -115,6 +138,8 @@ if __name__ == "__main__":
     print("PostgreSQL READ COMMITTED")
     out, n = race_dispatch(False); print("1a dispatch, old code, no index :", out, "-> live background leases =", n)
     out, n = race_dispatch(True);  print("1b dispatch, old code + index   :", out, "-> live background leases =", n)
+    print("1c lane busy, no SAVEPOINT       : expired lease is now", lane_busy_keeps_earlier_writes(False))
+    print("1d lane busy, with SAVEPOINT     : expired lease is now", lane_busy_keeps_earlier_writes(True))
     out, n = race_apply(apply_old); print("2a apply, check-then-insert      :", out, "-> tasks =", n)
     out, n = race_apply(apply_new); print("2b apply, claim receipt first    :", out, "-> tasks =", n)
     out, n = race_outbox(False);   print("3a outbox, UPDATE WHERE id       :", out, "-> workers that will send msg1 =", n)

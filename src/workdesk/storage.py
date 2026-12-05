@@ -49,6 +49,8 @@ def migrate(database: str | Path, *, backup_to: str | Path | None = None) -> lis
     Version 1 is the bootstrap `schema.sql`. A file database is backed up with
     SQLite's online backup API before any pending migration runs.
     """
+    if sqlite3.sqlite_version_info < (3, 24, 0):  # ON CONFLICT upserts (ADR-0004)
+        raise RuntimeError(f"SQLite >= 3.24 required, found {sqlite3.sqlite_version}")
     applied: list[int] = []
     current = schema_version(database)
     pending = [(v, p) for v, p in _migration_files() if v > max(current, 1)]
