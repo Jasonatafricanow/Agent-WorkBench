@@ -282,8 +282,16 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
         return cmd, cwd, timeout_s
     if agent == "claude":
         cmode = _normalize_claude_mode(agent_cfg.get("mode"))
-        cmd = _wrap_windows_cmd([exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode])
-        return cmd, cwd, timeout_s
+        # Same scope as agy: headless -p cannot ask, so unlisted tools are denied. Edits stay inside cwd + the
+        # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
+        allow = agent_cfg.get("allow") or ["mcp__workbench-dev", "Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+        cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+        for r in roots[:4]:
+            cmd += ["--add-dir", r]
+        model = agent_cfg.get("model")
+        if model:
+            cmd += ["--model", model]
+        return _wrap_windows_cmd(cmd), cwd, timeout_s
     if agent == "codex":
         cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
         return cmd, cwd, timeout_s
