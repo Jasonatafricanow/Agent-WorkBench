@@ -54,8 +54,8 @@ if __name__ == "__main__":
 class HandInReportTests(unittest.TestCase):
     def test_agent_hand_in_becomes_the_day_summary(self):
         from workdesk.views import parse_handin
-        body = "来源时间 x\n做了什么：升级客户端\n并跑了测试\n完成了什么：7 个用例通过\n卡在：等主人确认"
-        self.assertEqual(parse_handin(body), {"did": "升级客户端 并跑了测试", "done": "7 个用例通过", "stuck": "等主人确认"})
+        body = "来源时间 x\n做了什么：升级客户端\n并跑了测试\n为什么：让 JSCSR 能被自动唤醒\n完成了什么：7 个用例通过\n卡在：等主人确认"
+        self.assertEqual(parse_handin(body), {"did": "升级客户端 并跑了测试", "why": "让 JSCSR 能被自动唤醒", "done": "7 个用例通过", "stuck": "等主人确认"})
         self.assertEqual(parse_handin("普通进展一句话"), {})
         item = dict(_progress("2026-12-05T03:01:00Z", "2026-12-05T11", body, task="task-x"),
                     handin=parse_handin(body))
