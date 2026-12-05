@@ -129,33 +129,39 @@ class WakeEventStore:
             conn.close()
 
     def enqueue(self, event: WakeEvent) -> bool:
-        """Durably insert a new event; exact replays return False."""
+        """Durably insert a new event; exact replays return False.
+
+        Dedupe relies on the UNIQUE(workspace_id,origin,origin_event_id) constraint
+        (insert first, then compare on conflict), not on a prior SELECT, so it stays
+        correct without a whole-database write lock.
+        """
+        expected = (
+            event.workspace_id, event.origin, event.origin_event_id,
+            event.kind, event.source_ref, event.task_id,
+        )
         with self._transaction() as conn:
-            row = conn.execute(
-                """SELECT workspace_id, origin, origin_event_id, kind, source_ref, task_id
-                   FROM wake_events WHERE workspace_id=? AND origin=? AND origin_event_id=?""",
-                (event.workspace_id, event.origin, event.origin_event_id),
-            ).fetchone()
-            expected = (
-                event.workspace_id, event.origin, event.origin_event_id,
-                event.kind, event.source_ref, event.task_id,
-            )
-            if row is not None:
-                if tuple(row) != expected:
-                    raise EventConflict("source event reused with conflicting metadata")
-                return False
-            conn.execute(
+            inserted = conn.execute(
                 """INSERT INTO wake_events(
                      id, workspace_id, task_id, origin, origin_event_id, kind,
                      source_ref, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(workspace_id, origin, origin_event_id) DO NOTHING""",
                 (
                     event.event_id, event.workspace_id, event.task_id, event.origin,
                     event.origin_event_id, event.kind, event.source_ref,
                     event.created_at, event.created_at,
                 ),
-            )
-            return True
+            ).rowcount
+            if inserted:
+                return True
+            row = conn.execute(
+                """SELECT workspace_id, origin, origin_event_id, kind, source_ref, task_id
+                   FROM wake_events WHERE workspace_id=? AND origin=? AND origin_event_id=?""",
+                (event.workspace_id, event.origin, event.origin_event_id),
+            ).fetchone()
+            if tuple(row) != expected:
+                raise EventConflict("source event reused with conflicting metadata")
+            return False
 
     def claim(self, *, workspace_id: str, now: str, lease_until: str) -> WakeEvent | None:
         """Single-writer transactional claim of a never-dispatched pending event."""
@@ -175,11 +181,15 @@ class WakeEventStore:
             ).fetchone()
             if row is None:
                 return None
-            conn.execute(
-                """UPDATE wake_events SET status='leased', attempts=attempts+1,
-                   lease_until=?,updated_at=? WHERE id=? AND status='pending'""",
-                (lease_until, now, row[1]),
-            )
+            try:
+                conn.execute(
+                    """UPDATE wake_events SET status='leased', attempts=attempts+1,
+                       lease_until=?,updated_at=? WHERE id=? AND status='pending'""",
+                    (lease_until, now, row[1]),
+                )
+            except sqlite3.IntegrityError:
+                # uq_wake_one_background_lease: this workspace already has a live background Run.
+                return None
             return WakeEvent(*row)
 
     def settle(
