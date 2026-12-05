@@ -167,6 +167,9 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                 item["source_ref"] = r["source_ref"]
                 if r["kind"] == "progress" and isinstance(after.get("progress"), str):
                     item["progress"] = parse_progress(after["progress"])
+                    handin = parse_handin(after["progress"])
+                    if handin:
+                        item["handin"] = handin
                     item["summary"] = _progress_headline(after["progress"])
                     item["local_hour"] = _hour(r["occurred_at"], tz)
             items.append(item)
@@ -228,6 +231,28 @@ _RUN_CAUSES = (
     ("timed out", "运行超时"),
     ("Failed to launch", "启动 Agent 程序失败"),
 )
+
+
+_HANDIN = {"做了什么": "did", "完成了什么": "done", "遇到的困难": "trouble", "卡在": "stuck", "阻塞": "stuck",
+           "下一步": "next"}
+_HANDIN_LINE = re.compile(r"^(做了什么|完成了什么|遇到的困难|卡在|阻塞|下一步)：(.*)$")
+
+
+def parse_handin(raw: str) -> dict:
+    """An Agent's hand-in report (report_progress at 交单 or before pausing): labelled parts it wrote itself.
+    Empty unless the report opens with 做了什么. Unlabelled lines continue the part above them."""
+    lines = [ln.rstrip() for ln in (raw or "").splitlines() if ln.strip() and not ln.strip().startswith("来源时间")]
+    if not lines or not lines[0].startswith("做了什么："):
+        return {}
+    out, key = {}, None
+    for ln in lines:
+        m = _HANDIN_LINE.match(ln.strip())
+        if m:
+            key = _HANDIN[m.group(1)]
+            out[key] = (out.get(key, "") + " " + m.group(2).strip()).strip()
+        elif key:
+            out[key] = (out[key] + " " + ln.strip()).strip()
+    return out
 
 
 def parse_progress(raw: str) -> dict:
@@ -336,6 +361,8 @@ def task_lines(items: list[dict], start: str, templates: set[str] | None = None)
             steps.append({"at": item["at"], "actor_id": who, "source_ref": item.get("source_ref"),
                           "stages": [], "reasons": [], "summaries": [], "reports": [], "session_key": session_key})
         step = steps[-1]
+        if item.get("handin"):  # the newest hand-in of the day is what the day's summary shows
+            line["days"][-1]["handin"] = dict(item["handin"], at=item["at"], who=who)
         if session_key:
             step["until"] = item["at"]
         stage = {k: item[k] for k in ("type", "kind", "to_state", "status", "from_actor", "to_actor", "awaited",
