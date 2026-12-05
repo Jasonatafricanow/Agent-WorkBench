@@ -3,6 +3,9 @@
 > **Standalone SQL-backed workflow and task workbench for multi-agent hosts.**  
 > `main` now holds the modular `src/workdesk/` SQLite backend, progressive delegation (`ADR-0003`), five-view read-only work/life dashboard, `pi-workbot` host reference, and **172 passing offline tests** (`quality` CI green; merged via [#1](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/1), [#4](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/4), [#5](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/5)). Live Telegram bot-token deployment and `MR-Mem` compilation pointer consumption remain in progress ([MR-Mem #22](https://github.com/Jasonatafricanow/MR-Mem/pull/22), open drafts [#2](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/2) / [#3](https://github.com/Jasonatafricanow/Agent-WorkBench/pull/3)).
 
+<p align="center"><img src="docs/images/dashboard-demo.png" width="760" alt="Agent-WorkBench read-only dashboard with demo data"></p>
+<p align="center"><sub>Read-only dashboard (工作台 view), running locally on a freshly seeded database with fictional demo tasks — no real data.</sub></p>
+
 ```mermaid
 flowchart TB
   EV["Telegram messages /<br/>external events"] --> WB
