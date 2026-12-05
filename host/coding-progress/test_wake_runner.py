@@ -91,6 +91,13 @@ class WakeRunnerTests(unittest.TestCase):
         )
         self.assertIn("acceptEdits", cmd)
         self.assertNotIn("accept-edits", cmd)
+        # headless claude cannot ask: workbench MCP and commands are pre-allowed, never a blanket bypass
+        self.assertIn("mcp__workbench-dev", cmd)
+        self.assertIn("Bash", cmd)
+        self.assertNotIn("bypassPermissions", cmd)
+        with tempfile.TemporaryDirectory() as root:
+            cmd, _, _ = wake_runner.build_command("claude", "/usr/bin/claude", "hi", {"roots": [root]}, {}, {})
+            self.assertEqual([cmd[i + 1] for i, t in enumerate(cmd[:-1]) if t == "--add-dir"], [str(Path(root))])
 
         with tempfile.TemporaryDirectory() as tmp:
             shim_dir = Path(tmp)
