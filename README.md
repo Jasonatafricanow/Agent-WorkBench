@@ -54,6 +54,13 @@ Built and tested on a real SQLite file: the task state machine, delegation, time
 
 Not finished: live Telegram bot wiring, MR-Mem consuming the memory outbox, and a production deployment. Until those are connected this is not a complete production system.
 
+## Design trade-offs and known limits
+
+- **No model call inside a transaction.** WorkBench never runs a model or sends a message; the Agent Host does. A webhook, timer or sub-agent write-back only inserts one row into the `wake_events` inbox (deduplicated on `(origin, origin_event_id)`), so concurrent wake-ups cost milliseconds of lock time, not a model round-trip.
+- **One background lane per workspace.** Concurrent wake-ups queue up before dispatch instead of fighting over the write lock. The price: throughput is one Run at a time, and one slow Run (lease 600 s by default) holds up later timers and webhooks. Chat replies run in the Host's own per-chat lane; when a chat turn and a background Run touch the same task, `expected_version` makes the later writer re-read, at the cost of one wasted model call.
+- **An expired lease becomes `unknown`, never a retry.** WorkBench cannot tell whether the side effect already happened, so a person (or the Host ledger) settles it instead of running it twice.
+- **SQLite first, PostgreSQL later.** Single-node SQLite + WAL suits one owner on a NAS. Four rules used to hold only because SQLite serializes every writer; they were reproduced on PostgreSQL and moved into database constraints ([ADR-0004](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md)). Not measured: write throughput under load, since there is no load test.
+
 ## Read next
 
 - [ADR-0003: Progressive Delegation](docs/ADR-0003-PROGRESSIVE-DELEGATION.md): the core design
