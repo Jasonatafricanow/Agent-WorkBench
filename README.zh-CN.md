@@ -57,6 +57,7 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 ## 延伸阅读
 
 - [ADR-0003：责任转移与人类参与](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)：核心设计
+- [ADR-0004：并发不变量交给数据库约束](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md)：四条只靠 SQLite 全库写锁才成立的规则，在 PostgreSQL 上复现后改成约束（英文）
 - [总体蓝图](docs/PROJECT_BLUEPRINT.md)：为什么这样分工、数据流、状态机、故障处理
 - [跨仓协作协议矩阵](docs/CROSS_REPO_INTERFACE_MATRIX.md)
 - [开发日志](docs/DEV_LOG.md)，以及按日期记录进度的[旧版 README](docs/README_HISTORY.zh-CN.md)
