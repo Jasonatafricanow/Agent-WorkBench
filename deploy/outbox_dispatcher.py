@@ -137,7 +137,9 @@ _TG_CAPTION = 1000  # Telegram 1024-char caption limit, with headroom
 def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachments: list[dict]) -> str:
     """Send each attachment with Telegram's sendPhoto/sendDocument. The first one carries the text as caption;
     overflow and anything the API rejects falls back to sendMessage so the notice always lands.
-    attachments[i] = {'kind': 'photo'|'document', 'path': '/abs/path', 'name': optional}."""
+    attachments[i] = {'kind': 'photo'|'document', 'name': optional, and either 'path' (readable on this host)
+    or 'bytes_b64' (standard base64 of the raw bytes, for executors on other machines)}."""
+    import base64
     opener = _tg_opener()
     first_id = ""
     caption, overflow = text, ""
@@ -146,24 +148,38 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
         caption, overflow = text[:cut].rstrip(), text[cut:].lstrip()
     unsent: list[dict] = []
     for idx, att in enumerate(attachments):
-        path = Path(att.get("path") or "")
-        if not path.is_file():
-            unsent.append(att)
-            continue
         kind = att.get("kind") or "document"
         verb = "sendPhoto" if kind == "photo" else "sendDocument"
         field = "photo" if kind == "photo" else "document"
-        try:
-            data = path.read_bytes()
-        except OSError:
+        filename = att.get("name") or ""
+        data: bytes | None = None
+        suffix = ""
+        if att.get("bytes_b64"):
+            try:
+                data = base64.b64decode(att["bytes_b64"], validate=True)
+                if not filename:
+                    filename = f"attachment{idx}.{'jpg' if kind == 'photo' else 'bin'}"
+                suffix = Path(filename).suffix.lower()
+            except (ValueError, TypeError):
+                data = None
+        if data is None and att.get("path"):
+            p = Path(att["path"])
+            if p.is_file():
+                try:
+                    data = p.read_bytes()
+                    if not filename:
+                        filename = p.name
+                    suffix = p.suffix.lower()
+                except OSError:
+                    data = None
+        if data is None:
             unsent.append(att)
             continue
         fields = {"chat_id": chat_id}
         if idx == 0 and caption:
             fields["caption"] = caption
-        filename = att.get("name") or path.name
-        ctype = ("image/" + (path.suffix.lstrip(".").lower() or "jpeg")) if kind == "photo" else "application/octet-stream"
-        body, content_type = _multipart(fields, [(field, filename, data, ctype)])
+        ctype = ("image/" + (suffix.lstrip(".") or "jpeg")) if kind == "photo" else "application/octet-stream"
+        body, content_type = _multipart(fields, [(field, filename or "attachment", data, ctype)])
         req = urllib.request.Request(f"https://api.telegram.org/bot{bot_token}/{verb}", data=body,
                                      headers={"Content-Type": content_type})
         try:
@@ -179,8 +195,10 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
     # the owner reads intent rather than a bare local path, as the owner asked on 2026-12-06.
     tail = overflow
     if unsent:
-        missing = "\n".join(f"（附件未能上传：{a.get('kind', 'file')} {a.get('path', '')}）" for a in unsent)
-        tail = (tail + "\n" + missing).strip()
+        def _label(a: dict) -> str:
+            hint = a.get("name") or a.get("path") or ("inline bytes" if a.get("bytes_b64") else "file")
+            return f"（附件未能上传：{a.get('kind', 'file')} {hint}）"
+        tail = (tail + "\n" + "\n".join(_label(a) for a in unsent)).strip()
     if not first_id or tail:
         msg_id = tg_send(bot_token, chat_id, tail or text)
         if not first_id:
