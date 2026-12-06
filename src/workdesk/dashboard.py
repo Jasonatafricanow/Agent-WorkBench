@@ -155,6 +155,32 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 @media (max-width:720px){.cal-grid{grid-template-columns:1fr}.cal-head,.cal-pad{display:none}}
 @media (max-width:860px){.mail{display:flex;flex-direction:column;min-height:0}.rail{border-right:0;border-bottom:1px solid var(--line);max-height:none}
   .mail.has-sel .pane{order:-1;border-bottom:1px solid var(--line)}.pane{padding:16px}.slots{grid-template-columns:1fr}main{padding:12px}}
+/* Work today header: direction B 的 5 格待办汇总 + 焦点卡，direction C 的板块+圆点条目（主人 2026-12-06 选定 B+C 组合）。*/
+.wd-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--line);border:1px solid var(--line);border-radius:var(--pb-r-lg);overflow:hidden;margin:2px 0 14px;gap:1px}
+.wd-summary .wd-stat{background:var(--card);padding:12px 14px}
+.wd-summary .wd-stat .wd-k{display:block;font:600 11px/1 var(--pb-mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin-bottom:6px}
+.wd-summary .wd-stat .wd-n{font:600 26px/1 var(--pb-mono);font-variant-numeric:tabular-nums;color:var(--ink)}
+.wd-summary .wd-stat .wd-s{font-size:12px;color:var(--muted);margin-top:4px}
+.wd-summary .wd-stat.warn .wd-n{color:var(--warn)}
+.wd-summary .wd-stat.alert .wd-n{color:var(--pb-bad)}
+@media (max-width:860px){.wd-summary{grid-template-columns:repeat(2,1fr)}}
+.slots .slot{position:relative;padding:12px 14px 10px 18px;overflow:hidden}
+.slots .slot:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--line)}
+.slots .slot.focus-now:before{background:var(--warn)}
+.slots .slot b{letter-spacing:.12em;text-transform:uppercase}
+.slots .slot.focus-now b{color:var(--warn)}
+section.alert{border-color:var(--line);background:var(--card)}
+section.alert h3{display:flex;align-items:baseline;gap:10px;padding-bottom:6px;margin-bottom:8px;border-bottom:1px solid var(--line);color:var(--ink);font-size:14px}
+section.alert h3 .wd-n{margin-left:auto;font:500 13px/1 var(--pb-mono);color:var(--muted);font-variant-numeric:tabular-nums}
+section.alert.warn{border-color:var(--warn)}
+section.alert.alert{border-color:var(--pb-bad)}
+section.alert.warn h3 .wd-n{color:var(--warn)}
+section.alert.alert h3 .wd-n{color:var(--pb-bad)}
+section.alert ul li{position:relative;padding:8px 0 8px 18px;border-top:1px solid var(--line)}
+section.alert ul li:first-child{border-top:0}
+section.alert ul li:before{content:"";position:absolute;left:0;top:16px;width:7px;height:7px;border-radius:50%;background:var(--muted);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--muted)}
+section.alert.warn ul li:before{background:var(--warn);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--warn)}
+section.alert.alert ul li:before{background:var(--pb-bad);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-bad)}
 """
 
 NAV = (("work", "/", "工作台"), ("calendar", "/calendar", "日历"), ("timeline", "/timeline", "时间线"),
@@ -549,11 +575,36 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     task_meta = task_meta or {}
     focus = [(s, ov["focus"].get(s)) for s in ("NOW", "NEXT1", "NEXT2")]
     if any(t for _, t in focus):
-        slots = "".join(f"<a class=slot href='/task/{e(t['id'])}'><b>{s}</b>{e(t['title'])}</a>" if t else
-                        f"<div class='slot none'><b>{s}</b>空</div>" for s, t in focus)
+        def _slot_cls(slot: str, filled: bool) -> str:
+            parts = ["slot"]
+            if slot == "NOW":
+                parts.append("focus-now")
+            if not filled:
+                parts.append("none")
+            return " ".join(parts)
+        slots = "".join(f"<a class='{_slot_cls(s, True)}' href='/task/{e(t['id'])}'><b>{s}</b>{e(t['title'])}</a>" if t else
+                        f"<div class='{_slot_cls(s, False)}'><b>{s}</b>空</div>" for s, t in focus)
         focus_html = f"<div class=slots>{slots}</div>"
     else:
         focus_html = "<p class=quiet>还没有放进 NOW 的事。从左边点开一件，在下面设为 NOW。</p>"
+
+    agent_reviews_list = list(agent_reviews)
+    doing_stale_list = list(doing_stale)
+    companion_pending_list = list(companion_pending)
+    needs_me_n = len(ov["my_approvals"]) + len(ov["my_human_actions"])
+    review_pending_n = len(ov["deliverables_pending"]) + len(agent_reviews_list)
+    stale_n = len(doing_stale_list)
+    summary_cells = [
+        ("DOING", len(ov.get("doing") or []), "正在被推动", ""),
+        ("待我处理", needs_me_n, "审批 / 待回复", "warn" if needs_me_n else ""),
+        ("三天没动", stale_n, "进行中但停滞", "alert" if stale_n else ""),
+        ("待验收", review_pending_n, "交付 / Agent 汇报", "warn" if review_pending_n else ""),
+        ("本周到期", len(ov.get("due_this_week") or []), "官方 + Soft", ""),
+    ]
+    summary_html = "<div class=wd-summary>" + "".join(
+        f"<div class='wd-stat{(' ' + sev) if sev else ''}'><span class=wd-k>{e(k)}</span>"
+        f"<div class=wd-n>{n}</div><div class=wd-s>{e(s)}</div></div>"
+        for k, n, s, sev in summary_cells) + "</div>"
 
     def next_item(t):
         pri = ("最高", "高", "普通", "低", "最低")[t["priority"]]
@@ -667,29 +718,33 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                 f"<div class=meta>{e(s['from'])} → {e(s['to'])} · {e(s['basis'])}</div>{act}")
 
     attention = [
-        ("待审批", ov["my_approvals"], approval_item),
-        ("结果不明、需要核对", ov["unknown_outcomes"], unknown_item),
-        ("需要我处理", ov["my_human_actions"], human_item),
-        ("交付物待验收", ov["deliverables_pending"], deliverable_item),
-        ("Agent 已汇报待验收", list(agent_reviews), agent_review_item),
-        ("同伴收到但没有写进任务的消息（需你补关联或新建任务）", list(companion_pending), companion_pending_item),
-        ("进行中但三天没动（建议归位到待开工，需你确认）", list(doing_stale), doing_stale_item),
-        ("承诺", ov["commitments_open"], commitment_item),
-        ("即将催促 / 提醒", ov["upcoming_followups"], followup_item),
-        ("停滞与反复延期", stuck, lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>"),
+        ("待审批", ov["my_approvals"], approval_item, "warn"),
+        ("结果不明、需要核对", ov["unknown_outcomes"], unknown_item, "warn"),
+        ("需要我处理", ov["my_human_actions"], human_item, ""),
+        ("交付物待验收", ov["deliverables_pending"], deliverable_item, ""),
+        ("Agent 已汇报待验收", agent_reviews_list, agent_review_item, ""),
+        ("同伴收到但没有写进任务的消息（需你补关联或新建任务）", companion_pending_list, companion_pending_item, "warn"),
+        ("进行中但三天没动（建议归位到待开工，需你确认）", doing_stale_list, doing_stale_item, "alert"),
+        ("承诺", ov["commitments_open"], commitment_item, ""),
+        ("即将催促 / 提醒", ov["upcoming_followups"], followup_item, ""),
+        ("停滞与反复延期", stuck,
+         lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>", "warn"),
         ("排期过载的日子", [d for d in load["days"] if d["overloaded"]],
-         lambda d: f"{e(d['date'])}<div class=meta>工作量 {d['load']} 项</div>"),
-        ("排期建议（只动期望完成，需你确认）", load.get("suggestions", []), suggestion_item),
+         lambda d: f"{e(d['date'])}<div class=meta>工作量 {d['load']} 项</div>", "warn"),
+        ("排期建议（只动期望完成，需你确认）", load.get("suggestions", []), suggestion_item, ""),
     ]
-    full = [(t, items, r) for t, items, r in attention if items]
-    quiet = [t for t, items, _ in attention if not items]
-    alerts = "".join(f"<section class=alert><h3>{t}</h3>{_list(items, r)}</section>" for t, items, r in full)
+    full = [(t, items, r, sev) for t, items, r, sev in attention if items]
+    quiet = [t for t, items, _, _ in attention if not items]
+    alerts = "".join(
+        f"<section class='alert{(' ' + sev) if sev else ''}'>"
+        f"<h3>{t}<span class='wd-n'>{len(items)}</span></h3>{_list(items, r)}</section>"
+        for t, items, r, sev in full)
     calm = f"<p class=quiet>今天没有：{'、'.join(quiet)}。</p>" if quiet else ""
     changes = _list(recent[:12], lambda ev: (
         f"<a href='/task/{e(ev['task_id'])}'>{e(ev['title'])}</a> · {KIND_LABELS.get(ev['kind'], e(ev['kind']))}"
         f"<div class=meta>{_local(ev['at'], tz)}{' · ' + e(ev['reason']) if ev.get('reason') else ''}</div>"),
         empty="三天里没有新变化")
-    return (f"<div class=head><h2>今天</h2></div>{focus_html}{next_html}{alerts}{calm}"
+    return (f"<div class=head><h2>今天</h2></div>{summary_html}{focus_html}{next_html}{alerts}{calm}"
             f"<h3 class=sub-h>最近三天的变化</h3>{changes}")
 
 
