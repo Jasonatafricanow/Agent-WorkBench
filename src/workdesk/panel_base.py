@@ -82,7 +82,7 @@ body{background:var(--pb-bg)}
 .wd-summary .wd-stat .wd-s{font-size:12.5px;color:var(--pb-muted);margin-top:4px}
 .wd-summary .wd-stat.warn .wd-n{color:var(--pb-warn)}
 .wd-summary .wd-stat.alert .wd-n{color:var(--pb-mark)}
-@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}.wd-summary .wd-stat:last-child:nth-child(odd){grid-column:1 / -1}}
 @media (max-width:520px){.wd-summary{grid-template-columns:1fr}}
 
 /* Spine + agenda two-column layout */
