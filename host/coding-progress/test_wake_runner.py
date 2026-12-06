@@ -214,6 +214,23 @@ class WakeRunnerTests(unittest.TestCase):
             add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--add-dir"]
             self.assertEqual(add_dirs, [str(repo_a)])
 
+    def test_claude_isolates_mcp_config_and_locks_model(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "agent_mcp.py").write_text("# stub", encoding="utf-8")
+            with mock.patch.object(wake_runner, "state_dir", return_value=state):
+                cmd, _, _ = wake_runner.build_command(
+                    "claude", "/usr/bin/claude", "hi", {"roots": []}, {}, {"model": "claude-opus-5-5"}
+                )
+            self.assertIn("--model", cmd)
+            self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5")
+            self.assertIn("--strict-mcp-config", cmd)
+            mcp_path = Path(cmd[cmd.index("--mcp-config") + 1])
+            doc = json.loads(mcp_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(doc["mcpServers"].keys()), ["workbench-dev"])
+            self.assertFalse(doc["mcpServers"]["workbench-dev"]["command"].lower().endswith("pythonw.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

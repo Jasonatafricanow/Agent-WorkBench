@@ -260,6 +260,41 @@ def _claude_transcript_exists(session_id):
     return any((Path.home() / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
 
 
+def _python_console_exe():
+    """Return python.exe (never pythonw.exe) so stdio MCP servers keep working pipes on Windows."""
+    py = Path(sys.executable)
+    if os.name == "nt" and py.name.lower() == "pythonw.exe":
+        alt = py.with_name("python.exe")
+        if alt.is_file():
+            return str(alt)
+    return str(py)
+
+
+def _claude_mcp_config():
+    """Write a minimal MCP config containing only workbench-dev so headless Claude never stalls
+    on broken/OAuth-gated global MCP servers (e.g. fetch or design plugins) during startup."""
+    script = state_dir() / "agent_mcp.py"
+    if not script.is_file():
+        sibling = Path(__file__).resolve().with_name("agent_mcp.py")
+        script = sibling if sibling.is_file() else script
+    if not script.is_file():
+        return None
+    cfg_path = state_dir() / "claude-wake-mcp.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "mcpServers": {
+            "workbench-dev": {
+                "type": "stdio",
+                "command": _python_console_exe(),
+                "args": ["-u", str(script), "claude"],
+                "env": {"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
+            }
+        }
+    }
+    cfg_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(cfg_path)
+
+
 def _claude_session(task_id, cwd):
     """One Claude conversation per task: a re-wake of the same task (answer, rework, a Run cut short) resumes it,
     so what the last Run read and planned is still there. Returns the CLI args and the cwd the session lives in."""
@@ -318,6 +353,10 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
         model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
+        if agent_cfg.get("strict_mcp", True):
+            mcp_cfg = _claude_mcp_config()
+            if mcp_cfg:
+                cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
         return _wrap_windows_cmd(cmd), cwd, timeout_s
     if agent == "codex":
         cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
@@ -405,6 +444,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
         env = os.environ.copy()
         env["WORKBENCH_ASSIGNMENT_ID"] = assignment_id
         env["WORKBENCH_TASK_ID"] = job["task_id"]
+        env.setdefault("MCP_TIMEOUT", "60000")
 
         # Report busy heartbeat right before starting the Run
         try:
@@ -417,7 +457,8 @@ def execute_assignment(agent, assignment_id, call=http_call):
         output_text = ""
         try:
             proc = subprocess.run(
-                cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=timeout_s + 30,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -540,7 +581,7 @@ def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None):
             acfg["exe"] = exe
         if mode and ag in ("agy", "claude"):
             acfg["mode"] = _normalize_claude_mode(mode) if ag == "claude" else mode
-        if model and ag == "agy":
+        if model and ag in ("agy", "claude"):
             acfg["model"] = model
     store(path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
     return wr

@@ -1,7 +1,9 @@
 """Scoped stdio MCP server for Codex, Claude Code, and Antigravity (agy) with peer handoff & delegation."""
 import argparse
+import base64
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import UUID
 
 try:
@@ -165,16 +167,37 @@ def server(agent):
             payload["parent_assignment_id"] = parent_assignment_id
         return http_call(config, agent, "delegate", payload)
 
+    def _pack_attachments(raw):
+        if not raw:
+            return None
+        img_ext = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+        packed = []
+        for item in (raw if isinstance(raw, list) else [raw])[:8]:
+            if isinstance(item, str):
+                p = Path(item.strip())
+                if p.is_file():
+                    data = p.read_bytes()
+                    kind = "photo" if p.suffix.lower() in img_ext else "document"
+                    if len(data) <= 250_000:
+                        packed.append({"kind": kind, "name": p.name, "bytes_b64": base64.b64encode(data).decode("ascii")})
+                    else:
+                        packed.append({"kind": kind, "path": str(p), "name": p.name})
+                elif item.strip():
+                    packed.append(item.strip())
+            elif isinstance(item, dict):
+                packed.append(item)
+        return packed or None
+
     @mcp.tool()
     def ask_human(assignment_id: str, question: str, details: str = "", request_kind: str = "decision",
                   target: str = "owner", urgency: str = "notify", next_action: str = "",
                   completed_steps: list[str] | None = None, unverified: list[str] | None = None,
-                  repo_ref: str = "", request_id: str = "") -> dict:
+                  repo_ref: str = "", request_id: str = "", attachments: list | None = None) -> dict:
         """Pause this assignment and ask a human (owner or task requester) for input/decision.
         Saves a checkpoint, moves the task to WAITING, notifies the human, and auto-wakes you once answered."""
         config = settings()
         key = request_id.strip() or digest("ask-human", agent, assignment_id, question, details)[:32]
-        return http_call(config, agent, "ask_human", {
+        payload = {
             "idempotency_key": "ask-" + key,
             "assignment_id": assignment_id,
             "question": question,
@@ -186,7 +209,11 @@ def server(agent):
             "completed_steps": completed_steps or [],
             "unverified": unverified or [],
             "repo_ref": repo_ref or None,
-        })
+        }
+        packed = _pack_attachments(attachments)
+        if packed:
+            payload["attachments"] = packed
+        return http_call(config, agent, "ask_human", payload)
 
     @mcp.tool()
     def request_approval(assignment_id: str, summary: str, tool_name: str = "agent_action",
@@ -212,7 +239,7 @@ def server(agent):
 
     @mcp.tool()
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
-                           deliverable_id: str = "", submit_id: str = "") -> dict:
+                           deliverable_id: str = "", submit_id: str = "", attachments: list | None = None) -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for owner/requester review."""
         config = settings()
         key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id)[:32]
@@ -225,6 +252,9 @@ def server(agent):
         }
         if deliverable_id.strip():
             payload["deliverable_id"] = deliverable_id.strip()
+        packed = _pack_attachments(attachments)
+        if packed:
+            payload["attachments"] = packed
         return http_call(config, agent, "submit_deliverable", payload)
 
     @mcp.tool()
