@@ -359,7 +359,10 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 return {"status": "missing_executable"}
 
             # Claim the assignment first so no second worker claims it
-            call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id})
+            # Lease outlives the run's own timeout, or the server marks a still-running Run as lost.
+            run_timeout = int(agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900)
+            call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id,
+                                          "lease_seconds": run_timeout + 300})
             logs_dir = state_dir() / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             log_path = logs_dir / f"wake-{assignment_id}.log"
