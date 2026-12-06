@@ -86,9 +86,13 @@ def _split_for_telegram(text: str) -> list[str]:
     return chunks
 
 
-def tg_send(bot_token: str, chat_id: str, text: str) -> str:
+def _tg_opener() -> urllib.request.OpenerDirector:
     handlers = [urllib.request.ProxyHandler({"https": PROXY, "http": PROXY})] if PROXY else [urllib.request.ProxyHandler({})]
-    opener = urllib.request.build_opener(*handlers)
+    return urllib.request.build_opener(*handlers)
+
+
+def tg_send(bot_token: str, chat_id: str, text: str) -> str:
+    opener = _tg_opener()
     parts = _split_for_telegram(text)
     first_message_id = ""
     for idx, part in enumerate(parts):
@@ -106,6 +110,82 @@ def tg_send(bot_token: str, chat_id: str, text: str) -> str:
             if not first_message_id:
                 first_message_id = str(data["result"]["message_id"])
     return first_message_id
+
+
+def _multipart(fields: dict[str, str], files: list[tuple[str, str, bytes, str]]) -> tuple[bytes, str]:
+    """Build a multipart/form-data body. files: (name, filename, bytes, content_type)."""
+    boundary = "----workbench-" + os.urandom(12).hex()
+    out: list[bytes] = []
+    for name, value in fields.items():
+        out.append(f"--{boundary}\r\n".encode("utf-8"))
+        out.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        out.append(str(value).encode("utf-8"))
+        out.append(b"\r\n")
+    for name, filename, data, ctype in files:
+        out.append(f"--{boundary}\r\n".encode("utf-8"))
+        out.append(f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode("utf-8"))
+        out.append(f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"))
+        out.append(data)
+        out.append(b"\r\n")
+    out.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(out), f"multipart/form-data; boundary={boundary}"
+
+
+_TG_CAPTION = 1000  # Telegram 1024-char caption limit, with headroom
+
+
+def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachments: list[dict]) -> str:
+    """Send each attachment with Telegram's sendPhoto/sendDocument. The first one carries the text as caption;
+    overflow and anything the API rejects falls back to sendMessage so the notice always lands.
+    attachments[i] = {'kind': 'photo'|'document', 'path': '/abs/path', 'name': optional}."""
+    opener = _tg_opener()
+    first_id = ""
+    caption, overflow = text, ""
+    if len(text) > _TG_CAPTION:
+        cut = text.rfind("\n", 0, _TG_CAPTION) or text.rfind(" ", 0, _TG_CAPTION) or _TG_CAPTION
+        caption, overflow = text[:cut].rstrip(), text[cut:].lstrip()
+    unsent: list[dict] = []
+    for idx, att in enumerate(attachments):
+        path = Path(att.get("path") or "")
+        if not path.is_file():
+            unsent.append(att)
+            continue
+        kind = att.get("kind") or "document"
+        verb = "sendPhoto" if kind == "photo" else "sendDocument"
+        field = "photo" if kind == "photo" else "document"
+        try:
+            data = path.read_bytes()
+        except OSError:
+            unsent.append(att)
+            continue
+        fields = {"chat_id": chat_id}
+        if idx == 0 and caption:
+            fields["caption"] = caption
+        filename = att.get("name") or path.name
+        ctype = ("image/" + (path.suffix.lstrip(".").lower() or "jpeg")) if kind == "photo" else "application/octet-stream"
+        body, content_type = _multipart(fields, [(field, filename, data, ctype)])
+        req = urllib.request.Request(f"https://api.telegram.org/bot{bot_token}/{verb}", data=body,
+                                     headers={"Content-Type": content_type})
+        try:
+            with opener.open(req, timeout=30) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                if not result.get("ok"):
+                    raise RuntimeError("telegram api returned ok=false")
+                if not first_id:
+                    first_id = str(result["result"]["message_id"])
+        except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, OSError):
+            unsent.append(att)
+    # Anything still unsent (missing file, API refused, caption overflow) goes as a plain-text notice —
+    # the owner reads intent rather than a bare local path, as the owner asked on 2026-12-06.
+    tail = overflow
+    if unsent:
+        missing = "\n".join(f"（附件未能上传：{a.get('kind', 'file')} {a.get('path', '')}）" for a in unsent)
+        tail = (tail + "\n" + missing).strip()
+    if not first_id or tail:
+        msg_id = tg_send(bot_token, chat_id, tail or text)
+        if not first_id:
+            first_id = msg_id
+    return first_id
 
 
 def main() -> int:
@@ -151,8 +231,13 @@ def main() -> int:
         if not token:
             deferred += 1
             continue
+        attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
         try:
-            msg_id = tg_send(token, chat_id, f"[WorkBench]\n{text}")
+            full_text = f"[WorkBench]\n{text}"
+            if attachments:
+                msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments)
+            else:
+                msg_id = tg_send(token, chat_id, full_text)
             wb_post("/v1/delivery/settle", wb_token, {
                 "workspace_id": workspace, "delivery_id": did, "status": "sent",
                 "provider_message_id": f"tg:{chat_id}:{msg_id}",
