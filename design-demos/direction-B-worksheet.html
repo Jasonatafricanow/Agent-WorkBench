@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>方向 B · 工作簿 — WorkBench</title>
+<style>
+  :root{
+    --bg:#F8F7F3;
+    --surface:#FFFFFF;
+    --surface-alt:#F2F0EA;
+    --line:#E2DED3;
+    --line-strong:#B9B1A0;
+    --ink:#1D1D1C;
+    --ink-2:#4A4A47;
+    --muted:#8A857A;
+    --accent:#1F3A6B;        /* ink navy */
+    --accent-soft:#E7EDF7;
+    --mark:#B1452E;          /* vermilion stamp, used sparingly */
+    --mark-soft:#F6E5DE;
+    --ok:#3B6B2E;
+    --sans:"Inter","Söhne",-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    --num:"Fraunces","Source Serif 4","Noto Serif SC",Georgia,serif;
+    --mono:"JetBrains Mono","Cascadia Mono",Consolas,ui-monospace,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:var(--bg);color:var(--ink);font:15px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
+  a{color:inherit;text-decoration:none}
+
+  .hub{background:#1D1D1C;color:#DEDAD0;height:38px;display:flex;align-items:center;gap:2px;padding:0 24px;font-size:12.5px;
+       border-bottom:1px solid #2A2A28}
+  .hub b{font-weight:600;margin-right:14px;letter-spacing:.02em}
+  .hub a{padding:9px 11px;opacity:.6}
+  .hub a:hover{opacity:.95}
+  .hub a[aria-current]{opacity:1;background:#2A2A28;border-radius:3px}
+  .hub .right{margin-left:auto;color:#938E82;font:11.5px/1 var(--mono);letter-spacing:.06em}
+
+  .wrap{max-width:1180px;margin:0 auto;padding:36px 40px 80px}
+
+  /* Masthead */
+  .mast{display:grid;grid-template-columns:1fr auto;align-items:end;gap:20px;
+        padding:0 0 18px;border-bottom:1px solid var(--line-strong)}
+  .mast .lhs .tag{font:11px/1 var(--mono);letter-spacing:.14em;color:var(--muted);text-transform:uppercase;display:block;margin-bottom:10px}
+  .mast h1{font:500 32px/1.1 var(--sans);letter-spacing:-.015em;margin-bottom:4px}
+  .mast .dek{color:var(--muted);font-size:14px}
+  .mast .rhs{text-align:right}
+  .mast .rhs .d{font:400 32px/1 var(--num);color:var(--ink);font-feature-settings:"ss01"}
+  .mast .rhs .sub{font:11.5px/1 var(--mono);color:var(--muted);letter-spacing:.08em;margin-top:6px;text-transform:uppercase}
+
+  /* Section tabs */
+  .tabs{display:flex;gap:28px;padding:22px 0 22px;border-bottom:1px solid var(--line)}
+  .tabs a{padding:4px 0;color:var(--muted);font-size:14px;border-bottom:2px solid transparent;position:relative}
+  .tabs a:hover{color:var(--ink-2)}
+  .tabs a[aria-current]{color:var(--ink);border-bottom-color:var(--accent);font-weight:500}
+  .tabs .right{margin-left:auto;display:flex;gap:16px;align-items:center;color:var(--muted);font:12px/1 var(--mono);letter-spacing:.04em}
+
+  /* Summary row */
+  .summary{display:grid;grid-template-columns:repeat(5,1fr);gap:1px;background:var(--line);margin:28px 0 34px;
+           border:1px solid var(--line);border-radius:4px;overflow:hidden}
+  .stat{background:var(--surface);padding:18px 22px}
+  .stat .k{font:11px/1 var(--mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin-bottom:8px;display:block}
+  .stat .n{font:500 34px/1 var(--num);color:var(--ink);font-feature-settings:"ss01";font-variant-numeric:tabular-nums}
+  .stat .s{font-size:12.5px;color:var(--muted);margin-top:4px}
+  .stat.alert .n{color:var(--mark)}
+  .stat.warn .n{color:#8B6A14}
+
+  /* Focus */
+  .focus{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:16px;margin-bottom:34px}
+  .focus .slot{background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:18px 22px;position:relative;overflow:hidden}
+  .focus .slot:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--line-strong)}
+  .focus .slot.now:before{background:var(--mark)}
+  .focus .slot.now .k{color:var(--mark)}
+  .focus .slot .k{font:600 10.5px/1 var(--mono);color:var(--muted);letter-spacing:.14em;text-transform:uppercase;margin-bottom:12px;display:block}
+  .focus .slot .t{font:500 17px/1.35 var(--sans);letter-spacing:-.005em;margin-bottom:8px}
+  .focus .slot .m{font:12.5px/1.5 var(--mono);color:var(--muted);letter-spacing:.01em}
+
+  /* Sections */
+  .section{margin-bottom:34px}
+  .sec-head{display:flex;align-items:baseline;gap:14px;margin-bottom:14px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+  .sec-head .num{font:500 22px/1 var(--num);color:var(--ink);font-variant-numeric:tabular-nums;min-width:40px;
+                 text-align:right;letter-spacing:-.02em}
+  .sec-head .num.alert{color:var(--mark)}
+  .sec-head .num.warn{color:#8B6A14}
+  .sec-head .num.zero{color:var(--line-strong)}
+  .sec-head h2{font:500 16px/1.2 var(--sans);letter-spacing:-.005em;flex:1}
+  .sec-head .tag{font:10.5px/1 var(--mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;
+                 padding:3px 7px;background:var(--surface-alt);border-radius:3px}
+
+  .row{display:grid;grid-template-columns:1fr auto;gap:18px;padding:12px 14px 12px 16px;
+       background:var(--surface);border:1px solid var(--line);border-radius:4px;margin-bottom:6px;align-items:center;
+       position:relative}
+  .row:before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:2px;background:var(--line-strong);border-radius:1px}
+  .row.now:before{background:var(--mark);width:3px}
+  .row.warn:before{background:#C89525}
+  .row.ok:before{background:var(--ok)}
+  .row .title{font-size:14.5px;color:var(--ink);line-height:1.4}
+  .row .title a{border-bottom:1px solid transparent}
+  .row .title a:hover{border-bottom-color:var(--line-strong)}
+  .row .meta{font:12px/1.5 var(--mono);color:var(--muted);margin-top:4px;letter-spacing:.01em}
+  .row .meta .sep{opacity:.5;margin:0 7px}
+  .row .right{text-align:right;white-space:nowrap}
+
+  .chip{display:inline-block;font:10.5px/1 var(--mono);padding:3px 7px;border-radius:3px;background:var(--surface-alt);
+        color:var(--muted);letter-spacing:.06em;text-transform:uppercase;margin-right:4px;vertical-align:middle}
+  .chip.mark{background:var(--mark-soft);color:var(--mark)}
+  .chip.ok{background:#E6EFE3;color:var(--ok)}
+  .chip.do{background:var(--accent-soft);color:var(--accent)}
+  .chip.warn{background:#F6EDD2;color:#8B6A14}
+
+  .btn{display:inline-flex;align-items:center;font:500 12.5px/1 var(--sans);color:var(--ink);padding:6px 11px;
+       border:1px solid var(--line-strong);border-radius:3px;background:var(--surface);margin-left:6px}
+  .btn:hover{background:var(--surface-alt);border-color:var(--ink-2)}
+  .btn.p{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .btn.p:hover{background:#2D4F89}
+  .btn.d{color:var(--mark);border-color:#D8B5A9}
+  .btn.d:hover{background:var(--mark-soft)}
+
+  .quiet{font-size:13px;color:var(--muted);padding:18px 0 0;border-top:1px dashed var(--line);margin-top:16px;font-style:italic}
+
+  .mark{position:fixed;bottom:16px;right:20px;font:600 10.5px/1 var(--mono);color:var(--mark);letter-spacing:.14em;
+        padding:7px 11px;border:1px solid var(--mark);border-radius:3px;background:var(--surface);text-transform:uppercase}
+</style>
+</head>
+<body>
+
+<nav class="hub">
+  <b>家里的面板</b>
+  <a>助手</a><a>管理</a><a>记忆图谱</a>
+  <a href="#" aria-current="page">工作台</a>
+  <a>家庭健康</a><a>涨停</a><a>旁路代理</a>
+  <span class="right">JASON · 2026-12-06</span>
+</nav>
+
+<div class="wrap">
+
+  <header class="mast">
+    <div class="lhs">
+      <span class="tag">W O R K B E N C H · 本工作区：Jason</span>
+      <h1>今天要动的事</h1>
+      <p class="dek">进行中 3 件，已关单 5 件。两件延期，等你决定要不要延后。</p>
+    </div>
+    <div class="rhs">
+      <div class="d">2026/12/06</div>
+      <div class="sub">周日 · 13:47 UTC+8</div>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="板块">
+    <a href="#" aria-current="page">工作台</a>
+    <a>日历</a>
+    <a>时间线</a>
+    <a>项目池</a>
+    <a>周期与监控</a>
+    <a>生活</a>
+    <span class="right"><span>查询：全部</span><span>· 项目：全部</span></span>
+  </nav>
+
+  <div class="summary">
+    <div class="stat"><span class="k">DOING</span><div class="n">3</div><div class="s">正在被推动</div></div>
+    <div class="stat warn"><span class="k">待处理</span><div class="n">7</div><div class="s">需要我</div></div>
+    <div class="stat alert"><span class="k">延期</span><div class="n">2</div><div class="s">三天没动</div></div>
+    <div class="stat"><span class="k">已排期</span><div class="n">12</div><div class="s">未来 14 天</div></div>
+    <div class="stat"><span class="k">今日已结</span><div class="n">5</div><div class="s">提交 / 通过</div></div>
+  </div>
+
+  <div class="focus">
+    <div class="slot now">
+      <span class="k">NOW</span>
+      <div class="t">WorkBench 显示交互改进（派单 Claude）</div>
+      <div class="m">派单 Claude · fa2cdf4 · 本机 feat/full-loop-closure-20261204</div>
+    </div>
+    <div class="slot">
+      <span class="k">NEXT · 1</span>
+      <div class="t">LCE 评测开发集 dev_1105 复跑</div>
+      <div class="m">grok · 今晚 22:00 前</div>
+    </div>
+    <div class="slot">
+      <span class="k">NEXT · 2</span>
+      <div class="t">涨停板 D123 回测粒度确认</div>
+      <div class="m">agy · 等盘中数据</div>
+    </div>
+  </div>
+
+  <section class="section">
+    <div class="sec-head">
+      <span class="num warn">02</span>
+      <h2>待审批</h2>
+      <span class="tag">owner-action · 审批</span>
+    </div>
+    <div class="row warn">
+      <div>
+        <div class="title">
+          部署 WorkBench v3 到 NAS（docker compose up -d）
+          <span class="chip do">审批后自动唤醒 Agent</span>
+          <div class="meta">deploy<span class="sep">·</span>申请方 Claude<span class="sep">·</span>到期 20:00<span class="sep">·</span><a>查看任务</a></div>
+        </div>
+      </div>
+      <div class="right">
+        <a class="btn p">批准</a><a class="btn">延后</a><a class="btn d">拒绝</a>
+      </div>
+    </div>
+    <div class="row warn">
+      <div>
+        <div class="title">
+          写入 MR-Mem main 分支（三条新 SB 合并）
+          <div class="meta">git<span class="sep">·</span>申请方 grok<span class="sep">·</span>到期 18:00<span class="sep">·</span><a>查看任务</a></div>
+        </div>
+      </div>
+      <div class="right">
+        <a class="btn p">批准</a><a class="btn">延后</a><a class="btn d">拒绝</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <span class="num">01</span>
+      <h2>需要我处理</h2>
+    </div>
+    <div class="row">
+      <div>
+        <div class="title">
+          huashu-design 三方向初稿已出，请选其一
+          <span class="chip do">回复后自动唤醒 Agent</span>
+          <div class="meta">ask_human<span class="sep">·</span>来自 Claude<span class="sep">·</span>附：A/B/C 三个本地 HTML</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn p">回复</a></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <span class="num">01</span>
+      <h2>交付物待验收</h2>
+    </div>
+    <div class="row ok">
+      <div>
+        <div class="title">
+          <a>WorkBench DOING 清理 + 事件编辑/删除 + 同伴消息对账 + Telegram 原生回复</a>
+          <span class="chip ok">已提交</span>
+          <span class="chip">v3</span>
+          <div class="meta">Agent-WorkBench@fa2cdf4<span class="sep">·</span>feat/full-loop-closure-20261204</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn p">合格并关单</a><a class="btn">需要返工</a></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <span class="num alert">02</span>
+      <h2>进行中但三天没动</h2>
+      <span class="tag">doing → ready · 归位</span>
+    </div>
+    <div class="row warn">
+      <div>
+        <div class="title">
+          <a>Gemini 注册的两个小号登录确认</a>
+          <div class="meta">停滞 6 天<span class="sep">·</span>上次动它是 11-30 15:02<span class="sep">·</span>下一步：在 AI Studio 页面登录两个小号确认额度</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn">归位到待开工</a></div>
+    </div>
+    <div class="row warn">
+      <div>
+        <div class="title">
+          <a>Atlas 微信清洗合并去重</a>
+          <div class="meta">停滞 4 天<span class="sep">·</span>卡在转贴识别 SB<span class="sep">·</span>下一步：拿 Thread 已成熟的三条跑对照</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn">归位到待开工</a></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <span class="num">03</span>
+      <h2>排期建议</h2>
+      <span class="tag">load-balance · 只动期望完成</span>
+    </div>
+    <div class="row">
+      <div>
+        <div class="title">
+          <a>LCE 评测开发集 dev_1105 复跑</a>
+          <div class="meta">今天 → 明天<span class="sep">·</span>原因：今天工作量已 6 项</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn">采纳</a></div>
+    </div>
+    <div class="row">
+      <div>
+        <div class="title">
+          <a>MR-Mem Thread 收口测试第二轮</a>
+          <div class="meta">明天 → 周一<span class="sep">·</span>原因：周末另有承诺</div>
+        </div>
+      </div>
+      <div class="right"><a class="btn">采纳</a></div>
+    </div>
+  </section>
+
+  <p class="quiet">今天没有：延期反复 · 排期过载 · 同伴未对账消息 · 结果不明。</p>
+
+</div>
+
+<div class="mark">方向 B · 工作簿</div>
+
+</body>
+</html>
