@@ -577,7 +577,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                            heartbeats=heartbeats, all_members=all_members, owner_id=actor.principal_id), slot, tz))
                                        if owner else None,
                                        notice=notice(q) if owner else "", owner_html=quick, owner_csrf=csrf,
-                                       search=search, project=narrow["project"])
+                                       search=search, project=narrow["project"],
+                                       companion_bot_id=app.companion_bot_id if app.companion_token else "")
                 elif route == "/calendar":
                     page = render_calendar(app.tasks, actor, app.db, now, range_kind=q.get("range", "week"),
                                            owner=owner, **narrow)
@@ -595,7 +596,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 else:
                     page = render_dashboard(app.tasks, actor, app.db, now, owner_html=quick,
                                             notice=notice(q) if owner else "", owner_csrf=csrf,
-                                            search=search, project=narrow["project"])
+                                            search=search, project=narrow["project"],
+                                            companion_bot_id=app.companion_bot_id if app.companion_token else "")
             except WorkbenchError as exc:
                 return self._send(404 if exc.code in ("NOT_FOUND", "FORBIDDEN") else 400, {"code": exc.code})
             self._send(200, page.encode("utf-8"), "text/html")

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -477,6 +477,45 @@ def projects(database: str | Path, *, actor: ActorContext, project_id: str | Non
                              "progress": {"done": 0, "total": 0}}
     ordered = sorted(pool.values(), key=lambda p: (p["id"] is None, p["next_official_due"] or "9999", p["title"]))
     return {"projects": ordered}
+
+
+def companion_pending(database: str | Path, *, actor: ActorContext, bot_id: str, now: str | None = None,
+                      since_days: int = 7, limit: int = 20) -> list[dict]:
+    """Owner's own messages that the companion (Xiyue) recorded but did not link to a task.
+
+    The companion answers inline, so when it should have written a change and didn't, the trail
+    stops at the inbox: the message is on record, and no task_link ties it to anything. This view
+    surfaces those strays so the owner can create the missing task or link the message to an
+    existing one by hand. The gap is diagnostic, not a safety hole — the message itself was not
+    lost, only the task-side update that was expected to follow it."""
+    conn, role, tz = _open(database, actor)
+    with closing(conn):
+        if role not in READ_ALL_ROLES:
+            raise Forbidden("companion pending is for workspace members")
+        if not isinstance(bot_id, str) or not bot_id.strip():
+            return []
+        base = datetime.fromisoformat(now[:-1] + "+00:00") if (now and now.endswith("Z")) else datetime.now(timezone.utc)
+        cutoff = (base - timedelta(days=since_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = conn.execute(
+            """SELECT i.id, i.raw_source_ref, i.received_at, i.chat_id, i.message_id, i.revision,
+                      i.sender_principal_id, p.display_name AS sender_name
+               FROM inbox_messages i
+               LEFT JOIN principals p ON p.id = i.sender_principal_id
+               WHERE i.workspace_id=? AND i.bot_id=? AND i.received_at >= ?
+                 AND i.sender_principal_id IS NOT NULL AND i.retracted_at IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM message_links ml
+                   WHERE ml.workspace_id=i.workspace_id AND ml.inbox_id=i.id
+                 )
+               ORDER BY i.received_at DESC LIMIT ?""",
+            (actor.workspace_id, bot_id, cutoff, limit)).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        out.append({"inbox_id": r["id"], "received_at": r["received_at"], "chat_id": r["chat_id"],
+                    "message_id": r["message_id"], "revision": r["revision"],
+                    "sender_id": r["sender_principal_id"], "sender_name": r["sender_name"] or "",
+                    "raw_source_ref": r["raw_source_ref"]})
+    return out
 
 
 def schedules(database: str | Path, *, actor: ActorContext, project_id: str | None = None) -> dict:

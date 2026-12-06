@@ -18,14 +18,14 @@ from zoneinfo import ZoneInfo
 
 from . import views
 from .errors import Forbidden, NotFound
-from .insights import schedule_load, stagnation
+from .insights import doing_stagnation, schedule_load, stagnation
 from .storage import connect
 from .owner_ui import (
     FORM_CSS, FREQ_LABELS, PROJECT_STATE_LABELS, REMINDER_KIND_LABELS, WATCH_KIND_LABELS,
     adopt_soft_due_button, approval_buttons, cancel_reminder_button, commitment_buttons,
-    deliverable_review_form, human_action_form, project_create_form, project_edit_form, reconcile_unknown_form,
-    resolve_dep_button, retract_source_button, rework_task_form, schedule_create_form, schedule_toggle_button,
-    today_focus_button, watch_cancel_button, watch_create_form,
+    deliverable_review_form, demote_doing_button, human_action_form, project_create_form, project_edit_form,
+    reconcile_unknown_form, resolve_dep_button, retract_source_button, rework_task_form,
+    schedule_create_form, schedule_toggle_button, today_focus_button, watch_cancel_button, watch_create_form,
 )
 from .panel_base import PB_CSS, hub
 from .task_service import SqliteTaskService
@@ -58,6 +58,14 @@ main.wide{max-width:1360px}
 .rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto}
 .rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
 .rail h4.bad{color:var(--pb-bad)}.rail h4 .n{font-family:var(--pb-mono);font-weight:400}
+.rail details.grp{margin:4px 0}
+.rail details.grp>summary{display:flex;justify-content:space-between;align-items:center;cursor:pointer;list-style:none;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px;padding:2px 0}
+.rail details.grp>summary::-webkit-details-marker{display:none}
+.rail details.grp>summary::before{content:"▸";display:inline-block;transition:transform .15s;margin-right:4px;color:var(--muted)}
+.rail details.grp[open]>summary::before{transform:rotate(90deg)}
+.rail details.grp>summary.bad{color:var(--pb-bad)}
+.rail details.grp>summary .n{font-family:var(--pb-mono);font-weight:400;font-size:11px}
+.rail details.grp .scroll{max-height:min(44vh,480px);overflow:auto}
 .rail .grp{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
 .rail .grp span{font-family:var(--pb-mono);font-weight:400}
 .rail details.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:14px 16px 4px}
@@ -163,12 +171,13 @@ KIND_LABELS = {
     "deliverable_review_required": "交付需修改", "checkpoint_saved": "工作书签", "watch_added": "外部监控",
     "watch_cancelled": "取消监控", "external_change": "外部变化", "requester_note": "请求方备注", "handoff": "交接",
     "approval_requested": "申请审批", "approval_decided": "审批结论", "rework_requested": "退回返工",
+    "event_redacted": "记录删除", "event_revised": "记录编辑",
 }
 DLV_STATUS_LABELS = {
     "DRAFT": ("草稿", ""), "SUBMITTED": ("待验收", "warn"), "ACKNOWLEDGED": ("已收到", "do"),
     "REVIEW_REQUIRED": ("待返工", "bad"), "ACCEPTED": ("已验收", "ok"), "REJECTED": ("已退回", "bad"),
 }
-STATE_LABELS = {"INBOX": "新进", "READY": "可做", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
+STATE_LABELS = {"INBOX": "收件箱", "READY": "待开工", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
                 "DONE": "完成", "CANCELLED": "取消"}
 e = lambda s: escape(str(s if s is not None else ""))
 
@@ -290,7 +299,7 @@ def range_window(kind: str, now: str, tz: ZoneInfo) -> tuple[date, date]:
     return monday, monday + timedelta(days=7)
 
 
-def _list(items, render, empty="（无）") -> str:
+def _list(items, render, empty="暂时没有") -> str:
     if not items:
         return f'<p class="empty">{empty}</p>'
     return "<ul>" + "".join(f"<li>{render(i)}</li>" for i in items) + "</ul>"
@@ -349,8 +358,14 @@ def _filters(base: str, actor, database, current: dict, extra: dict, *, kind_opt
 
     kind_html = select_kind() if kind_options else ""
     hidden = "".join(f"<input type=hidden name='{e(k)}' value='{e(v)}'>" for k, v in extra.items() if v)
+    any_narrow = bool(current.get("project") or current.get("requester") or current.get("kind"))
+    # Reset keeps the current range (extra passthrough) but drops every narrowing choice.
+    reset = ""
+    if any_narrow:
+        reset_qs = urlencode({k: v for k, v in extra.items() if v})
+        reset = f"<a href='{base}{'?' + reset_qs if reset_qs else ''}' style='margin-left:6px'>清除筛选</a>"
     return (f"<form class=filters method=get action='{base}'>{hidden}{select('project', '项目', projects)}"
-            f"{select('requester', '请求人', requesters)}{kind_html}<button type=submit>筛选</button></form>")
+            f"{select('requester', '请求人', requesters)}{kind_html}<button type=submit>筛选</button>{reset}</form>")
 
 
 def _event_line(ev, tz, names) -> str:
@@ -434,9 +449,14 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
             return f"官方截止 {e(due)}"
         return f"期望 {e(soft)}" if soft else f"{_age(t.get('created_at'), now)}前记下"
 
-    groups: list[tuple[str, str, list[str]]] = []
-    mine = keep(ov["doing"] + ov["ready"])
-    groups.append(("我在做", "", [item(t, f"{STATE_LABELS.get(t['state'], '')} · {due_or_age(t)}") for t in mine]))
+    # Groups: (title, class suffix, rows, default open). Folding into <details> lets the owner close
+    # a crowded group when scanning for the next thing to start; the list height is capped by CSS so
+    # the rail fits the screen on a laptop instead of flooding it on a wide monitor.
+    groups: list[tuple[str, str, list[str], bool]] = []
+    doing_rows = keep(ov["doing"])
+    ready_rows = keep(ov["ready"])
+    groups.append(("进行中", "", [item(t, f"{STATE_LABELS.get(t['state'], '')} · {due_or_age(t)}") for t in doing_rows], True))
+    groups.append(("待开工（挑一个起点）", "", [item(t, f"{STATE_LABELS.get(t['state'], '')} · {due_or_age(t)}") for t in ready_rows], True))
     by_person: dict[str, list[str]] = {}
     outside: list[str] = []
     for t in keep(ov["waiting"]):
@@ -448,17 +468,17 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
             what = "；".join(e(d["awaited_outcome"]) for d in t.get("waiting_on", [])) or "等待中"
             outside.append(item(t, f"等{what} · {_age(since, now)}", " w"))
     for person, rows in by_person.items():
-        groups.append((f"在{e(person)}手上", "", rows))
+        groups.append((f"在{e(person)}手上", "", rows, False))
     if outside:
-        groups.append(("等外部条件", "", outside))
+        groups.append(("等外部条件", "", outside, False))
     blocked = keep(ov["blocked"])
     if blocked:
-        groups.append(("阻塞", " bad", [item(t, e(t.get("next_action") or "阻塞中"), " b") for t in blocked]))
+        groups.append(("阻塞", " bad", [item(t, e(t.get("next_action") or "阻塞中"), " b") for t in blocked], True))
     overdue = keep(ov["overdue"])
     if overdue:
-        groups.append(("逾期", " bad", [item(t, due_or_age(t), " b") for t in overdue]))
+        groups.append(("逾期", " bad", [item(t, due_or_age(t), " b") for t in overdue], True))
     inbox = keep(ov["inbox"])
-    groups.append(("收件箱", "", [item(t, due_or_age(t)) for t in inbox]))
+    groups.append(("收件箱", "", [item(t, due_or_age(t)) for t in inbox], False))
 
     proj_opts = "".join(
         f"<option value='{e(pid)}'{' selected' if project == pid else ''}>{e(ptitle)}</option>"
@@ -470,9 +490,12 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
                   f"{proj_sel}<button type=submit>筛</button>{reset}</form>")
 
     html = [quick_add, filter_bar]
-    for title, cls, rows in groups:
+    for title, cls, rows, default_open in groups:
         body = "".join(rows) or "<div class=none>（空）</div>"
-        html.append(f"<h4 class='g{cls}'><span>{title}</span><span class=n>{len(rows)}</span></h4>{body}")
+        open_attr = " open" if default_open and rows else ""
+        html.append(
+            f"<details class='grp{cls}'{open_attr}><summary class='{cls.strip() or ''}'><span>{title}</span>"
+            f"<span class=n>{len(rows)}</span></summary><div class=scroll>{body}</div></details>")
     done_list = keep(ov["recently_done"])
     done = "".join(item(t, "完成") for t in done_list)
     if done:
@@ -520,7 +543,9 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
 
 
 def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", task_meta: dict | None = None,
-                back: str = "/", agent_reviews: list[dict] = ()) -> str:
+                back: str = "/", agent_reviews: list[dict] = (),
+                doing_stale: list[dict] = (),
+                companion_pending: list[dict] = ()) -> str:
     task_meta = task_meta or {}
     focus = [(s, ov["focus"].get(s)) for s in ("NOW", "NEXT1", "NEXT2")]
     if any(t for _, t in focus):
@@ -580,6 +605,23 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                 f"<span class='chip {cls}'>{e(lbl)}</span> <span class=meta>v{d['revision']}</span>"
                 f"{f'<div class=meta>{ref_html}</div>' if ref_html else ''}{act}")
 
+    def companion_pending_item(m):
+        when = _local(m.get("received_at"), tz)
+        sender = m.get("sender_name") or m.get("sender_id") or ""
+        rev = f" · 已编辑 v{m.get('revision')}" if (m.get("revision") or 1) > 1 else ""
+        # Link to inbox search; owner can then create a task or `link_inbox` it to one.
+        return (f"<div><b>{e(sender)} 于 {e(when)} 的消息</b>"
+                f"<div class=meta>消息编号 {e(m.get('message_id'))} · 来源 {e(m.get('raw_source_ref'))}{rev}</div>"
+                f"<div class=meta>同伴接下了这条但没写进任何任务——打开收件箱消息对账，或在工作台新建任务时填入该来源。</div></div>")
+
+    def doing_stale_item(d):
+        last = _local(d.get("last_moved_at"), tz)
+        hint = f"上次动它是 {last}" if last else "一直没有新进展"
+        next_s = f"<div class=meta>下一步：{e(d['next_action'])}</div>" if d.get("next_action") else ""
+        btn = demote_doing_button(owner_csrf, d["task_id"], d["version"], d["stagnant_days"], back=back) if owner_csrf else ""
+        return (f"<a href='/task/{e(d['task_id'])}'><b>{e(d['title'])}</b></a>"
+                f"<div class=meta>停滞 {d['stagnant_days']} 天 · {hint}</div>{next_s}{btn}")
+
     def agent_review_item(item):
         who = names.get(item.get("executor_id"), item.get("executor_id") or "Agent")
         blocks = _split_progress_blocks(item.get("done_summary") or "")
@@ -630,6 +672,8 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         ("需要我处理", ov["my_human_actions"], human_item),
         ("交付物待验收", ov["deliverables_pending"], deliverable_item),
         ("Agent 已汇报待验收", list(agent_reviews), agent_review_item),
+        ("同伴收到但没有写进任务的消息（需你补关联或新建任务）", list(companion_pending), companion_pending_item),
+        ("进行中但三天没动（建议归位到待开工，需你确认）", list(doing_stale), doing_stale_item),
         ("承诺", ov["commitments_open"], commitment_item),
         ("即将催促 / 提醒", ov["upcoming_followups"], followup_item),
         ("停滞与反复延期", stuck, lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>"),
@@ -830,10 +874,15 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                     f"<div class=meta>{_local(s['received_at'], tz)}{rev}</div>{att_list}{act}")
         src_html = f"<h3 class=sub-h>关联消息与附件</h3>{_list(sources, src_row)}"
 
+    from .owner_ui import event_redact_form, event_revise_form
     steps = []
     for ev in reversed(view["events"]):
         cls = " w" if ev["kind"] in ("dependency_added", "human_action_requested") else ""
         cls = " ok" if ev["kind"] in ("dependency_resolved", "human_action_responded", "deliverable_accepted", "handoff") else cls
+        redacted = ev.get("redacted_at")
+        revised_at = ev.get("revised_at")
+        if redacted:
+            cls += " redacted"
         src = _source_word(ev.get("source_ref"))
         after = {}
         if ev.get("after_json"):
@@ -843,15 +892,45 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                 after = {}
         detail = ""
         if ev["kind"] == "progress" and isinstance(after.get("progress"), str) and after["progress"].strip():
-            detail = f"<div class=pcard>{e(after['progress'].strip())}</div>"
+            if redacted:
+                detail = (f"<div class='pcard muted' style='text-decoration:line-through;opacity:.5'>"
+                          f"{e(after['progress'].strip())}</div>"
+                          f"<div class=meta>这条已删除 · {_local(redacted, tz)} 由 "
+                          f"{e(names.get(ev.get('redacted_by'), ev.get('redacted_by') or ''))}"
+                          f"{('：' + e(ev.get('redaction_reason'))) if ev.get('redaction_reason') else ''}</div>")
+            else:
+                detail = f"<div class=pcard>{e(after['progress'].strip())}</div>"
+                if revised_at:
+                    prev = ""
+                    if ev.get("revised_from_json"):
+                        try:
+                            prev_after = json.loads(ev["revised_from_json"])
+                        except ValueError:
+                            prev_after = {}
+                        if isinstance(prev_after.get("progress"), str):
+                            prev = (f"<div class='pcard muted' style='opacity:.6'>"
+                                    f"编辑前：{e(prev_after['progress'][:600])}</div>")
+                    detail += (f"<div class=meta>已编辑 · {_local(revised_at, tz)} 由 "
+                               f"{e(names.get(ev.get('revised_by'), ev.get('revised_by') or ''))}"
+                               f"{('：' + e(ev.get('revision_reason'))) if ev.get('revision_reason') else ''}</div>{prev}")
         elif ev["kind"] == "handoff" and (after.get("from") or after.get("to")):
             f_name = names.get(after.get("from"), after.get("from") or "")
             t_name = names.get(after.get("to"), after.get("to") or "")
             detail = f"<div class=meta>{e(f_name)} → {e(t_name)}</div>"
+        controls = ""
+        if owner_csrf and not redacted and ev["kind"] not in ("event_redacted", "event_revised"):
+            can_revise = ev["kind"] == "progress"
+            inside = event_redact_form(owner_csrf, ev["id"], t["id"], back=back)
+            if can_revise:
+                inside += event_revise_form(
+                    owner_csrf, ev["id"], t["id"],
+                    after.get("progress", "") if isinstance(after.get("progress"), str) else "", back=back)
+            controls = (f"<details class=fold-list style='margin-top:4px'>"
+                        f"<summary>编辑 / 删除这条</summary>{inside}</details>")
         steps.append(f"<li class='ev{cls}'><div class=when>{_local(ev['occurred_at'], tz)} · "
                      f"{e(names.get(ev['actor_id'], ev['actor_id']))}{' · ' + src if src else ''}</div>"
                      f"<div class=what>{KIND_LABELS.get(ev['kind'], e(ev['kind']))}"
-                     f"{'：' + e(ev['reason']) if ev['reason'] else ''}</div>{detail}</li>")
+                     f"{'：' + e(ev['reason']) if ev['reason'] else ''}</div>{detail}{controls}</li>")
     if t["state"] == "WAITING" and open_deps:
         steps.insert(0, "<li class='ev now'><div class=when>现在</div><div class=what>还没有回音</div></li>")
     thread_html = f"<ol class=thread>{''.join(steps[:15])}</ol>"
@@ -877,7 +956,8 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
 
 def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str = "", selected: str | None = None,
                      owner_panel=None, notice: str = "", owner_csrf: str = "",
-                     search: str = "", project: str | None = None) -> str:
+                     search: str = "", project: str | None = None,
+                     companion_bot_id: str = "") -> str:
     """owner_html: the owner's quick-add form (empty on the read-only view). With `selected`, the right pane is
     that task; owner_panel(task, focus_slot, tz) -> its owner forms, or None on the read-only view."""
     tz, names = _ctx(actor, database)
@@ -914,9 +994,13 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
                     | {d["task_id"] for d in ov["deliverables_pending"] if d.get("task_id")})
         tmeta = _task_meta(database, actor.workspace_id, need_ids)
         agent_reviews = _agent_ready_for_review(database, actor.workspace_id)
+        doing_stale = doing_stagnation(database, actor=actor, now=now) if owner_csrf else []
+        comp_pending = (views.companion_pending(database, actor=actor, bot_id=companion_bot_id, now=now)
+                        if owner_csrf and companion_bot_id else [])
         right = _today_pane(ov, recent, stagnation(database, actor=actor, now=now),
                             load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url,
-                            agent_reviews=agent_reviews)
+                            agent_reviews=agent_reviews, doing_stale=doing_stale,
+                            companion_pending=comp_pending)
     body = (f"<div class='mail{' has-sel' if selected else ''}'>"
             f"{_rail(ov, actor, names, tz, now, selected, owner_html, projects=projects, search=search, project=project, link_suffix=link_suffix)}"
             f"<section class=pane>{notice}{right}</section></div>")
@@ -925,11 +1009,12 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
 
 # ----------------------------------------------------------------------------------- Task
 def render_task(tasks, actor, database: str, task_id: str, now: str, *, owner_panel=None, notice: str = "",
-                owner_html: str = "", owner_csrf: str = "", search: str = "", project: str | None = None) -> str:
+                owner_html: str = "", owner_csrf: str = "", search: str = "", project: str | None = None,
+                companion_bot_id: str = "") -> str:
     """The work page with this task open on the right."""
     return render_dashboard(tasks, actor, database, now, owner_html=owner_html, selected=task_id,
                             owner_panel=owner_panel, notice=notice, owner_csrf=owner_csrf,
-                            search=search, project=project)
+                            search=search, project=project, companion_bot_id=companion_bot_id)
 
 
 # ------------------------------------------------------------------------------- Calendar
@@ -986,7 +1071,7 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         info = weight.get(key)
         badge = (f" <span class='{'warn' if info['overloaded'] else 'meta'}'>工作量 {info['load']}</span>" if info else "")
         rows.append(f"<section><h2>{key} 周{'一二三四五六日'[day.weekday()]}{badge}</h2>"
-                    f"{_list(by_day.get(key, []), item, empty='空')}</section>")
+                    f"{_list(by_day.get(key, []), item, empty='今天没有安排')}</section>")
         day += timedelta(days=1)
     body = head + form + (f"<div class=grid>{''.join(rows)}</div>" if rows else '<p class="empty">这段时间没有期限和提醒</p>')
     return _page("日历", "calendar", body, now, tz, sub=cal_sub, owner=owner, requester=is_req)

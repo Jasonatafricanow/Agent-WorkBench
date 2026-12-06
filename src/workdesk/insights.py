@@ -58,6 +58,48 @@ def stagnation(database: str | Path, *, actor: ActorContext, now: str, min_delay
     return out
 
 
+def doing_stagnation(database: str | Path, *, actor: ActorContext, now: str,
+                     days: int = 3) -> list[dict]:
+    """DOING tasks that have not moved for `days` days: the owner is asked, not auto-moved.
+
+    Reports each candidate with the latest moving event (a progress note, a state change, a
+    patch or a handoff — anything the owner would recognise as a sign of life). Tasks parked by
+    the owner in NOW/NEXT1/NEXT2 are excluded: they are intentionally held and should not be
+    nagged. The caller renders a per-task approval button; the actual demotion goes through the
+    regular transition path so audit trails stay intact.
+    """
+    cutoff = (datetime.fromisoformat(now[:-1]) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    moving_kinds = ("progress", "state_changed", "patched", "responsibility_changed",
+                    "handoff", "executor_accepted", "deliverable_submitted", "requester_note")
+    placeholders = ",".join("?" for _ in moving_kinds)
+    out: list[dict] = []
+    with closing(connect(database)) as conn:
+        _check(conn, actor)
+        focused = {r["task_id"] for r in conn.execute(
+            "SELECT task_id FROM task_focus WHERE workspace_id=? AND task_id IS NOT NULL",
+            (actor.workspace_id,))}
+        for task in conn.execute(
+                """SELECT id, title, updated_at, next_action, version
+                   FROM tasks WHERE workspace_id=? AND state='DOING'""", (actor.workspace_id,)):
+            if task["id"] in focused:
+                continue
+            latest = conn.execute(
+                f"""SELECT occurred_at, kind FROM task_events
+                    WHERE workspace_id=? AND task_id=? AND kind IN ({placeholders})
+                    ORDER BY occurred_at DESC LIMIT 1""",
+                (actor.workspace_id, task["id"], *moving_kinds)).fetchone()
+            last_at = latest["occurred_at"] if latest else task["updated_at"]
+            if last_at and last_at <= cutoff:
+                stagnant_days = max(days, (
+                    datetime.fromisoformat(now[:-1]) - datetime.fromisoformat(last_at[:-1])).days)
+                out.append({"task_id": task["id"], "title": task["title"], "version": task["version"],
+                            "next_action": task["next_action"] or "", "last_moved_at": last_at,
+                            "last_kind": latest["kind"] if latest else "updated",
+                            "stagnant_days": stagnant_days})
+    out.sort(key=lambda r: r["last_moved_at"])
+    return out
+
+
 def schedule_load(database: str | Path, *, actor: ActorContext, now: str, days: int = 14,
                   max_per_day: int = 3) -> dict:
     """Deadlines and human requests per local day.
