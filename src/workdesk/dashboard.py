@@ -36,18 +36,26 @@ CSS = """
 main{max-width:1100px;margin:0 auto;padding:16px}h1{font-size:20px;margin:4px 0 2px}h2{font-size:15px;margin:0 0 8px;color:var(--muted);font-weight:600}
 nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid var(--line)}nav a{padding:6px 12px;border:0;border-bottom:2px solid transparent;color:var(--muted);text-decoration:none}
 nav a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
-.sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:12px 14px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
+section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:16px 18px}
+section.proj-card{position:relative;padding-left:20px;overflow:hidden}
+section.proj-card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-line-strong)}
+section.proj-card.active:before{background:var(--pb-accent)}
+section.proj-card.done:before{background:var(--pb-ok)}
+section.proj-card h2{display:flex;align-items:center;gap:6px;font-size:16px;color:var(--ink);margin:0 0 6px}
+section.line{position:relative;padding:16px 18px 16px 20px;overflow:hidden}
+section.line:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-accent)}
+.task-card{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:24px 28px}
 .focus{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-bottom:12px}
 .slot{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:10px 12px}.slot b{display:block;font-size:12px;color:var(--accent);letter-spacing:.04em}
 ul{list-style:none;margin:0;padding:0}li{padding:6px 0;border-top:1px solid var(--line)}li:first-child{border-top:0}
-.meta{color:var(--muted);font-size:12px}a{color:inherit;text-decoration:none;border-bottom:1px dotted var(--line)}.warn{color:var(--warn)}.ok{color:var(--ok)}.empty{color:var(--muted);font-size:13px}
-.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:9px;border:1px solid var(--line);margin-right:6px;color:var(--muted)}
-.tag.official{color:var(--warn);border-color:var(--warn)}.tag.soft{color:var(--soft);border-color:var(--soft)}.tag.follow{color:var(--accent);border-color:var(--accent)}
-.pills{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.pills a{padding:2px 10px;border:1px solid var(--line);border-radius:12px;font-size:13px}.pills a.on{border-color:var(--accent);color:var(--accent)}
-form.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px}form.filters select,form.filters button{font:inherit;font-size:13px;padding:3px 6px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px}
-.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}
-table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-top:1px solid var(--line);text-align:left}th{color:var(--muted);font-weight:600;font-size:12px}
+.meta{color:var(--muted);font-size:12px}a{color:inherit;text-decoration:none;border-bottom:1px solid transparent}a:hover{border-bottom-color:var(--pb-line-strong)}.warn{color:var(--warn)}.ok{color:var(--ok)}.empty{color:var(--muted);font-size:13px}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:3px;border:1px solid var(--line);background:var(--pb-surface-alt);margin-right:4px;color:var(--muted)}
+.tag.official{color:var(--warn);border-color:var(--warn);background:var(--pb-warn-soft)}.tag.soft{color:var(--soft);border-color:var(--soft)}.tag.follow{color:var(--accent);border-color:var(--accent);background:var(--pb-accent-soft)}
+.pills{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.pills a{padding:4px 12px;border:1px solid var(--line);border-radius:4px;font-size:13px;background:var(--card);color:var(--muted)}.pills a.on{border-color:var(--accent);color:var(--accent);background:var(--pb-accent-soft);font-weight:500}
+form.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:18px;font-size:13px;color:var(--muted)}form.filters select,form.filters button{font:inherit;font-size:13px;padding:4px 9px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:4px}form.filters button{cursor:pointer}
+.bar{height:6px;background:var(--pb-surface-alt);border-radius:3px;overflow:hidden;margin:8px 0 6px}.bar i{display:block;height:100%;background:var(--accent)}
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}td,th{padding:7px 6px;border-top:1px solid var(--line);text-align:left}th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.04em}
 table.proj-tbl th:not(:first-child),table.proj-tbl td:not(:first-child){white-space:nowrap}
 .num{font-family:var(--pb-mono);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
 .lines{display:grid;gap:12px}.line h2{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;color:var(--ink);font-size:16px;margin:0 0 2px}
@@ -56,39 +64,40 @@ table.proj-tbl th:not(:first-child),table.proj-tbl td:not(:first-child){white-sp
 .line .day>b{font-size:13px;color:var(--accent)}.line .step{padding:3px 0 0;border:0}.line .step .when{color:var(--muted);font-variant-numeric:tabular-nums;margin-right:6px}
 main.wide{max-width:1360px}
 .mail{display:grid;grid-template-columns:320px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);min-height:calc(100vh - 190px);overflow:hidden}
-.rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto;min-width:0;word-break:keep-all}
-.rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
+.rail{padding:0 0 8px;min-width:0;word-break:keep-all}
+.rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 4px 4px}
 .rail h4.bad{color:var(--pb-bad)}.rail h4 .n{font-family:var(--pb-mono);font-weight:400}
-.rail details.grp{display:block;margin:4px 0}
-.rail details.grp>summary{display:flex;align-items:center;gap:4px;cursor:pointer;list-style:none;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px;padding:2px 0}
+.rail details.grp{display:block;margin:6px 0}
+.rail details.grp>summary{display:flex;align-items:center;gap:4px;cursor:pointer;list-style:none;font-size:12px;font-weight:600;color:var(--muted);margin:10px 2px 4px;padding:2px 0;letter-spacing:.02em}
 .rail details.grp>summary::-webkit-details-marker{display:none}
 .rail details.grp>summary::before{content:"▸";display:inline-block;transition:transform .15s;color:var(--muted)}
 .rail details.grp[open]>summary::before{transform:rotate(90deg)}
 .rail details.grp>summary.bad{color:var(--pb-bad)}
 .rail details.grp>summary .n{margin-left:auto;font-family:var(--pb-mono);font-weight:400;font-size:11px}
-.rail details.grp .scroll{max-height:min(44vh,480px);overflow:auto}
-.rail details.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:14px 16px 4px}
-.rail a.it{display:block;padding:7px 16px 7px 13px;border:0;border-left:3px solid transparent;color:inherit}
+.rail details.grp .scroll{max-height:min(38vh,360px);overflow:auto}
+.rail details.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:10px 2px 4px}
+.rail a.it{display:block;padding:6px 8px 6px 10px;border:0;border-left:2px solid transparent;border-radius:0 4px 4px 0;color:inherit;margin:1px 0}
 .rail a.it:hover{background:var(--pb-hover)}
-.rail a.it .t{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rail a.it .m{display:block;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rail a.it .t{display:block;font-size:13px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rail a.it .m{display:block;font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
 .rail a.it.w .m{color:var(--warn)}.rail a.it.b .m{color:var(--pb-bad)}
 .rail a.it.sel{background:var(--pb-accent-soft);border-left-color:var(--accent)}
-.rail .none{font-size:12px;color:var(--muted);padding:2px 16px}
-.rail details.done summary{cursor:pointer;font-size:12px;color:var(--muted);margin:16px 16px 4px}
+.rail .none{font-size:12px;color:var(--muted);padding:2px 8px}
+.rail details.done summary{cursor:pointer;font-size:12px;color:var(--muted);margin:12px 2px 4px}
 .rail details.done a.it .t{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--line)}
-.quick{padding:12px;border-bottom:1px solid var(--line);background:var(--bg)}
+.quick{padding:10px;margin-bottom:10px;border:1px solid var(--line);border-radius:var(--pb-r);background:var(--card)}
 .quick form{display:flex;flex-wrap:wrap;gap:6px;margin:0}
-.quick input,.quick select,.quick textarea,.quick button{font:inherit;font-size:14px;height:34px;padding:0 10px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
-.quick textarea{height:auto;min-height:54px;padding:6px 10px;flex:1 1 100%;width:100%;resize:vertical}
+.quick input,.quick select,.quick textarea,.quick button{font:inherit;font-size:13px;height:32px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
+.quick textarea{height:auto;min-height:52px;padding:6px 8px;flex:1 1 100%;width:100%;resize:vertical}
 .quick input[name=title]{flex:1 1 100%}.quick select{flex:1 1 0;min-width:0}
 .quick button.primary{background:var(--accent);border-color:var(--accent);color:var(--pb-accent-ink);font-weight:600;cursor:pointer}
 .quick details{flex:1 1 100%;font-size:12px;color:var(--muted)}.quick details summary{cursor:pointer;padding:2px 0}
 .quick details .more{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.quick details .more>*{flex:1 1 140px}
 .quick label{display:flex;flex-direction:column;gap:2px}
-.rail-filter{padding:8px 12px;border-bottom:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.rail-filter input,.rail-filter select,.rail-filter button{font:inherit;font-size:12px;height:28px;padding:0 8px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
-.rail-filter input[type=search]{flex:1 1 120px;min-width:0}
+.rail-filter{padding:0 0 10px;margin-bottom:6px;border-bottom:1px solid var(--line);display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.rail-filter input,.rail-filter select,.rail-filter button{font:inherit;font-size:12px;height:28px;padding:0 7px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--pb-r)}
+.rail-filter input[type=search]{flex:1 1 100%;min-width:0}
+.rail-filter select{flex:1 1 0;min-width:0}
 .rail-filter a{font-size:12px;color:var(--muted)}
 .pane{padding:22px 28px;border:0;border-radius:0;min-width:0}
 .pane .head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:12px}
@@ -152,61 +161,8 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .cal-cell .d{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:4px}
 .cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:92px;opacity:.4}
 @media (max-width:720px){.cal-grid{grid-template-columns:1fr}.cal-head,.cal-pad{display:none}}
-@media (max-width:1000px){.mail{display:flex;flex-direction:column;min-height:0}.rail{border-right:0;border-bottom:1px solid var(--line);max-height:none;word-break:normal}
+@media (max-width:1000px){.mail{display:flex;flex-direction:column;min-height:0}.rail{border-right:0;max-height:none;word-break:normal}
   .mail.has-sel .pane{order:-1;border-bottom:1px solid var(--line)}.pane{padding:16px}.slots{grid-template-columns:1fr}main{padding:12px}}
-/* Work today header: B 的 5 格待办汇总 + 报头 + 焦点卡，C 的板块+圆点条目（主人 2026-12-06 返工选定 B+C 组合）。*/
-.wd-mast-inner{display:grid;grid-template-columns:1fr auto;align-items:end;gap:20px;padding:0 0 18px;margin:0 0 4px;border-bottom:1px solid var(--pb-line-strong)}
-.wd-mast-inner .wd-eyebrow{font:600 11px/1 var(--pb-mono);letter-spacing:.14em;color:var(--muted);text-transform:uppercase;display:block;margin-bottom:10px}
-.wd-mast-inner .wd-mast-title{font:500 26px/1.15 var(--pb-font);letter-spacing:-.015em;margin:0 0 4px;color:var(--ink)}
-.wd-mast-inner .wd-mast-dek{margin:0;color:var(--muted);font-size:14px}
-.wd-mast-inner .wd-mast-d{font:400 26px/1 var(--pb-num);color:var(--ink);font-feature-settings:"ss01";text-align:right}
-.wd-mast-inner .wd-mast-sub{font:11.5px/1 var(--pb-mono);color:var(--muted);letter-spacing:.08em;margin-top:6px;text-transform:uppercase;text-align:right}
-@media (max-width:640px){.wd-mast-inner{grid-template-columns:1fr}.wd-mast-inner .wd-mast-d,.wd-mast-inner .wd-mast-sub{text-align:left}}
-/* 5-stat summary used inside the work pane (same shape as shared .wd-summary). */
-.wd-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--pb-line);border:1px solid var(--pb-line);border-radius:var(--pb-r);overflow:hidden;margin:22px 0 28px;gap:1px}
-.wd-summary .wd-stat{background:var(--card);padding:16px 20px}
-.wd-summary .wd-stat .wd-k{display:block;font:600 11px/1 var(--pb-mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin-bottom:8px}
-.wd-summary .wd-stat .wd-n{font:500 30px/1 var(--pb-num);font-variant-numeric:tabular-nums;font-feature-settings:"ss01";color:var(--ink)}
-.wd-summary .wd-stat .wd-s{font-size:12.5px;color:var(--muted);margin-top:4px}
-.wd-summary .wd-stat.warn .wd-n{color:var(--pb-warn)}
-.wd-summary .wd-stat.alert .wd-n{color:var(--pb-mark)}
-@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}.wd-summary .wd-stat:last-child:nth-child(odd){grid-column:1 / -1}}
-/* Focus trio: inline rows (direction C), not cards */
-.wd-focus{display:flex;flex-direction:column;gap:12px;margin:0 0 32px}
-.wd-focus-row{display:grid;grid-template-columns:72px 1fr auto;gap:18px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--pb-line)}
-.wd-focus-row:last-child{border-bottom:0}
-.wd-focus-row .wd-fk{font:600 10.5px/1 var(--pb-mono);letter-spacing:.14em;color:var(--muted);text-transform:uppercase;padding-top:4px}
-.wd-focus-row.now .wd-fk{color:var(--pb-mark)}
-.wd-focus-row .wd-ft{font:500 17px/1.4 var(--pb-font);letter-spacing:-.005em}
-.wd-focus-row .wd-ft a{color:var(--ink);border-bottom:1px solid transparent}
-.wd-focus-row .wd-ft a:hover{border-bottom-color:var(--pb-line-strong)}
-.wd-focus-row .wd-fm{font:12.5px/1 var(--pb-mono);color:var(--muted);letter-spacing:.02em;white-space:nowrap}
-.wd-focus-empty{padding:12px 16px;border:1px dashed var(--line);border-radius:var(--pb-r);color:var(--muted);font-size:13.5px;margin-bottom:28px}
-/* Agenda flow inside the work pane */
-.wd-section{margin:0 0 32px}
-.wd-sec-head{display:flex;align-items:baseline;gap:14px;padding:0 0 10px;margin-bottom:10px;border-bottom:1px solid var(--pb-line)}
-.wd-sec-head h3{margin:0;font:500 16px/1.2 var(--pb-font);letter-spacing:-.005em;color:var(--ink)}
-.wd-sec-head .wd-hint{color:var(--muted);font-size:13px;font-style:italic}
-.wd-sec-head .wd-n{margin-left:auto;font:500 18px/1 var(--pb-num);color:var(--muted);font-variant-numeric:tabular-nums;min-width:28px;text-align:right}
-.wd-sec-head .wd-n.warn{color:var(--pb-warn)}
-.wd-sec-head .wd-n.alert{color:var(--pb-mark)}
-/* Event row with a left-bulleted colored indicator; no boxy card */
-.wd-row{display:grid;grid-template-columns:14px 1fr auto;gap:12px;padding:12px 2px;border-bottom:1px solid var(--pb-line);align-items:start}
-.wd-row:last-child{border-bottom:0}
-.wd-row .wd-bullet{width:7px;height:7px;border-radius:50%;margin-top:9px;background:var(--pb-muted-2);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-muted-2);flex-shrink:0}
-.wd-row.warn .wd-bullet{background:var(--pb-warn);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-warn)}
-.wd-row.alert .wd-bullet{background:var(--pb-mark);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-mark)}
-.wd-row.ok .wd-bullet{background:var(--pb-ok);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-ok)}
-.wd-row.do .wd-bullet{background:var(--pb-accent);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-accent)}
-.wd-row .wd-body{min-width:0}
-.wd-row .wd-t{font-size:15px;line-height:1.5;color:var(--ink)}
-.wd-row .wd-t a{color:inherit;border-bottom:1px solid transparent}
-.wd-row .wd-t a:hover{border-bottom-color:var(--pb-line-strong)}
-.wd-row .wd-m{font:12px/1.5 var(--pb-mono);color:var(--muted);margin-top:4px;letter-spacing:.01em;overflow-wrap:anywhere}
-.wd-row .wd-m .sep{color:var(--pb-muted-2);margin:0 7px}
-.wd-row .wd-r{text-align:right;white-space:nowrap}
-.wd-row .wd-r form.inline-act{margin:0;flex-wrap:wrap;justify-content:flex-end}
-@media (max-width:640px){.wd-row{grid-template-columns:14px 1fr}.wd-row .wd-r{grid-column:1 / -1;padding-left:26px;text-align:left}}
 """
 
 NAV = (("work", "/", "工作台"), ("calendar", "/calendar", "日历"), ("timeline", "/timeline", "时间线"),
@@ -375,33 +331,60 @@ def _page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *, sub: st
             f"<div class=sub>{mode} · {stamp}{' · ' + sub if sub else ''}</div><nav>{tabs}</nav>{body}</main></body></html>")
 
 
+def _spine_totals(rows: list[tuple[str, str | int, str]]) -> str:
+    if not rows:
+        return ""
+    body = "".join(
+        f"<div class=wd-trow><span class=k>{e(k)}</span><span class='v{(' ' + cls) if cls else ''}'>{e(str(v))}</span></div>"
+        for k, v, cls in rows
+    )
+    return f"<div class=wd-totals>{body}</div>"
+
+
 def _sheet_page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *,
-                eyebrow: str = "", dek: str = "", owner: bool = False, requester: bool = False) -> str:
-    """Shared B+C sheet look (2026-12-06 rework): hub, masthead with big date, tabs, then the page body.
-    Used by /calendar, /timeline, /projects and anywhere wanting the same designed sheet as the work pane."""
+                eyebrow: str = "", dek: str = "", owner: bool = False, requester: bool = False,
+                spine_extra: str = "", mast_cls: str = "wd-mast") -> str:
+    """Unified B+C two-column sheet: C left date/nav spine + B masthead + borderless right flow.
+    Used consistently by /, /calendar, /timeline, /projects."""
     entries = (REQ_NAV if requester
                else ((*NAV, ("devices", "/devices", "设备与 Agent"), ("governance", "/governance", "导入与治理"))
                      if owner else NAV))
-    tabs = "".join(f"<a href='{href}'{' aria-current=page' if key == active else ''}>{label}</a>"
-                   for key, href, label in entries)
-    local_date = _local(now, tz, "%Y/%m/%d")
-    local_sub = _local(now, tz, "%a · %H:%M")
+    nav_links = "".join(
+        f"<a href='{href}'{' aria-current=page' if key == active else ''}>{label}</a>"
+        for key, href, label in entries
+    )
+    local_dt = datetime.fromisoformat(now[:-1] + "+00:00").astimezone(tz)
+    day_num = local_dt.strftime("%d")
+    day_en = local_dt.strftime("%a").upper()
+    month_en = local_dt.strftime("%b · %Y").upper()
+    dow_zh = "星期" + "一二三四五六日"[local_dt.weekday()]
+    hhmm = local_dt.strftime("%H:%M")
+    local_date = local_dt.strftime("%Y/%m/%d")
+    local_sub = f"{day_en} · {hhmm}"
     bar = "" if requester else hub('workbench')
     mode = "协作端" if requester else ("主人模式" if owner else "只读视图")
     eyebrow_text = eyebrow or f"WORKBENCH · {mode}"
     dek_html = f"<p class=wd-mast-dek>{e(dek)}</p>" if dek else ""
-    return (f"<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
-            f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}"
-            f"<div class=wd-sheet>"
-            f"<header class=wd-mast>"
+    spine = (f"<aside class=wd-spine>"
+             f"<div class=wd-spine-date>"
+             f"<div class=wd-spine-day>{day_num}<sub>{day_en}</sub></div>"
+             f"<div class=wd-spine-month>{month_en}</div>"
+             f"<div class=wd-spine-dow>{dow_zh} · {hhmm}</div>"
+             f"</div>"
+             f"<nav class=wd-nav aria-label=板块>{nav_links}</nav>"
+             f"{spine_extra}</aside>")
+    mast = (f"<header class='{mast_cls}'>"
             f"<div><span class=wd-eyebrow>{e(eyebrow_text)}</span>"
             f"<h1>{e(title)}</h1>{dek_html}</div>"
             f"<div class=wd-mast-r><div class=wd-mast-d>{e(local_date)}</div>"
             f"<div class=wd-mast-sub>{e(local_sub)}</div></div>"
-            f"</header>"
-            f"<nav class=wd-tabs aria-label=板块>{tabs}</nav>"
-            f"{body}</div></body></html>")
+            f"</header>")
+    return (f"<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
+            f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}"
+            f"<div class=wd-sheet><div class=wd-cols>{spine}"
+            f"<main class=wd-flow>{mast}{body}</main>"
+            f"</div></div></body></html>")
 
 
 def _pills(base: str, current: str, options, extra: dict) -> str:
@@ -669,7 +652,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     def _row(cls: str, title_html: str, meta_html: str = "", action_html: str = "", detail_html: str = "") -> str:
         r = f"<div class=wd-r>{action_html}</div>" if action_html else ""
         m = f"<div class=wd-m>{meta_html}</div>" if meta_html else ""
-        return (f"<div class='wd-row {cls}'><span class=wd-bullet></span>"
+        return (f"<div class='wd-row {cls}'>"
                 f"<div class=wd-body><div class=wd-t>{title_html}</div>{m}{detail_html}</div>{r}</div>")
 
     def next_item(t):
@@ -685,11 +668,11 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                     " · ".join(e(x) for x in meta_parts), act, detail)
 
     next_items = ov.get("next_for_owner") or []
-    # Priority-sorted: p<=1 shows the accent bullet first; otherwise keep the overview's order
+    # Priority-sorted: p<=1 shows the accent stripe first; otherwise keep the overview's order
     sorted_next = sorted(next_items[:8], key=lambda t: (t.get("priority", 2), t.get("soft_due_at") or "~"))
-    next_html = (f"<section class=wd-section><div class=wd-sec-head><h3>接下来</h3>"
-                 f"<span class=wd-hint>按优先级与紧迫度排</span>"
-                 f"<span class=wd-n>{len(sorted_next)}</span></div>"
+    next_html = (f"<section class=wd-section><div class=wd-sec-head>"
+                 f"<span class=wd-n>{len(sorted_next):02d}</span><h3>接下来</h3>"
+                 f"<span class=wd-hint>按优先级与紧迫度排</span></div>"
                  + "".join(next_item(t) for t in sorted_next) + "</section>"
                  if sorted_next else "")
 
@@ -842,8 +825,8 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         hint_html = f"<span class=wd-hint>{e(hint)}</span>" if hint else ""
         count_cls = f" {sev}" if sev else ""
         return (f"<section class=wd-section><div class=wd-sec-head>"
-                f"<h3>{e(title)}</h3>{hint_html}"
-                f"<span class='wd-n{count_cls}'>{len(items)}</span></div>"
+                f"<span class='wd-n{count_cls}'>{len(items):02d}</span>"
+                f"<h3>{e(title)}</h3>{hint_html}</div>"
                 + "".join(render(it) for it in items) + "</section>")
 
     alerts = "".join(_render_section(t, h, items, r, sev) for t, h, items, r, sev in full)
@@ -853,25 +836,13 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         kind_label = KIND_LABELS.get(ev["kind"], ev["kind"])
         meta = _local(ev['at'], tz) + (f" <span class=sep>·</span> {e(ev['reason'])}" if ev.get("reason") else "")
         return _row("", f"<a href='/task/{e(ev['task_id'])}'>{e(ev['title'])}</a> <span class=wd-chip>{e(kind_label)}</span>", meta)
+    recent_n = min(len(recent), 12)
     changes_body = "".join(_recent_row(ev) for ev in recent[:12]) if recent else "<p class=wd-empty>三天里没有新变化</p>"
-    changes_html = (f"<section class=wd-section><div class=wd-sec-head><h3>最近三天的变化</h3>"
-                    f"<span class=wd-n>{min(len(recent), 12)}</span></div>{changes_body}</section>")
+    changes_html = (f"<section class=wd-section><div class=wd-sec-head>"
+                    f"<span class='wd-n{' zero' if not recent_n else ''}'>{recent_n:02d}</span>"
+                    f"<h3>最近三天的变化</h3></div>{changes_body}</section>")
 
-    # B's masthead: title + today's big date + a dek line
-    local_date = _local(now, tz, "%Y/%m/%d") if now else ""
-    local_sub = _local(now, tz, "%a · %H:%M") if now else ""
-    doing_n = len(ov.get("doing") or [])
-    done_today_n = len([t for t in (ov.get("recently_done") or []) if (t.get("completed_at") or "").startswith(local_date.replace("/", "-")[:10])])
-    needs_bit = f"，{needs_me_n} 件等你抬头看" if needs_me_n else ""
-    stale_bit = f"，{stale_n} 件三天没动" if stale_n else ""
-    dek = f"进行中 {doing_n} 件{needs_bit}{stale_bit}。"
-    mast = ("<header class=wd-mast-inner>"
-            "<div><span class=wd-eyebrow>WORKBENCH · 今天要动的事</span>"
-            f"<h1 class=wd-mast-title>今天</h1><p class=wd-mast-dek>{e(dek)}</p></div>"
-            f"<div><div class=wd-mast-d>{e(local_date)}</div><div class=wd-mast-sub>{e(local_sub)}</div></div>"
-            "</header>")
-
-    return (f"{mast}{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}")
+    return f"{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}"
 
 
 # The xiyue-* prefixes are fixed source ids written by the household assistant's gateway; the label uses
@@ -1182,10 +1153,16 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
                             load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url,
                             agent_reviews=agent_reviews, doing_stale=doing_stale,
                             companion_pending=comp_pending, now=now)
-    body = (f"<div class='mail{' has-sel' if selected else ''}'>"
-            f"{_rail(ov, actor, names, tz, now, selected, owner_html, projects=projects, search=search, project=project, link_suffix=link_suffix)}"
-            f"<section class=pane>{notice}{right}</section></div>")
-    return _page(title, "work", body, now, tz, owner=bool(owner_html) or owner_panel is not None, wide=True)
+    is_owner = bool(owner_html) or owner_panel is not None
+    rail_html = _rail(ov, actor, names, tz, now, selected, owner_html,
+                      projects=projects, search=search, project=project, link_suffix=link_suffix)
+    spine_extra = f"<div class=wd-spine-rail>{rail_html}</div>"
+    page_title = "任务详情" if selected else "今天要动的事"
+    content = f"{notice}<div class=task-card>{right}</div>" if selected else f"{notice}{right}"
+    mode = "主人模式" if is_owner else "只读视图"
+    return _sheet_page(page_title, "work", content, now, tz,
+                       eyebrow=f"WORKBENCH · {mode}", owner=is_owner,
+                       spine_extra=spine_extra, mast_cls="wd-mast wd-mast-inner")
 
 
 # ----------------------------------------------------------------------------------- Task
@@ -1243,17 +1220,26 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         last_wd = (after - timedelta(days=1)).weekday()
         pads_after = "<div class=cal-pad></div>" * (6 - last_wd)
         grid = f"<div class=cal-grid>{headers}{pads_before}{''.join(cells)}{pads_after}</div>"
+        active_days = sum(1 for d in by_day.values() if d)
+        total_items = sum(len(d) for d in by_day.values())
+        totals = _spine_totals([("本月有安排", f"{active_days} 天", ""), ("事项总数", total_items, "")])
         return _sheet_page("日历", "calendar", head + form + grid, now, tz,
-                           dek=cal_sub, owner=owner, requester=is_req)
+                           dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
+
+    today = _today(now, tz)
 
     def _day_row(day, items_html, info):
-        bullet_cls = "warn" if info and info.get("overloaded") else ""
-        load_meta = (f"<span class=wd-chip warn>工作量 {info['load']}</span>" if info and info.get("overloaded")
-                     else (f"<span class=wd-m>工作量 {info['load']}</span>" if info else ""))
-        key_html = f"<b>{e(day.isoformat())}</b> 周{'一二三四五六日'[day.weekday()]}"
-        body_html = items_html or "<span class=wd-m>今天没有安排</span>"
-        return (f"<div class='wd-row {bullet_cls}'><span class=wd-bullet></span>"
-                f"<div class=wd-body><div class=wd-t>{key_html} {load_meta}</div>{body_html}</div></div>")
+        is_today = day == today
+        has_items = bool(items_html)
+        row_cls = ("warn" if info and info.get("overloaded")
+                   else ("do" if is_today else ("" if has_items else "quiet-day")))
+        load_meta = (f"<span class='wd-chip warn'>工作量 {info['load']}</span>" if info and info.get("overloaded")
+                     else (f"<span class=wd-chip>工作量 {info['load']}</span>" if info and info.get("load") else ""))
+        today_tag = " <span class='wd-chip do'>今天</span>" if is_today else ""
+        key_html = f"<b>{e(day.isoformat())}</b> 周{'一二三四五六日'[day.weekday()]}{today_tag} {load_meta}"
+        body_html = items_html or "<div class=wd-m>今天没有安排</div>"
+        return (f"<div class='wd-row {row_cls}'>"
+                f"<div class=wd-body><div class=wd-t>{key_html}</div>{body_html}</div></div>")
 
     def _cal_item_line(i):
         cls, label = CAL_TAGS[i["type"]]
@@ -1272,12 +1258,16 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         items_html = "".join(_cal_item_line(i) for i in by_day.get(key, []))
         rows_html.append(_day_row(day, items_html, weight.get(key)))
         day += timedelta(days=1)
-    content = (f"<section class=wd-section><div class=wd-sec-head><h3>本{'周' if range_kind == 'week' else '月'}</h3>"
-               f"<span class=wd-n>{sum(1 for d in by_day.values() if d)}</span></div>"
+    active_days = sum(1 for d in by_day.values() if d)
+    total_items = sum(len(d) for d in by_day.values())
+    totals = _spine_totals([("本周有安排", f"{active_days} 天", ""), ("事项总数", total_items, "")])
+    content = (f"<section class=wd-section><div class=wd-sec-head>"
+               f"<span class=wd-n>{active_days:02d}</span><h3>本{'周' if range_kind == 'week' else '月'}</h3>"
+               f"<span class=wd-hint>{total_items} 条日程</span></div>"
                + "".join(rows_html) + "</section>"
                if rows_html else '<p class=wd-empty>这段时间没有期限和提醒</p>')
     return _sheet_page("日历", "calendar", head + form + content, now, tz,
-                       dek=cal_sub, owner=owner, requester=is_req)
+                       dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
 
 
 # ------------------------------------------------------------------------------- Timeline
@@ -1298,7 +1288,9 @@ def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = 
                     {"range": range_kind}, kind_options=TIMELINE_KIND_FILTERS)
     body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class=wd-empty>这段时间没有记录</p>')
     is_req = actor.role == "requester"
-    return _sheet_page("时间线", "timeline", body, now, tz, dek="一个任务一条线", owner=owner, requester=is_req)
+    totals = _spine_totals([("涉及任务", len(tl["lines"]), ""), ("时段", {"today": "今天", "week": "本周", "month": "本月"}[range_kind], "")])
+    return _sheet_page("时间线", "timeline", body, now, tz, dek="一个任务一条线",
+                       owner=owner, requester=is_req, spine_extra=totals)
 
 
 RUN_KIND_LABELS = {"agent_handoff": "交接后自动执行", "responsibility_changed": "指派后自动执行",
@@ -1694,7 +1686,8 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
         st_lbl = PROJECT_STATE_LABELS.get(p.get("state"), p.get("state", ""))
         st_tag = f"<span class=tag>{e(st_lbl)}</span>" if p.get("id") and st_lbl else ""
         edit = project_edit_form(owner_csrf, p, back="/projects") if (owner_csrf and p.get("id")) else ""
-        return (f"<section><h2>{st_tag}{e(p['title'])}</h2>{goal}<div class=meta>进度 {done}/{total} · 最近官方期限 {due}{blocked}</div>"
+        card_cls = "proj-card done" if p.get("state") in ("done", "cancelled") else ("proj-card active" if p.get("id") else "proj-card")
+        return (f"<section class='{card_cls}'><h2>{st_tag}{e(p['title'])}</h2>{goal}<div class=meta>进度 {done}/{total} · 最近官方期限 {due}{blocked}</div>"
                 f"<div class=bar><i style='width:{pct}%'></i></div><div class=meta>{counts}</div>{table}{edit}</section>")
 
     form = _filters("/projects", actor, database, {"project": project, "requester": requester}, {})
@@ -1717,8 +1710,9 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
                        f"<summary>已完成/已取消的项目（{len(closed_pool)}）</summary>"
                        f"<div class=grid style='margin-top:8px'>{closed_cards}</div></details>")
     body = notice + create + form + active_html + closed_html
+    totals = _spine_totals([("进行/活跃", len(active_pool), ""), ("已完成/取消", len(closed_pool), "")])
     return _sheet_page("项目池", "projects", body, now, tz,
-                       dek="进行/暂停的项目在上，完成/取消默认收起", owner=owner)
+                       dek="进行/暂停的项目在上，完成/取消默认收起", owner=owner, spine_extra=totals)
 
 
 # ------------------------------------------------------------------------------ Schedules & Watches
