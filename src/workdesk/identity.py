@@ -79,17 +79,27 @@ def bind_identity(database: str | Path, *, provider: str, bot_id: str, external_
 def record_inbound(database: str | Path, *, workspace_id: str, platform: str, bot_id: str, update_id: str,
                    chat_id: str, message_id: str, external_user_id: str, raw_source_ref: str,
                    handled_inline: bool = True, lease_seconds: int = 600,
-                   attachments: list[dict] | None = None, clock: Callable[[], str] = utc_now) -> dict:
+                   attachments: list[dict] | None = None,
+                   reply_to_message_id: str | None = None,
+                   clock: Callable[[], str] = utc_now) -> dict:
     """Persist an inbound message before any model sees it.
 
     With `handled_inline` the Host answers the message right away, so its wake
-    event is created already leased to that Run (no second dispatch).
+    event is created already leased to that Run (no second dispatch). When the
+    inbound carries a native reply_to_message_id, the matching outbound card is
+    looked up and returned as `reply_context` so the Host can tell the Agent
+    what the owner was replying to, without the owner typing any id.
     """
     now = clock()
     if not all(str(v).strip() for v in (platform, bot_id, update_id, chat_id, message_id, raw_source_ref)):
         raise InvalidOperation("inbound message metadata is incomplete")
     items = _normalize_attachments(attachments)
     with write_transaction(database) as conn:
+        reply_context = None
+        if reply_to_message_id:
+            reply_context = _lookup_outbound_card(conn, workspace_id=workspace_id, platform=platform,
+                                                  bot_id=bot_id, chat_id=chat_id,
+                                                  message_id=str(reply_to_message_id))
         dup = conn.execute(
             "SELECT id, status, sender_principal_id FROM inbox_messages WHERE platform=? AND bot_id=? AND update_id=?",
             (platform, bot_id, str(update_id))).fetchone()
@@ -111,9 +121,10 @@ def record_inbound(database: str | Path, *, workspace_id: str, platform: str, bo
                 conn.execute("UPDATE inbox_messages SET status='processing', updated_at=? WHERE id=?", (now, dup["id"]))
                 return {"inbox_id": dup["id"], "accepted": True, "resumed": True, "wake_event_id": wake["id"],
                         "actor": {"workspace_id": workspace_id, "principal_id": dup["sender_principal_id"],
-                                  "role": role["role"], "source": platform}}
+                                  "role": role["role"], "source": platform},
+                        "reply_context": reply_context}
             return {"inbox_id": dup["id"], "duplicate": True, "status": dup["status"],
-                    "wake_event_id": wake["id"] if wake else None}
+                    "wake_event_id": wake["id"] if wake else None, "reply_context": reply_context}
         sender = conn.execute(
             """SELECT m.principal_id, m.role FROM external_identities x
                JOIN memberships m ON m.principal_id=x.principal_id AND m.workspace_id=?
@@ -144,7 +155,8 @@ def record_inbound(database: str | Path, *, workspace_id: str, platform: str, bo
              _plus(now, lease_seconds) if handled_inline else None, "inline" if handled_inline else None, now, now))
         return {"inbox_id": inbox_id, "accepted": True, "wake_event_id": wake_id, "attachments": len(items),
                 "actor": {"workspace_id": workspace_id, "principal_id": sender["principal_id"],
-                          "role": sender["role"], "source": platform}}
+                          "role": sender["role"], "source": platform},
+                "reply_context": reply_context}
 
 
 def record_edit(database: str | Path, *, workspace_id: str, platform: str, bot_id: str, update_id: str,
@@ -268,3 +280,41 @@ def finish_inbound(database: str | Path, *, workspace_id: str, inbox_id: str, ok
     with write_transaction(database) as conn:
         conn.execute("UPDATE inbox_messages SET status=?, updated_at=? WHERE workspace_id=? AND id=?",
                      ("done" if ok else "failed", clock(), workspace_id, inbox_id))
+
+
+OUTBOUND_KINDS = frozenset({"ask_human", "approval", "report", "plain"})
+
+
+def record_outbound_card(database: str | Path, *, workspace_id: str, platform: str, bot_id: str,
+                         chat_id: str, message_id: str, kind: str,
+                         task_id: str | None = None, human_request_id: str | None = None,
+                         approval_id: str | None = None, assignment_id: str | None = None,
+                         delivery_id: str | None = None,
+                         clock: Callable[[], str] = utc_now) -> dict:
+    """Register one Telegram message the Host sent, with what it is about.
+
+    Telegram splits a long message into several messages; the Host calls this
+    once per message_id. A reply to any of them resolves to the same card.
+    """
+    if kind not in OUTBOUND_KINDS:
+        raise InvalidOperation("unsupported outbound card kind", field="kind", allowed=sorted(OUTBOUND_KINDS))
+    if not all(str(v).strip() for v in (platform, bot_id, chat_id, message_id)):
+        raise InvalidOperation("outbound card metadata is incomplete")
+    now = clock()
+    with write_transaction(database) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO outbound_cards(workspace_id,platform,bot_id,chat_id,message_id,
+                 kind,task_id,human_request_id,approval_id,assignment_id,delivery_id,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (workspace_id, platform, bot_id, str(chat_id), str(message_id), kind,
+             task_id, human_request_id, approval_id, assignment_id, delivery_id, now))
+    return {"recorded": True}
+
+
+def _lookup_outbound_card(conn, *, workspace_id: str, platform: str, bot_id: str, chat_id: str,
+                          message_id: str) -> dict | None:
+    row = conn.execute(
+        """SELECT kind, task_id, human_request_id, approval_id, assignment_id, delivery_id, created_at
+           FROM outbound_cards WHERE workspace_id=? AND platform=? AND bot_id=? AND chat_id=? AND message_id=?""",
+        (workspace_id, platform, bot_id, str(chat_id), str(message_id))).fetchone()
+    return dict(row) if row else None

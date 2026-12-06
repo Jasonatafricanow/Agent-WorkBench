@@ -1576,7 +1576,7 @@ class _Batch:
         if details:
             msg += f"\n详情：{details[:400]}"
         if assignee == self.owner_id:
-            msg += f"\n快捷回复：/reply {req_id} 你的答复内容"
+            msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg)
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":

@@ -26,7 +26,7 @@ from .approvals import ApprovalService
 from .contracts import ActorContext
 from .dispatcher import Dispatcher
 from .errors import Forbidden, InvalidOperation, NotFound, WorkbenchError
-from .identity import SqlIdentityProvider, finish_inbound, record_edit, record_inbound, record_retract
+from .identity import SqlIdentityProvider, finish_inbound, record_edit, record_inbound, record_outbound_card, record_retract
 from .insights import schedule_load, stagnation
 from . import views
 from . import executors
@@ -92,7 +92,15 @@ class WorkbenchApp:
             "/v1/intake/inbound": lambda: record_inbound(self.db, clock=self.clock, **{k: body[k] for k in (
                 "workspace_id", "platform", "bot_id", "update_id", "chat_id", "message_id",
                 "external_user_id", "raw_source_ref")}, handled_inline=bool(body.get("handled_inline", True)),
-                attachments=body.get("attachments")),
+                attachments=body.get("attachments"),
+                reply_to_message_id=body.get("reply_to_message_id")),
+            "/v1/intake/outbound_card": lambda: record_outbound_card(
+                self.db, clock=self.clock, workspace_id=ws,
+                platform=str(body.get("platform", "")), bot_id=str(body.get("bot_id", "")),
+                chat_id=str(body.get("chat_id", "")), message_id=str(body.get("message_id", "")),
+                kind=str(body.get("kind", "plain")), task_id=body.get("task_id"),
+                human_request_id=body.get("human_request_id"), approval_id=body.get("approval_id"),
+                assignment_id=body.get("assignment_id"), delivery_id=body.get("delivery_id")),
             "/v1/intake/edited": lambda: record_edit(self.db, clock=self.clock, **{k: body[k] for k in (
                 "workspace_id", "platform", "bot_id", "update_id", "chat_id", "message_id",
                 "external_user_id", "raw_source_ref")}),

@@ -145,10 +145,11 @@ async function runTurn({ chatKey, chatId, identity, wakeEventId, taskId, sourceR
   const ids = [wakeEventId, ...extraWakeIds];
   if (reply && deliver) {
     // An incognito reply is not written to disk: a crash before it went out loses it rather than keeping it.
+    const cardTaskId = taskId || (turn.touched?.size ? [...turn.touched][0] : null);
     record({ event_id: wakeEventId, status: 'reply_pending', reply: turn.incognito ? undefined : reply, chat_id: chatId, extra_ids: extraWakeIds,
-      task_id: taskId, recipient_id: recipientId, outcome });
+      task_id: taskId, recipient_id: recipientId, outcome, card_task_id: cardTaskId });
     delivering.add(wakeEventId); // the periodic re-send must not race the first attempt
-    try { await deliver(reply); } catch (error) {
+    try { await deliver(reply, { kind: 'report', task_id: cardTaskId }); } catch (error) {
       console.error('reply not sent yet:', String(error?.message || error).slice(0, 200));
       return reply; // retried by retryPendingReplies
     } finally { delivering.delete(wakeEventId); }
@@ -165,7 +166,8 @@ async function retryPendingReplies() {
   for (const entry of [...ledger.values()].filter(e => e.status === 'reply_pending' && e.reply && !delivering.has(e.event_id))) {
     delivering.add(entry.event_id);
     try {
-      if (entry.chat_id) await sendLong(entry.chat_id, entry.reply);
+      if (entry.chat_id) await sendLong(entry.chat_id, entry.reply,
+        { kind: 'report', task_id: entry.card_task_id || entry.task_id || null });
       else await wb('/v1/delivery/enqueue', { recipient_id: entry.recipient_id || OWNER_PRINCIPAL, channel: 'telegram',
         payload: { text: entry.reply }, dedupe_key: `wake:${entry.event_id}`, task_id: entry.task_id });
     } catch { continue; } finally { delivering.delete(entry.event_id); }
@@ -177,13 +179,51 @@ async function retryPendingReplies() {
   }
 }
 
-async function sendLong(chatId, text) {
+async function sendLong(chatId, text, card = null) {
   const ids = [];
   for (let i = 0; i < text.length; i += 3900) {
     const message = await bot.api.sendMessage(chatId, text.slice(i, i + 3900));
     ids.push(message.message_id);
   }
+  if (card) await registerCards(chatId, ids, card).catch(error =>
+    console.error('outbound_card register failed:', String(error?.message || error).slice(0, 200)));
   return ids;
+}
+
+// A Telegram reply to any message_id of this card resolves to the same context
+// (task / ask_human / approval), so the owner can answer without typing an id.
+async function registerCards(chatId, messageIds, card) {
+  for (const id of messageIds) {
+    await wb('/v1/intake/outbound_card', { platform: 'telegram', bot_id: BOT_ID,
+      chat_id: String(chatId), message_id: String(id), kind: card.kind || 'plain',
+      task_id: card.task_id || null, human_request_id: card.human_request_id || null,
+      approval_id: card.approval_id || null, assignment_id: card.assignment_id || null,
+      delivery_id: card.delivery_id || null });
+  }
+}
+
+// What a delivery_outbox payload is really carrying (ask_human / approval ask /
+// plain report), so a reply to it resolves to the right context.
+function cardFromDelivery(item) {
+  const payload = item.payload || {};
+  if (payload.human_action_id) return { kind: 'ask_human', task_id: item.task_id,
+    human_request_id: payload.human_action_id, delivery_id: item.delivery_id };
+  if (payload.approval_id) return { kind: 'approval', task_id: item.task_id,
+    approval_id: payload.approval_id, delivery_id: item.delivery_id };
+  return { kind: 'report', task_id: item.task_id, delivery_id: item.delivery_id };
+}
+
+function formatReplyContext(context) {
+  if (!context) return '';
+  const parts = [];
+  if (context.kind === 'ask_human' && context.human_request_id)
+    parts.push(`在回复一个提问（human_action ${context.human_request_id}）`);
+  else if (context.kind === 'approval' && context.approval_id)
+    parts.push(`在回复一个审批请求（approval ${context.approval_id}）`);
+  else if (context.kind === 'report') parts.push('在回复一份汇报');
+  else parts.push('在回复 bot 之前发出的一条消息');
+  if (context.task_id) parts.push(`任务 ${context.task_id}`);
+  return `[主人${parts.join('，')}；按这个上下文作答，不要让他再贴任务编码]\n`;
 }
 
 // ---------------------------------------------------------------- inbound
@@ -203,19 +243,24 @@ bot.command(['new', 'incognito'], async ctx => {
 });
 
 bot.command(['approve', 'deny'], async ctx => {
-  const approvalId = (ctx.match || '').trim();
+  let approvalId = (ctx.match || '').trim();
+  const replyTo = ctx.message.reply_to_message?.message_id;
   const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(ctx.from.id) };
   const sourceRef = `tg://${BOT_ID}/${ctx.chat.id}/${ctx.message.message_id}`;
   try {
     // The command is itself an inbound message: record it first, so the decision cites a message the
-    // approver really sent (WorkBench refuses decisions whose source it cannot find).
+    // approver really sent (WorkBench refuses decisions whose source it cannot find). Replying natively
+    // to an approval card lets /approve stand alone (no id to copy).
     const intake = await wb('/v1/intake/inbound', { platform: 'telegram', bot_id: BOT_ID,
       update_id: String(ctx.update.update_id), chat_id: String(ctx.chat.id), message_id: String(ctx.message.message_id),
-      external_user_id: String(ctx.from.id), raw_source_ref: sourceRef, handled_inline: true });
+      external_user_id: String(ctx.from.id), raw_source_ref: sourceRef, handled_inline: true,
+      reply_to_message_id: replyTo ? String(replyTo) : null });
+    if (!approvalId && intake.reply_context?.approval_id) approvalId = intake.reply_context.approval_id;
     if (intake.accepted && intake.wake_event_id) {
       await wb('/v1/wake/settle', { event_id: intake.wake_event_id, status: 'completed', run_ref: 'approval-command' }).catch(() => {});
       await wb('/v1/intake/finish', { inbox_id: intake.inbox_id, ok: true }).catch(() => {});
     }
+    if (!approvalId) return ctx.reply('没找到要审批的请求：请直接回复那条审批卡片，或在命令后写上 approval id。');
     const result = await wb('/v1/approvals/decide', { identity, approval_id: approvalId,
       approve: ctx.message.text.startsWith('/approve'), source_ref: sourceRef });
     await ctx.reply(`审批 ${approvalId}：${result.status}`);
@@ -250,7 +295,7 @@ async function flush(chatKey, { ctx, items }) {
         await runTurn({ chatKey, chatId: ctx.chat.id, identity, wakeEventId: first.intake.wake_event_id, sourceRef: first.sourceRef,
           text, extraWakeIds: items.slice(1).map(i => i.intake.wake_event_id),
           inboxIds: items.map(i => i.intake.inbox_id), role: first.intake.actor.role,
-          deliver: reply => sendLong(ctx.chat.id, reply) });
+          deliver: (reply, card) => sendLong(ctx.chat.id, reply, card) });
         return true;
       } catch (error) {
         console.error('turn failed:', String(error?.message || error).slice(0, 200));
@@ -280,14 +325,18 @@ async function handleInbound(ctx, { replay = false } = {}) {
   const rawText = ctx.message.text || ctx.message.caption || '';
   const bodyText = formatInboundText(rawText, attachments);
   if (!bodyText) return;
+  // Telegram's native reply_to_message carries the message_id the owner replied to; a card lookup turns
+  // that into the right task / ask_human / approval so the owner never needs to type an id.
+  const replyTo = replay ? ctx.reply_to_message_id : ctx.message.reply_to_message?.message_id;
   if (!replay) spool({ update_id: updateId, chat_id: ctx.chat.id, from_id: ctx.from.id,
-    message_id: ctx.message.message_id, text: rawText, attachments });
+    message_id: ctx.message.message_id, text: rawText, attachments, reply_to_message_id: replyTo || null });
   const sourceRef = `tg://${BOT_ID}/${ctx.chat.id}/${ctx.message.message_id}`;
   let intake;
   try {
     intake = await wb('/v1/intake/inbound', { platform: 'telegram', bot_id: BOT_ID, update_id: updateId,
       chat_id: String(ctx.chat.id), message_id: String(ctx.message.message_id), external_user_id: String(ctx.from.id),
-      raw_source_ref: sourceRef, handled_inline: true, attachments });
+      raw_source_ref: sourceRef, handled_inline: true, attachments,
+      reply_to_message_id: replyTo ? String(replyTo) : null });
   } catch (error) {
     return replay ? undefined : ctx.reply('工作台暂时连不上，稍后再试。'); // stays in the spool for the next restart
   }
@@ -295,7 +344,8 @@ async function handleInbound(ctx, { replay = false } = {}) {
   if (intake.duplicate) return;
   if (!intake.accepted) return ctx.reply('这个账号还没有接入工作台。');
   const label = intake.resumed ? '消息（上次处理中断；先用 get_task / whats_new 核对已经写入的部分，不要重复写）' : '消息';
-  queueForRun(`tg-${ctx.chat.id}-${ctx.from.id}`, ctx, { intake, sourceRef, label, text: bodyText, updateId });
+  const prefixed = (formatReplyContext(intake.reply_context) || '') + bodyText;
+  queueForRun(`tg-${ctx.chat.id}-${ctx.from.id}`, ctx, { intake, sourceRef, label, text: prefixed, updateId });
 }
 bot.on(['message:text', 'message:document', 'message:photo', 'message:voice', 'message:audio', 'message:video'], ctx => handleInbound(ctx));
 
@@ -304,6 +354,7 @@ async function replaySpool() {
     const chat = { id: e.chat_id };
     await handleInbound({ chat, from: { id: e.from_id }, update: { update_id: e.update_id },
       message: { message_id: e.message_id, text: e.text }, attachments: e.attachments || [],
+      reply_to_message_id: e.reply_to_message_id || null,
       reply: text => bot.api.sendMessage(e.chat_id, text), replyWithChatAction: async () => {} }, { replay: true });
   }
 }
@@ -391,7 +442,7 @@ async function pumpDeliveries() {
       continue;
     }
     try {
-      const ids = await sendLong(chatId, String(item.payload?.text || ''));
+      const ids = await sendLong(chatId, String(item.payload?.text || ''), cardFromDelivery(item));
       // A CLI run only printed it: settle as simulated so it never counts as a carrier receipt.
       await wb('/v1/delivery/settle', CLI ? { delivery_id: item.delivery_id, status: 'simulated' }
         : { delivery_id: item.delivery_id, status: 'sent', provider_message_id: ids.join(',') });
