@@ -1,12 +1,13 @@
 """WB-LIFE-01 P2: calendar / timeline / project views stay inside the caller's workspace and role."""
+import json
 import sqlite3
 import unittest
 from contextlib import closing
 
-from test_framework import NOW, Base
+from test_framework import NOW, SRC, Base
 
 from workdesk import ActorContext
-from workdesk.errors import Forbidden, NotFound
+from workdesk.errors import Forbidden, InvalidOperation, NotFound
 from workdesk import views
 
 
@@ -120,6 +121,158 @@ class TimelineFilters(ViewFixture):
         with self.assertRaises(InvalidOperation):
             views.timeline(self.db, actor=self.owner, start="2026-11-01T00:00:00Z", end="2026-12-01T00:00:00Z",
                            kind_group="nope")
+
+
+class DoingStagnation(Base):
+    """insights.doing_stagnation flags DOING tasks that have not moved in N days, and skips focused ones."""
+    def setUp(self):
+        super().setUp()
+        from datetime import datetime, timedelta
+        # Three DOING tasks; move their last activity to known past points so the test is deterministic.
+        self.fresh = self.task("fresh")         # DOING, updated just now
+        self.stale = self.task("stale")         # DOING, no activity for 5 days
+        self.focused = self.task("focused")     # DOING, no activity for 5 days, but pinned to NOW
+        five_days_ago = (datetime.fromisoformat(NOW[:-1]) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE tasks SET updated_at=? WHERE id IN (?,?)", (five_days_ago, self.stale, self.focused))
+            c.execute("UPDATE task_events SET occurred_at=?, recorded_at=? WHERE task_id IN (?,?)",
+                      (five_days_ago, five_days_ago, self.stale, self.focused))
+        self.apply(self.owner, "f", {"op": "set_focus", "slot": "NOW", "task_id": self.focused,
+                                     "evidence_type": "explicit_user"})
+
+    def test_lists_only_stale_doing_tasks_and_omits_focused(self):
+        from workdesk.insights import doing_stagnation
+        out = doing_stagnation(self.db, actor=self.owner, now=NOW, days=3)
+        ids = {r["task_id"] for r in out}
+        self.assertIn(self.stale, ids)
+        self.assertNotIn(self.fresh, ids)
+        self.assertNotIn(self.focused, ids)
+        row = next(r for r in out if r["task_id"] == self.stale)
+        self.assertGreaterEqual(row["stagnant_days"], 3)
+        self.assertTrue(row["title"])
+
+    def test_requester_is_refused(self):
+        from workdesk.errors import Forbidden
+        from workdesk.insights import doing_stagnation
+        gao = ActorContext("ws", "gao", "requester", "telegram")
+        with self.assertRaises(Forbidden):
+            doing_stagnation(self.db, actor=gao, now=NOW)
+
+
+class RailLayout(Base):
+    """The work page rail groups DOING and READY into their own folding sections."""
+    def test_rail_groups_use_details_so_the_owner_can_fold_crowded_lists(self):
+        from workdesk.dashboard import render_dashboard
+        self.task("in-doing", state="DOING")
+        self.apply(self.owner, "r2", {"op": "create_task", "title": "to-pick", "state": "READY",
+                                      "evidence_type": "explicit_user"})
+        page = render_dashboard(self.svc, self.owner, str(self.db), NOW)
+        self.assertIn("details class='grp", page)
+        self.assertIn("进行中", page)
+        self.assertIn("待开工（挑一个起点）", page)
+        self.assertNotIn(">可做<", page)  # old label is gone from the owner view
+
+
+class EventRedactionAndRevision(Base):
+    """Owner-side edit/delete for task events, and consecutive-duplicate merge."""
+    def test_redact_a_progress_note_updates_the_rolled_up_summary_and_keeps_the_row(self):
+        t = self.task()
+        prog = self.apply(self.owner, "p1", {"op": "append_progress", "task_id": t, "expected_version": 1,
+                                             "text": "first note", "evidence_type": "explicit_user"})[0]["event_id"]
+        self.apply(self.owner, "p2", {"op": "append_progress", "task_id": t, "expected_version": 2,
+                                      "text": "second note", "evidence_type": "explicit_user"})
+        summary_before = self.svc.read(actor=self.owner, task_id=t)["task"]["done_summary"]
+        self.assertIn("first note", summary_before)
+        self.assertIn("second note", summary_before)
+        self.apply(self.owner, "rm1", {"op": "redact_event", "event_id": prog, "reason": "typo",
+                                       "evidence_type": "explicit_user"})
+        view = self.svc.read(actor=self.owner, task_id=t)
+        self.assertNotIn("first note", view["task"]["done_summary"])
+        self.assertIn("second note", view["task"]["done_summary"])
+        redacted_row = next(e for e in view["events"] if e["id"] == prog)
+        self.assertIsNotNone(redacted_row["redacted_at"])
+        self.assertEqual(redacted_row["redaction_reason"], "typo")
+        self.assertTrue(any(e["kind"] == "event_redacted" for e in view["events"]))
+
+    def test_revise_a_progress_note_updates_after_json_and_keeps_the_previous_payload(self):
+        t = self.task()
+        prog = self.apply(self.owner, "p", {"op": "append_progress", "task_id": t, "expected_version": 1,
+                                            "text": "wrong text", "evidence_type": "explicit_user"})[0]["event_id"]
+        self.apply(self.owner, "rv", {"op": "revise_event", "event_id": prog, "text": "right text",
+                                      "reason": "typo fix", "evidence_type": "explicit_user"})
+        view = self.svc.read(actor=self.owner, task_id=t)
+        self.assertIn("right text", view["task"]["done_summary"])
+        self.assertNotIn("wrong text", view["task"]["done_summary"])
+        row = next(e for e in view["events"] if e["id"] == prog)
+        self.assertEqual(json.loads(row["after_json"]).get("progress"), "right text")
+        prev = json.loads(row["revised_from_json"] or "{}")
+        self.assertEqual(prev.get("progress"), "wrong text")
+        self.assertEqual(row["revision_reason"], "typo fix")
+
+    def test_revise_refuses_non_progress_events(self):
+        t = self.task()
+        self.apply(self.owner, "mv", {"op": "transition", "task_id": t, "expected_version": 1, "to": "READY",
+                                      "evidence_type": "explicit_user", "source_ref": SRC, "reason": "park"})
+        view = self.svc.read(actor=self.owner, task_id=t)
+        state_ev = next(e for e in view["events"] if e["kind"] == "state_changed")
+        with self.assertRaises(InvalidOperation):
+            self.apply(self.owner, "rv", {"op": "revise_event", "event_id": state_ev["id"], "text": "new",
+                                          "reason": "nope", "evidence_type": "explicit_user"})
+
+    def test_merge_consecutive_duplicate_progress_notes(self):
+        t = self.task()
+        self.apply(self.owner, "a", {"op": "append_progress", "task_id": t, "expected_version": 1,
+                                     "text": "same note", "evidence_type": "explicit_user"})
+        self.apply(self.owner, "b", {"op": "append_progress", "task_id": t, "expected_version": 2,
+                                     "text": "same note", "evidence_type": "explicit_user"})
+        self.apply(self.owner, "c", {"op": "append_progress", "task_id": t, "expected_version": 3,
+                                     "text": "same note", "evidence_type": "explicit_user"})
+        self.apply(self.owner, "d", {"op": "append_progress", "task_id": t, "expected_version": 4,
+                                     "text": "different", "evidence_type": "explicit_user"})
+        out = self.apply(self.owner, "mg", {"op": "merge_duplicate_progress", "task_id": t,
+                                            "evidence_type": "explicit_user"})[0]
+        self.assertEqual(out["merged_count"], 2)
+        view = self.svc.read(actor=self.owner, task_id=t)
+        progress_rows = [e for e in view["events"] if e["kind"] == "progress"]
+        kept = [e for e in progress_rows if not e["redacted_at"]]
+        self.assertEqual(len(kept), 2)  # one copy of "same note" + the "different" one
+        self.assertIn("same note", view["task"]["done_summary"])
+        self.assertIn("different", view["task"]["done_summary"])
+
+
+class CompanionPending(Base):
+    """Owner messages the companion recorded but never linked to a task show up for triage."""
+    def _record(self, inbox_id: str, bot: str = "xiyue", linked_task: str | None = None):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(
+                """INSERT INTO inbox_messages(id,workspace_id,platform,bot_id,update_id,chat_id,message_id,
+                     sender_principal_id,raw_source_ref,status,received_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (inbox_id, "ws", "telegram", bot, f"u-{inbox_id}", "c", f"m-{inbox_id}",
+                 "owner", f"tg://{bot}/{inbox_id}", "done", NOW, NOW))
+            if linked_task:
+                c.execute(
+                    "INSERT INTO message_links(workspace_id,inbox_id,task_id,relation) VALUES(?,?,?,?)",
+                    ("ws", inbox_id, linked_task, "context"))
+
+    def test_lists_only_unlinked_companion_messages(self):
+        t = self.task()
+        self._record("linked", linked_task=t)
+        self._record("orphan")
+        self._record("work-bot", bot="workbot")  # from the work bot, not the companion
+        out = views.companion_pending(self.db, actor=self.owner, bot_id="xiyue", now=NOW)
+        ids = {r["inbox_id"] for r in out}
+        self.assertEqual(ids, {"orphan"})
+
+    def test_bot_id_blank_returns_nothing(self):
+        self._record("orphan")
+        self.assertEqual(views.companion_pending(self.db, actor=self.owner, bot_id="", now=NOW), [])
+
+    def test_requester_cannot_see_companion_pending(self):
+        from workdesk.errors import Forbidden
+        gao = ActorContext("ws", "gao", "requester", "telegram")
+        with self.assertRaises(Forbidden):
+            views.companion_pending(self.db, actor=gao, bot_id="xiyue", now=NOW)
 
 
 class ProjectPool(ViewFixture):

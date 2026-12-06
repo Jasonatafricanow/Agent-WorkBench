@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from .errors import InvalidOperation
 from .task_service import DELAY_KINDS, TRANSITIONS
 
-STATE_LABELS = {"INBOX": "收件箱", "READY": "可做", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
+STATE_LABELS = {"INBOX": "收件箱", "READY": "待开工", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
                 "DONE": "完成", "CANCELLED": "取消"}
 PROJECT_STATE_LABELS = {"active": "进行中", "paused": "暂停", "done": "完成", "cancelled": "取消"}
 DELAY_LABELS = {"external_wait": "等外部", "reprioritized": "调整优先级", "underestimated": "低估了工作量",
@@ -127,10 +127,47 @@ def _delay_options() -> str:
     return "".join(f"<option value={k}>{DELAY_LABELS[k]}</option>" for k in sorted(DELAY_KINDS))
 
 
+def event_redact_form(csrf: str, event_id: str, task_id: str, back: str = "/") -> str:
+    """One-line redact: a reason is required so the audit entry explains why. The original row is
+    kept, just marked redacted; progress events also trigger a recompute of done_summary."""
+    return (f"<form method=post action=/owner/ops class=inline-act>"
+            f"{_hidden(csrf, back, action='redact_event', event_id=event_id, task_id=task_id)}"
+            "<input type=text name=reason placeholder='删除理由（必填，便于日后回溯）' required maxlength=400>"
+            "<button class=danger>删除这条</button></form>")
+
+
+def event_revise_form(csrf: str, event_id: str, task_id: str, current_text: str, back: str = "/") -> str:
+    """Rewrite a progress note. The original payload is saved into revised_from_json so the
+    history page can still show "edited from …"."""
+    return (f"<details class=edit style='margin-top:4px'><summary>编辑这条进展</summary>"
+            f"<form method=post action=/owner/ops class=inline-act>"
+            f"{_hidden(csrf, back, action='revise_event', event_id=event_id, task_id=task_id)}"
+            f"<textarea name=text rows=3 required maxlength=4000 placeholder='改后的进展'>{e(current_text)}</textarea>"
+            "<input type=text name=reason placeholder='修改原因（必填）' required maxlength=400>"
+            "<button class=primary>保存编辑</button></form></details>")
+
+
+def merge_duplicate_progress_form(csrf: str, task_id: str, back: str = "/") -> str:
+    """Scan this task's progress events and redact consecutive duplicates in one click."""
+    return (f"<form method=post action=/owner/ops class=inline-act>"
+            f"{_hidden(csrf, back, action='merge_duplicate_progress', task_id=task_id)}"
+            "<button>合并连续重复的进展</button></form>")
+
+
 def today_focus_button(csrf: str, task_id: str, back: str = "/") -> str:
     return (f"<form method=post action=/owner/ops class=inline-act>"
             f"{_hidden(csrf, back, action='focus', slot='NOW', task_id=task_id)}"
             "<button>设为 NOW</button></form>")
+
+
+def demote_doing_button(csrf: str, task_id: str, version: int, stagnant_days: int,
+                        back: str = "/") -> str:
+    """One click to move a stale DOING task back to READY; the reason names the stagnation so the
+    history explains why it slid, and the regular transition path records the state change."""
+    reason = f"已停滞 {stagnant_days} 天，主人确认归位到待开工，等主动挑选"
+    return (f"<form method=post action=/owner/ops class=inline-act>"
+            f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='READY', reason=reason)}"
+            "<button class=primary>同意归位待开工</button></form>")
 
 
 def approval_buttons(csrf: str, approval_id: str, back: str = "/") -> str:
@@ -323,7 +360,7 @@ def quick_add_form(csrf: str, back: str = "/", people: list[tuple[str, str]] = (
         "<label>期望完成<input type=datetime-local name=soft_due></label>"
         "<label>官方截止<input type=date name=official_due></label>"
         f"{proj}<select name=priority>{priorities}</select>"
-        "<select name=state><option value=INBOX>先放收件箱</option><option value=READY>可做</option><option value=DOING>马上做</option></select>"
+        "<select name=state><option value=INBOX>先放收件箱</option><option value=READY>待开工</option><option value=DOING>马上做</option></select>"
         "<select name=focus><option value=''>不设焦点</option><option value=NOW>设为 NOW</option>"
         "<option value=NEXT1>设为 NEXT1</option><option value=NEXT2>设为 NEXT2</option></select>"
         "</div></details></form></div>")
@@ -467,8 +504,10 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
                                   action="responsibility_status", **common)
         resp_controls = f"<div class=meta>委托控制</div>{resp_controls}"
 
+    merge_btn = merge_duplicate_progress_form(csrf, tid, back=back)
     return (f"<section class=owner><h2>处理</h2>{progress}{who}{hand}<div class=row>{take}{buttons}</div>"
-            f"<div class=meta>焦点</div><div class=row>{focus}</div>{resp_controls}{edit}{rem_form}{com_form}{dlv_form}{watch_form}</section>")
+            f"<div class=meta>焦点</div><div class=row>{focus}</div>{resp_controls}{edit}{rem_form}{com_form}{dlv_form}{watch_form}"
+            f"<div class=meta style='margin-top:8px'>记录整理</div><div class=row>{merge_btn}</div></section>")
 
 
 def _holder_of(form: dict, people: dict[str, str] | None) -> tuple[str | None, str] | None:
@@ -744,6 +783,23 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             raise InvalidOperation("请填写返工意见或追加指令", field="feedback")
         return [{"op": "rework_task", "task_id": tid, "expected_version": version,
                  "feedback": feedback, **base, "reason": feedback}], "已发送返工意见并唤醒 Agent"
+    if action == "redact_event":
+        why = reason
+        if not why:
+            raise InvalidOperation("请填写删除理由", field="reason")
+        return [{"op": "redact_event", "event_id": form.get("event_id", ""),
+                 **base, "reason": why}], "已删除这条记录"
+    if action == "revise_event":
+        text = (form.get("text") or "").strip()
+        if not text:
+            raise InvalidOperation("编辑后的文本不能为空", field="text")
+        if not reason:
+            raise InvalidOperation("请填写修改原因", field="reason")
+        return [{"op": "revise_event", "event_id": form.get("event_id", ""), "text": text,
+                 **base, "reason": reason}], "已更新这条记录"
+    if action == "merge_duplicate_progress":
+        return [{"op": "merge_duplicate_progress", "task_id": form.get("task_id", ""),
+                 **base, "reason": reason or "合并重复的进展记录"}], "已合并重复的进展"
     if action == "create_schedule":
         interval_raw = (form.get("interval") or "1").strip()
         if not interval_raw.isdigit() or int(interval_raw) < 1:

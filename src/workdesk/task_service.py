@@ -1267,6 +1267,142 @@ class _Batch:
             before={k: (task[k][-400:] if isinstance(task[k], str) and len(task[k]) > 400 else task[k]) for k in after},
             after={"progress": text, **after})}
 
+    def _rebuild_done_summary(self, task_id: str) -> None:
+        """Recompute `tasks.done_summary` from the task's surviving progress events, keeping the
+        same newest-first truncation the append path uses so a redaction or revision stays within
+        MAX_TEXT. Events with a `redacted_at` are skipped; `revised_from_json` means `after_json`
+        already carries the newer copy, so we read it as written."""
+        rows = self.c.execute(
+            """SELECT after_json FROM task_events
+               WHERE workspace_id=? AND task_id=? AND kind='progress' AND redacted_at IS NULL
+               ORDER BY occurred_at, recorded_at""", (self.ws, task_id)).fetchall()
+        texts: list[str] = []
+        for r in rows:
+            try:
+                after = json.loads(r["after_json"] or "{}")
+            except ValueError:
+                continue
+            text = after.get("progress")
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+        combined = "\n\n".join(texts).strip()
+        if len(combined) > MAX_TEXT:
+            blocks = [b for b in combined.split("\n\n") if b.strip()]
+            kept: list[str] = []
+            total = 0
+            for b in reversed(blocks):
+                add = len(b) + (2 if kept else 0)
+                if kept and total + add > MAX_TEXT:
+                    break
+                kept.append(b)
+                total += add
+            combined = "\n\n".join(reversed(kept))[-MAX_TEXT:]
+        self.c.execute("UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
+                       (combined or None, self.ws, task_id))
+
+    def _event_row(self, event_id: Any) -> sqlite3.Row:
+        if not isinstance(event_id, str) or not event_id:
+            raise InvalidOperation("event_id is required", field="event_id")
+        row = self.c.execute(
+            """SELECT id, workspace_id, task_id, kind, actor_id, after_json, redacted_at
+               FROM task_events WHERE workspace_id=? AND id=?""", (self.ws, event_id)).fetchone()
+        if row is None:
+            raise NotFound("event not found")
+        return row
+
+    def op_redact_event(self, op: dict, evidence: str) -> dict:
+        """Mark a past event as redacted. The row is kept for audit (actor, kind, timestamps and
+        original payload all stay) but reader views hide the body; progress events also trigger a
+        recompute of the task's rolled-up `done_summary` so the task page stops showing the
+        deleted note. Owner/editor only — a requester cannot wipe someone else's trail."""
+        if self.role not in WRITE_ROLES:
+            raise Forbidden("only owner or editor may redact events")
+        ev = self._event_row(self.ref(op.get("event_id")))
+        reason = _text(op.get("reason"), "reason", required=True)
+        task = self.task(dict(op, task_id=ev["task_id"]), check_version=False)
+        if ev["redacted_at"]:
+            return {"task_id": task["id"], "event_id": ev["id"], "already_redacted": True}
+        self.c.execute(
+            """UPDATE task_events SET redacted_at=?, redacted_by=?, redaction_reason=?
+               WHERE workspace_id=? AND id=?""",
+            (self.now, self.actor.principal_id, reason, self.ws, ev["id"]))
+        if ev["kind"] == "progress":
+            self._rebuild_done_summary(task["id"])
+        audit_id = self.event(task["id"], "event_redacted", dict(op, reason=reason), evidence,
+                              after={"target_event_id": ev["id"], "target_kind": ev["kind"]})
+        return {"task_id": task["id"], "event_id": ev["id"], "audit_event_id": audit_id}
+
+    def op_revise_event(self, op: dict, evidence: str) -> dict:
+        """Edit a progress note. The original payload is saved into `revised_from_json`, the new
+        text replaces `after_json.progress`, and the task's rolled-up `done_summary` is recomputed.
+        Non-progress events are not editable here — their shape (state, delivery, dependency) carries
+        meaning the DB enforces elsewhere, so a reader-visible edit box could not keep it valid."""
+        if self.role not in WRITE_ROLES:
+            raise Forbidden("only owner or editor may revise events")
+        ev = self._event_row(self.ref(op.get("event_id")))
+        if ev["kind"] != "progress":
+            raise InvalidOperation("only progress notes can be revised; redact and re-record other kinds",
+                                   field="event_id")
+        if ev["redacted_at"]:
+            raise InvalidOperation("the event has been redacted; redact again or un-redact first",
+                                   field="event_id")
+        text = _text(op.get("text"), "text", required=True)
+        if len(text) > MAX_TEXT:
+            raise InvalidOperation(f"revised text exceeds {MAX_TEXT} characters", field="text")
+        reason = _text(op.get("reason"), "reason", required=True)
+        task = self.task(dict(op, task_id=ev["task_id"]), check_version=False)
+        try:
+            prev_after = json.loads(ev["after_json"] or "{}")
+        except ValueError:
+            prev_after = {}
+        new_after = dict(prev_after, progress=text)
+        self.c.execute(
+            """UPDATE task_events SET after_json=?, revised_from_json=COALESCE(revised_from_json,?),
+                 revised_at=?, revised_by=?, revision_reason=?
+               WHERE workspace_id=? AND id=?""",
+            (_dumps(new_after), ev["after_json"], self.now, self.actor.principal_id, reason,
+             self.ws, ev["id"]))
+        self._rebuild_done_summary(task["id"])
+        audit_id = self.event(task["id"], "event_revised", dict(op, reason=reason), evidence,
+                              after={"target_event_id": ev["id"], "target_kind": ev["kind"]})
+        return {"task_id": task["id"], "event_id": ev["id"], "audit_event_id": audit_id}
+
+    def op_merge_duplicate_progress(self, op: dict, evidence: str) -> dict:
+        """Collapse runs of identical, consecutive progress notes on one task: the oldest keeps
+        the text, the rest are redacted with a merge reason. Catches the common "same hourly
+        report pasted again" pattern without the owner picking them one by one."""
+        if self.role not in WRITE_ROLES:
+            raise Forbidden("only owner or editor may merge events")
+        task = self.task(op, check_version=False)
+        rows = self.c.execute(
+            """SELECT id, after_json FROM task_events
+               WHERE workspace_id=? AND task_id=? AND kind='progress' AND redacted_at IS NULL
+               ORDER BY occurred_at, recorded_at""", (self.ws, task["id"])).fetchall()
+        reason = _text(op.get("reason"), "reason") or "合并重复的进展记录"
+        redacted: list[str] = []
+        prev_text: str | None = None
+        for r in rows:
+            try:
+                after = json.loads(r["after_json"] or "{}")
+            except ValueError:
+                after = {}
+            text = (after.get("progress") or "").strip()
+            if prev_text is not None and text and text == prev_text:
+                self.c.execute(
+                    """UPDATE task_events SET redacted_at=?, redacted_by=?, redaction_reason=?
+                       WHERE workspace_id=? AND id=?""",
+                    (self.now, self.actor.principal_id, reason, self.ws, r["id"]))
+                redacted.append(r["id"])
+            else:
+                prev_text = text
+        if redacted:
+            self._rebuild_done_summary(task["id"])
+            audit_id = self.event(task["id"], "event_redacted", dict(op, reason=reason), evidence,
+                                  after={"merged_event_ids": redacted, "merged_count": len(redacted)})
+            return {"task_id": task["id"], "merged_count": len(redacted), "event_ids": redacted,
+                    "audit_event_id": audit_id}
+        return {"task_id": task["id"], "merged_count": 0, "event_ids": []}
+
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:
         from .executors import assignment
         if self.actor.source != "executor":
