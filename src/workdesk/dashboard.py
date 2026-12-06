@@ -34,7 +34,7 @@ CSS = """
 :root{--bg:var(--pb-bg);--card:var(--pb-panel);--ink:var(--pb-ink);--muted:var(--pb-muted);--line:var(--pb-line);--accent:var(--pb-accent);--warn:var(--pb-warn);--ok:var(--pb-ok);--soft:var(--pb-warn)}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:var(--pb-fs)/1.55 var(--pb-font)}
 main{max-width:1100px;margin:0 auto;padding:16px}h1{font-size:20px;margin:4px 0 2px}h2{font-size:15px;margin:0 0 8px;color:var(--muted);font-weight:600}
-nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid var(--line)}nav a{padding:6px 12px;border:0;border-bottom:2px solid transparent;color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid var(--line)}nav a{padding:6px 12px;border:0;border-bottom:2px solid transparent;color:var(--muted);text-decoration:none}
 nav a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
 .sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
 section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:12px 14px}
@@ -55,7 +55,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;b
 .line .day>b{font-size:13px;color:var(--accent)}.line .step{padding:3px 0 0;border:0}.line .step .when{color:var(--muted);font-variant-numeric:tabular-nums;margin-right:6px}
 main.wide{max-width:1360px}
 .mail{display:grid;grid-template-columns:320px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);min-height:calc(100vh - 190px);overflow:hidden}
-.rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto}
+.rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto;min-width:0;word-break:keep-all}
 .rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
 .rail h4.bad{color:var(--pb-bad)}.rail h4 .n{font-family:var(--pb-mono);font-weight:400}
 .rail details.grp{margin:4px 0}
@@ -153,34 +153,61 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .cal-cell .d{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:4px}
 .cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:92px;opacity:.4}
 @media (max-width:720px){.cal-grid{grid-template-columns:1fr}.cal-head,.cal-pad{display:none}}
-@media (max-width:860px){.mail{display:flex;flex-direction:column;min-height:0}.rail{border-right:0;border-bottom:1px solid var(--line);max-height:none}
+@media (max-width:1000px){.mail{display:flex;flex-direction:column;min-height:0}.rail{border-right:0;border-bottom:1px solid var(--line);max-height:none;word-break:normal}
   .mail.has-sel .pane{order:-1;border-bottom:1px solid var(--line)}.pane{padding:16px}.slots{grid-template-columns:1fr}main{padding:12px}}
-/* Work today header: direction B 的 5 格待办汇总 + 焦点卡，direction C 的板块+圆点条目（主人 2026-12-06 选定 B+C 组合）。*/
-.wd-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--line);border:1px solid var(--line);border-radius:var(--pb-r-lg);overflow:hidden;margin:2px 0 14px;gap:1px}
-.wd-summary .wd-stat{background:var(--card);padding:12px 14px}
-.wd-summary .wd-stat .wd-k{display:block;font:600 11px/1 var(--pb-mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin-bottom:6px}
-.wd-summary .wd-stat .wd-n{font:600 26px/1 var(--pb-mono);font-variant-numeric:tabular-nums;color:var(--ink)}
-.wd-summary .wd-stat .wd-s{font-size:12px;color:var(--muted);margin-top:4px}
-.wd-summary .wd-stat.warn .wd-n{color:var(--warn)}
-.wd-summary .wd-stat.alert .wd-n{color:var(--pb-bad)}
-@media (max-width:860px){.wd-summary{grid-template-columns:repeat(2,1fr)}}
-.slots .slot{position:relative;padding:12px 14px 10px 18px;overflow:hidden}
-.slots .slot:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--line)}
-.slots .slot.focus-now:before{background:var(--warn)}
-.slots .slot b{letter-spacing:.12em;text-transform:uppercase}
-.slots .slot.focus-now b{color:var(--warn)}
-section.alert{border-color:var(--line);background:var(--card)}
-section.alert h3{display:flex;align-items:baseline;gap:10px;padding-bottom:6px;margin-bottom:8px;border-bottom:1px solid var(--line);color:var(--ink);font-size:14px}
-section.alert h3 .wd-n{margin-left:auto;font:500 13px/1 var(--pb-mono);color:var(--muted);font-variant-numeric:tabular-nums}
-section.alert.warn{border-color:var(--warn)}
-section.alert.alert{border-color:var(--pb-bad)}
-section.alert.warn h3 .wd-n{color:var(--warn)}
-section.alert.alert h3 .wd-n{color:var(--pb-bad)}
-section.alert ul li{position:relative;padding:8px 0 8px 18px;border-top:1px solid var(--line)}
-section.alert ul li:first-child{border-top:0}
-section.alert ul li:before{content:"";position:absolute;left:0;top:16px;width:7px;height:7px;border-radius:50%;background:var(--muted);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--muted)}
-section.alert.warn ul li:before{background:var(--warn);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--warn)}
-section.alert.alert ul li:before{background:var(--pb-bad);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-bad)}
+/* Work today header: B 的 5 格待办汇总 + 报头 + 焦点卡，C 的板块+圆点条目（主人 2026-12-06 返工选定 B+C 组合）。*/
+.wd-mast-inner{display:grid;grid-template-columns:1fr auto;align-items:end;gap:20px;padding:0 0 18px;margin:0 0 4px;border-bottom:1px solid var(--pb-line-strong)}
+.wd-mast-inner .wd-eyebrow{font:600 11px/1 var(--pb-mono);letter-spacing:.14em;color:var(--muted);text-transform:uppercase;display:block;margin-bottom:10px}
+.wd-mast-inner .wd-mast-title{font:500 26px/1.15 var(--pb-font);letter-spacing:-.015em;margin:0 0 4px;color:var(--ink)}
+.wd-mast-inner .wd-mast-dek{margin:0;color:var(--muted);font-size:14px}
+.wd-mast-inner .wd-mast-d{font:400 26px/1 var(--pb-num);color:var(--ink);font-feature-settings:"ss01";text-align:right}
+.wd-mast-inner .wd-mast-sub{font:11.5px/1 var(--pb-mono);color:var(--muted);letter-spacing:.08em;margin-top:6px;text-transform:uppercase;text-align:right}
+@media (max-width:640px){.wd-mast-inner{grid-template-columns:1fr}.wd-mast-inner .wd-mast-d,.wd-mast-inner .wd-mast-sub{text-align:left}}
+/* 5-stat summary used inside the work pane (same shape as shared .wd-summary). */
+.wd-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--pb-line);border:1px solid var(--pb-line);border-radius:var(--pb-r);overflow:hidden;margin:22px 0 28px;gap:1px}
+.wd-summary .wd-stat{background:var(--card);padding:16px 20px}
+.wd-summary .wd-stat .wd-k{display:block;font:600 11px/1 var(--pb-mono);color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin-bottom:8px}
+.wd-summary .wd-stat .wd-n{font:500 30px/1 var(--pb-num);font-variant-numeric:tabular-nums;font-feature-settings:"ss01";color:var(--ink)}
+.wd-summary .wd-stat .wd-s{font-size:12.5px;color:var(--muted);margin-top:4px}
+.wd-summary .wd-stat.warn .wd-n{color:var(--pb-warn)}
+.wd-summary .wd-stat.alert .wd-n{color:var(--pb-mark)}
+@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}}
+/* Focus trio: inline rows (direction C), not cards */
+.wd-focus{display:flex;flex-direction:column;gap:12px;margin:0 0 32px}
+.wd-focus-row{display:grid;grid-template-columns:72px 1fr auto;gap:18px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--pb-line)}
+.wd-focus-row:last-child{border-bottom:0}
+.wd-focus-row .wd-fk{font:600 10.5px/1 var(--pb-mono);letter-spacing:.14em;color:var(--muted);text-transform:uppercase;padding-top:4px}
+.wd-focus-row.now .wd-fk{color:var(--pb-mark)}
+.wd-focus-row .wd-ft{font:500 17px/1.4 var(--pb-font);letter-spacing:-.005em}
+.wd-focus-row .wd-ft a{color:var(--ink);border-bottom:1px solid transparent}
+.wd-focus-row .wd-ft a:hover{border-bottom-color:var(--pb-line-strong)}
+.wd-focus-row .wd-fm{font:12.5px/1 var(--pb-mono);color:var(--muted);letter-spacing:.02em;white-space:nowrap}
+.wd-focus-empty{padding:12px 16px;border:1px dashed var(--line);border-radius:var(--pb-r);color:var(--muted);font-size:13.5px;margin-bottom:28px}
+/* Agenda flow inside the work pane */
+.wd-section{margin:0 0 32px}
+.wd-sec-head{display:flex;align-items:baseline;gap:14px;padding:0 0 10px;margin-bottom:10px;border-bottom:1px solid var(--pb-line)}
+.wd-sec-head h3{margin:0;font:500 16px/1.2 var(--pb-font);letter-spacing:-.005em;color:var(--ink)}
+.wd-sec-head .wd-hint{color:var(--muted);font-size:13px;font-style:italic}
+.wd-sec-head .wd-n{margin-left:auto;font:500 18px/1 var(--pb-num);color:var(--muted);font-variant-numeric:tabular-nums;min-width:28px;text-align:right}
+.wd-sec-head .wd-n.warn{color:var(--pb-warn)}
+.wd-sec-head .wd-n.alert{color:var(--pb-mark)}
+/* Event row with a left-bulleted colored indicator; no boxy card */
+.wd-row{display:grid;grid-template-columns:14px 1fr auto;gap:12px;padding:12px 2px;border-bottom:1px solid var(--pb-line);align-items:start}
+.wd-row:last-child{border-bottom:0}
+.wd-row .wd-bullet{width:7px;height:7px;border-radius:50%;margin-top:9px;background:var(--pb-muted-2);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-muted-2);flex-shrink:0}
+.wd-row.warn .wd-bullet{background:var(--pb-warn);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-warn)}
+.wd-row.alert .wd-bullet{background:var(--pb-mark);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-mark)}
+.wd-row.ok .wd-bullet{background:var(--pb-ok);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-ok)}
+.wd-row.do .wd-bullet{background:var(--pb-accent);box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--pb-accent)}
+.wd-row .wd-body{min-width:0}
+.wd-row .wd-t{font-size:15px;line-height:1.5;color:var(--ink)}
+.wd-row .wd-t a{color:inherit;border-bottom:1px solid transparent}
+.wd-row .wd-t a:hover{border-bottom-color:var(--pb-line-strong)}
+.wd-row .wd-m{font:12px/1.5 var(--pb-mono);color:var(--muted);margin-top:4px;letter-spacing:.01em;overflow-wrap:anywhere}
+.wd-row .wd-m .sep{color:var(--pb-muted-2);margin:0 7px}
+.wd-row .wd-r{text-align:right;white-space:nowrap}
+.wd-row .wd-r form.inline-act{margin:0;flex-wrap:wrap;justify-content:flex-end}
+@media (max-width:640px){.wd-row{grid-template-columns:14px 1fr}.wd-row .wd-r{grid-column:1 / -1;padding-left:26px;text-align:left}}
 """
 
 NAV = (("work", "/", "工作台"), ("calendar", "/calendar", "日历"), ("timeline", "/timeline", "时间线"),
@@ -339,7 +366,7 @@ def _page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *, sub: st
     entries = (REQ_NAV if requester
                else ((*NAV, ("devices", "/devices", "设备与 Agent"), ("governance", "/governance", "导入与治理"))
                      if owner else NAV))
-    tabs = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'>{label}</a>" for key, href, label in entries)
+    tabs = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'{' aria-current=page' if key == active else ''}>{label}</a>" for key, href, label in entries)
     stamp = _local(now, tz, "%Y-%m-%d %H:%M")
     mode = "协作端" if requester else ("主人模式" if owner else "只读视图")
     bar = "" if requester else hub('workbench')
@@ -347,6 +374,35 @@ def _page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *, sub: st
             f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
             f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}<main{' class=wide' if wide else ''}><h1>{e(title)}</h1>"
             f"<div class=sub>{mode} · {stamp}{' · ' + sub if sub else ''}</div><nav>{tabs}</nav>{body}</main></body></html>")
+
+
+def _sheet_page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *,
+                eyebrow: str = "", dek: str = "", owner: bool = False, requester: bool = False) -> str:
+    """Shared B+C sheet look (2026-12-06 rework): hub, masthead with big date, tabs, then the page body.
+    Used by /calendar, /timeline, /projects and anywhere wanting the same designed sheet as the work pane."""
+    entries = (REQ_NAV if requester
+               else ((*NAV, ("devices", "/devices", "设备与 Agent"), ("governance", "/governance", "导入与治理"))
+                     if owner else NAV))
+    tabs = "".join(f"<a href='{href}'{' aria-current=page' if key == active else ''}>{label}</a>"
+                   for key, href, label in entries)
+    local_date = _local(now, tz, "%Y/%m/%d")
+    local_sub = _local(now, tz, "%a · %H:%M")
+    bar = "" if requester else hub('workbench')
+    mode = "协作端" if requester else ("主人模式" if owner else "只读视图")
+    eyebrow_text = eyebrow or f"WORKBENCH · {mode}"
+    dek_html = f"<p class=wd-mast-dek>{e(dek)}</p>" if dek else ""
+    return (f"<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
+            f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}"
+            f"<div class=wd-sheet>"
+            f"<header class=wd-mast>"
+            f"<div><span class=wd-eyebrow>{e(eyebrow_text)}</span>"
+            f"<h1>{e(title)}</h1>{dek_html}</div>"
+            f"<div class=wd-mast-r><div class=wd-mast-d>{e(local_date)}</div>"
+            f"<div class=wd-mast-sub>{e(local_sub)}</div></div>"
+            f"</header>"
+            f"<nav class=wd-tabs aria-label=板块>{tabs}</nav>"
+            f"{body}</div></body></html>")
 
 
 def _pills(base: str, current: str, options, extra: dict) -> str:
@@ -571,22 +627,27 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
 def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", task_meta: dict | None = None,
                 back: str = "/", agent_reviews: list[dict] = (),
                 doing_stale: list[dict] = (),
-                companion_pending: list[dict] = ()) -> str:
+                companion_pending: list[dict] = (),
+                now: str = "") -> str:
     task_meta = task_meta or {}
     focus = [(s, ov["focus"].get(s)) for s in ("NOW", "NEXT1", "NEXT2")]
     if any(t for _, t in focus):
-        def _slot_cls(slot: str, filled: bool) -> str:
-            parts = ["slot"]
-            if slot == "NOW":
-                parts.append("focus-now")
-            if not filled:
-                parts.append("none")
-            return " ".join(parts)
-        slots = "".join(f"<a class='{_slot_cls(s, True)}' href='/task/{e(t['id'])}'><b>{s}</b>{e(t['title'])}</a>" if t else
-                        f"<div class='{_slot_cls(s, False)}'><b>{s}</b>空</div>" for s, t in focus)
-        focus_html = f"<div class=slots>{slots}</div>"
+        def _focus_row(slot: str, t) -> str:
+            cls = " now" if slot == "NOW" else ""
+            label = {"NOW": "NOW", "NEXT1": "NEXT ·1", "NEXT2": "NEXT ·2"}.get(slot, slot)
+            if not t:
+                return (f"<div class='wd-focus-row{cls}'><span class=wd-fk>{label}</span>"
+                        f"<div class=wd-ft><span class=muted>空</span></div><span class=wd-fm></span></div>")
+            pri = ("最高", "高", "普通", "低", "最低")[min(t.get("priority", 2), 4)]
+            due = (t.get("official_due_local") or _local(t.get("official_due_at"), tz, "%m-%d %H:%M")
+                   or _local(t.get("soft_due_at"), tz, "%m-%d %H:%M"))
+            m = f"{pri} · {due}" if due else pri
+            return (f"<div class='wd-focus-row{cls}'><span class=wd-fk>{label}</span>"
+                    f"<div class=wd-ft><a href='/task/{e(t['id'])}'>{e(t['title'])}</a></div>"
+                    f"<span class=wd-fm>{e(m)}</span></div>")
+        focus_html = "<div class=wd-focus>" + "".join(_focus_row(s, t) for s, t in focus) + "</div>"
     else:
-        focus_html = "<p class=quiet>还没有放进 NOW 的事。从左边点开一件，在下面设为 NOW。</p>"
+        focus_html = "<div class=wd-focus-empty>还没有放进 NOW 的事。从左边点开一件，在下面设为 NOW。</div>"
 
     agent_reviews_list = list(agent_reviews)
     doing_stale_list = list(doing_stale)
@@ -606,42 +667,60 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         f"<div class=wd-n>{n}</div><div class=wd-s>{e(s)}</div></div>"
         for k, n, s, sev in summary_cells) + "</div>"
 
+    def _row(cls: str, title_html: str, meta_html: str = "", action_html: str = "", detail_html: str = "") -> str:
+        r = f"<div class=wd-r>{action_html}</div>" if action_html else ""
+        m = f"<div class=wd-m>{meta_html}</div>" if meta_html else ""
+        return (f"<div class='wd-row {cls}'><span class=wd-bullet></span>"
+                f"<div class=wd-body><div class=wd-t>{title_html}</div>{m}{detail_html}</div>{r}</div>")
+
     def next_item(t):
-        pri = ("最高", "高", "普通", "低", "最低")[t["priority"]]
+        pri = ("最高", "高", "普通", "低", "最低")[min(t.get("priority", 2), 4)]
         due = (t.get("official_due_local") or _local(t.get("official_due_at"), tz, "%m-%d %H:%M")
                or _local(t.get("soft_due_at"), tz, "%m-%d %H:%M"))
-        bits = [f"优先级：{pri}", *([f"截止 {e(due)}"] if due else [])]
-        last_note = (t.get("done_summary") or "").strip().splitlines()
-        resume = f"<div class=meta>上次记下：{e(last_note[-1])}</div>" if last_note else ""
-        btn = today_focus_button(owner_csrf, t["id"], back=back) if owner_csrf else ""
-        return f"<a href='/task/{e(t['id'])}'>{e(t['title'])}</a><div class=meta>{' · '.join(bits)}</div>{resume}{btn}"
+        row_cls = "do" if t.get("priority", 2) <= 1 else ""
+        meta_parts = [f"优先级 {pri}"] + ([f"截止 {e(due)}"] if due else [])
+        last = (t.get("done_summary") or "").strip().splitlines()
+        detail = f"<div class=wd-m>上次记下：{e(last[-1])}</div>" if last else ""
+        act = today_focus_button(owner_csrf, t["id"], back=back) if owner_csrf else ""
+        return _row(row_cls, f"<a href='/task/{e(t['id'])}'>{e(t['title'])}</a>",
+                    " · ".join(e(x) for x in meta_parts), act, detail)
 
     next_items = ov.get("next_for_owner") or []
-    next_html = (f"<h3 class=sub-h>接下来（按紧迫度排序）</h3>{_list(next_items[:8], next_item)}"
-                 if next_items else "")
+    # Priority-sorted: p<=1 shows the accent bullet first; otherwise keep the overview's order
+    sorted_next = sorted(next_items[:8], key=lambda t: (t.get("priority", 2), t.get("soft_due_at") or "~"))
+    next_html = (f"<section class=wd-section><div class=wd-sec-head><h3>接下来</h3>"
+                 f"<span class=wd-hint>按优先级与紧迫度排</span>"
+                 f"<span class=wd-n>{len(sorted_next)}</span></div>"
+                 + "".join(next_item(t) for t in sorted_next) + "</section>"
+                 if sorted_next else "")
 
     def approval_item(a):
-        exp = f" · 到期 {_local(a['expires_at'], tz)}" if a["expires_at"] else ""
-        tlink = f" · <a href='/task/{e(a['task_id'])}'>查看任务</a>" if a.get("task_id") else ""
-        who_req = f" · 申请方 {e(names.get(a.get('requested_by'), a.get('requested_by')))}" if a.get("requested_by") else ""
-        auto_tag = " <span class='chip do'>⚡ 审批后自动唤醒 Agent</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
+        auto = " <span class='wd-chip do'>⚡ 审批后自动唤醒</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
+        who_req = f"申请方 {e(names.get(a.get('requested_by'), a.get('requested_by')))}" if a.get("requested_by") else ""
+        exp = f"到期 {_local(a['expires_at'], tz)}" if a["expires_at"] else ""
+        tlink = f"<a href='/task/{e(a['task_id'])}'>查看任务</a>" if a.get("task_id") else ""
+        meta = " <span class=sep>·</span> ".join(e(x) for x in filter(None, [a.get("tool_name") or "action", who_req, exp])) + (
+            (" <span class=sep>·</span> " + tlink) if tlink else "")
         act = approval_buttons(owner_csrf, a["id"], back=back) if owner_csrf else ""
-        return f"<b>{e(a['request_summary'])}</b>{auto_tag}<div class=meta>{e(a.get('tool_name') or 'action')}{who_req}{exp}{tlink}</div>{act}"
+        return _row("warn", f"{e(a['request_summary'])}{auto}", meta, act)
 
     def human_item(h):
-        due = f" · 截止 {_local(h['due_at'], tz)}" if h["due_at"] else ""
-        tlink = f" · <a href='/task/{e(h['task_id'])}'>查看任务</a>" if h.get("task_id") else ""
-        detail, can_apply, needs_delay = _human_detail(h, names)
         try:
             rj = json.loads(h.get("request_json") or "{}")
         except ValueError:
             rj = {}
-        auto_tag = " <span class='chip do'>⚡ 回复后自动唤醒 Agent</span>" if rj.get("resume_executor_id") else ""
-        meta = task_meta.get(h.get("task_id") or "")
+        auto = " <span class='wd-chip do'>⚡ 回复后自动唤醒</span>" if rj.get("resume_executor_id") else ""
+        detail, can_apply, needs_delay = _human_detail(h, names)
+        meta_task = task_meta.get(h.get("task_id") or "")
+        parts = [e(h["request_kind"]), e(h["urgency"])]
+        if h.get("due_at"):
+            parts.append(f"截止 {e(_local(h['due_at'], tz))}")
+        if h.get("task_id"):
+            parts.append(f"<a href='/task/{e(h['task_id'])}'>查看任务</a>")
         act = (human_action_form(owner_csrf, h["id"], back=back, can_apply=can_apply,
-                                 task_version=meta["version"] if meta else None, needs_delay_kind=needs_delay)
+                                 task_version=meta_task["version"] if meta_task else None, needs_delay_kind=needs_delay)
                if owner_csrf else "")
-        return f"<b>{e(h['title'])}</b>{auto_tag}<div class=meta>{e(h['request_kind'])} · {e(h['urgency'])}{due}{tlink}</div>{detail}{act}"
+        return _row("", f"{e(h['title'])}{auto}", " <span class=sep>·</span> ".join(parts), act, detail)
 
     def deliverable_item(d):
         lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
@@ -652,61 +731,81 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
                                        task_state=meta.get("state", ""))
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
-        return (f"<a href='/task/{e(d['task_id'])}'><b>{e(d['title'])}</b></a> "
-                f"<span class='chip {cls}'>{e(lbl)}</span> <span class=meta>v{d['revision']}</span>"
-                f"{f'<div class=meta>{ref_html}</div>' if ref_html else ''}{act}")
+        title = (f"<a href='/task/{e(d['task_id'])}'>{e(d['title'])}</a> "
+                 f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>")
+        return _row("", title, ref_html, act)
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
         sender = m.get("sender_name") or m.get("sender_id") or ""
         rev = f" · 已编辑 v{m.get('revision')}" if (m.get("revision") or 1) > 1 else ""
-        # Link to inbox search; owner can then create a task or `link_inbox` it to one.
-        return (f"<div><b>{e(sender)} 于 {e(when)} 的消息</b>"
-                f"<div class=meta>消息编号 {e(m.get('message_id'))} · 来源 {e(m.get('raw_source_ref'))}{rev}</div>"
-                f"<div class=meta>同伴接下了这条但没写进任何任务——打开收件箱消息对账，或在工作台新建任务时填入该来源。</div></div>")
+        meta = f"消息编号 {e(m.get('message_id'))} <span class=sep>·</span> 来源 {e(m.get('raw_source_ref'))}{e(rev)}"
+        detail = "<div class=wd-m>同伴接下了这条但没写进任务——打开收件箱消息对账，或新建任务时填入该来源。</div>"
+        return _row("warn", f"{e(sender)} 于 {e(when)} 的消息", meta, "", detail)
 
     def doing_stale_item(d):
         last = _local(d.get("last_moved_at"), tz)
-        hint = f"上次动它是 {last}" if last else "一直没有新进展"
-        next_s = f"<div class=meta>下一步：{e(d['next_action'])}</div>" if d.get("next_action") else ""
-        btn = demote_doing_button(owner_csrf, d["task_id"], d["version"], d["stagnant_days"], back=back) if owner_csrf else ""
-        return (f"<a href='/task/{e(d['task_id'])}'><b>{e(d['title'])}</b></a>"
-                f"<div class=meta>停滞 {d['stagnant_days']} 天 · {hint}</div>{next_s}{btn}")
+        hint = f"上次动它是 {e(last)}" if last else "一直没有新进展"
+        meta = f"停滞 {d['stagnant_days']} 天 <span class=sep>·</span> {hint}"
+        detail = f"<div class=wd-m>下一步：{e(d['next_action'])}</div>" if d.get("next_action") else ""
+        act = demote_doing_button(owner_csrf, d["task_id"], d["version"], d["stagnant_days"], back=back) if owner_csrf else ""
+        return _row("alert", f"<a href='/task/{e(d['task_id'])}'>{e(d['title'])}</a>", meta, act, detail)
 
     def agent_review_item(item):
         who = names.get(item.get("executor_id"), item.get("executor_id") or "Agent")
         blocks = _split_progress_blocks(item.get("done_summary") or "")
         snippet = blocks[0][:220] if blocks else ""
-        snip_html = f"<div class=pcard>{e(snippet)}</div>" if snippet else ""
+        detail = f"<div class=pcard style='margin-top:6px'>{e(snippet)}</div>" if snippet else ""
         act = (rework_task_form(owner_csrf, item["id"], item["version"], back=back, task_state=item["state"])
                if owner_csrf else "")
-        return (f"<a href='/task/{e(item['id'])}'><b>{e(item['title'])}</b></a> "
-                f"<span class='chip ok'>已汇报待验收</span>"
-                f"<div class=meta>执行：{e(who)} · 汇报于 {_local(item.get('reported_at'), tz)}</div>"
-                f"{snip_html}{act}")
+        title = f"<a href='/task/{e(item['id'])}'>{e(item['title'])}</a> <span class='wd-chip ok'>已汇报待验收</span>"
+        meta = f"执行：{e(who)} <span class=sep>·</span> 汇报于 {e(_local(item.get('reported_at'), tz))}"
+        return _row("ok", title, meta, act, detail)
 
+    # Humanize wake_events whose auto-wake did not confirm: no raw "human_action_completed · wake-xxx"
     def unknown_item(u):
-        tlink = f" · <a href='/task/{e(u['task_id'])}'>查看任务</a>" if u.get("task_id") else ""
+        kind = (u.get("kind") or "").strip()
+        if kind == "delivery":
+            label = "一条外发消息发出后没有回执"
+            hint = "核实是不是发出去了"
+        else:
+            label = {
+                "human_action_completed": "你答复过后的自动续跑",
+                "approval_decided": "审批有结论后的自动续跑",
+                "agent_handoff": "交接之后的自动续跑",
+                "responsibility_changed": "委托变化之后的自动续跑",
+                "user_message": "收到消息后的自动续跑",
+                "delegation_review_due": "子任务到期后的续跑",
+            }.get(kind, "一次自动续跑")
+            hint = "没有确认是否结单，核实它完成没有"
+        tlink = f"<a href='/task/{e(u['task_id'])}'>查看任务</a>" if u.get("task_id") else ""
+        parts = [_local(u['updated_at'], tz), hint]
+        if tlink:
+            parts.append(tlink)
+        meta = " <span class=sep>·</span> ".join(e(p) if i < 2 else p for i, p in enumerate(parts))
         act = reconcile_unknown_form(owner_csrf, u, back=back) if owner_csrf else ""
-        return f"{e(u['kind'])} · {e(u['id'])}<div class=meta>{_local(u['updated_at'], tz)}{tlink}</div>{act}"
+        return _row("warn", label, meta, act)
 
     def commitment_item(c):
         who = (f"我欠 {e(names.get(c['promisee_id'], c['promisee_id']))}" if c["direction"] == "owner_owes" and c.get("promisee_id")
                else "我欠" if c["direction"] == "owner_owes"
                else f"{e(names.get(c['promisor_id'], c['promisor_id']))} 欠我" if c["direction"] == "owed_to_owner"
                else "他人承诺")
-        tlink = f"<a href='/task/{e(c['task_id'])}'>{e((task_meta.get(c['task_id']) or {}).get('title') or '任务')}</a> · " if c.get("task_id") else ""
+        tlink = f"<a href='/task/{e(c['task_id'])}'>{e((task_meta.get(c['task_id']) or {}).get('title') or '任务')}</a>" if c.get("task_id") else ""
         meta = task_meta.get(c.get("task_id") or "")
         act = (commitment_buttons(owner_csrf, c["id"], c["task_id"], meta["version"], back=back)
                if owner_csrf and meta else "")
-        return f"{tlink}{e(c['promise_text'])}<div class=meta>{who} · {e(c.get('due_local') or _local(c['due_at'], tz))}</div>{act}"
+        title_bits = ([tlink] if tlink else []) + [e(c['promise_text'])]
+        return _row("", " <span class=sep>·</span> ".join(title_bits),
+                    f"{who} <span class=sep>·</span> {e(c.get('due_local') or _local(c['due_at'], tz))}", act)
 
     def followup_item(r):
         meta = task_meta.get(r["task_id"])
         act = (cancel_reminder_button(owner_csrf, r["id"], r["task_id"], meta["version"], back=back)
                if owner_csrf and meta else "")
-        return (f"<a href='/task/{e(r['task_id'])}'>{e(r['title'])}</a>"
-                f"<div class=meta>{_local(r['due_at'], tz)} · 给 {e(names.get(r['recipient_principal_id'], ''))}</div>{act}")
+        return _row("", f"<a href='/task/{e(r['task_id'])}'>{e(r['title'])}</a>",
+                    f"{e(_local(r['due_at'], tz))} <span class=sep>·</span> 给 {e(names.get(r['recipient_principal_id'], ''))}",
+                    act)
 
     def suggestion_item(s):
         meta = task_meta.get(s["task_id"])
@@ -714,38 +813,66 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         if owner_csrf and meta:
             hhmm = _local(meta.get("soft_due_at"), tz, "%H:%M") or "18:00"
             act = adopt_soft_due_button(owner_csrf, s["task_id"], meta["version"], f"{s['to']}T{hhmm}", s["to"], back=back)
-        return (f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a>"
-                f"<div class=meta>{e(s['from'])} → {e(s['to'])} · {e(s['basis'])}</div>{act}")
+        return _row("hollow", f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a>",
+                    f"{e(s['from'])} → {e(s['to'])} <span class=sep>·</span> {e(s['basis'])}", act)
 
     attention = [
-        ("待审批", ov["my_approvals"], approval_item, "warn"),
-        ("结果不明、需要核对", ov["unknown_outcomes"], unknown_item, "warn"),
-        ("需要我处理", ov["my_human_actions"], human_item, ""),
-        ("交付物待验收", ov["deliverables_pending"], deliverable_item, ""),
-        ("Agent 已汇报待验收", agent_reviews_list, agent_review_item, ""),
-        ("同伴收到但没有写进任务的消息（需你补关联或新建任务）", companion_pending_list, companion_pending_item, "warn"),
-        ("进行中但三天没动（建议归位到待开工，需你确认）", doing_stale_list, doing_stale_item, "alert"),
-        ("承诺", ov["commitments_open"], commitment_item, ""),
-        ("即将催促 / 提醒", ov["upcoming_followups"], followup_item, ""),
-        ("停滞与反复延期", stuck,
-         lambda s: f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a><div class=meta>延期 {len(s['delays'])} 次</div>", "warn"),
-        ("排期过载的日子", [d for d in load["days"] if d["overloaded"]],
-         lambda d: f"{e(d['date'])}<div class=meta>工作量 {d['load']} 项</div>", "warn"),
-        ("排期建议（只动期望完成，需你确认）", load.get("suggestions", []), suggestion_item, ""),
+        ("待审批", "owner-action · 批准、延后或拒绝", ov["my_approvals"], approval_item, "warn"),
+        ("结果不明、需要核对", "", ov["unknown_outcomes"], unknown_item, "warn"),
+        ("需要我处理", "", ov["my_human_actions"], human_item, ""),
+        ("交付物待验收", "", ov["deliverables_pending"], deliverable_item, ""),
+        ("Agent 已汇报待验收", "", agent_reviews_list, agent_review_item, ""),
+        ("同伴收到但没写进任务的消息", "补关联或新建任务", companion_pending_list, companion_pending_item, "warn"),
+        ("进行中但三天没动", "归位到待开工就行，不丢", doing_stale_list, doing_stale_item, "alert"),
+        ("承诺", "", ov["commitments_open"], commitment_item, ""),
+        ("即将催促 / 提醒", "", ov["upcoming_followups"], followup_item, ""),
+        ("停滞与反复延期", "",
+         stuck,
+         lambda s: _row("warn", f"<a href='/task/{e(s['task_id'])}'>{e(s['title'])}</a>", f"延期 {len(s['delays'])} 次"),
+         "warn"),
+        ("排期过载的日子", "",
+         [d for d in load["days"] if d["overloaded"]],
+         lambda d: _row("warn", f"{e(d['date'])}", f"工作量 {d['load']} 项"),
+         "warn"),
+        ("排期建议", "只动期望完成，官方 DDL 不碰", load.get("suggestions", []), suggestion_item, ""),
     ]
-    full = [(t, items, r, sev) for t, items, r, sev in attention if items]
-    quiet = [t for t, items, _, _ in attention if not items]
-    alerts = "".join(
-        f"<section class='alert{(' ' + sev) if sev else ''}'>"
-        f"<h3>{t}<span class='wd-n'>{len(items)}</span></h3>{_list(items, r)}</section>"
-        for t, items, r, sev in full)
-    calm = f"<p class=quiet>今天没有：{'、'.join(quiet)}。</p>" if quiet else ""
-    changes = _list(recent[:12], lambda ev: (
-        f"<a href='/task/{e(ev['task_id'])}'>{e(ev['title'])}</a> · {KIND_LABELS.get(ev['kind'], e(ev['kind']))}"
-        f"<div class=meta>{_local(ev['at'], tz)}{' · ' + e(ev['reason']) if ev.get('reason') else ''}</div>"),
-        empty="三天里没有新变化")
-    return (f"<div class=head><h2>今天</h2></div>{summary_html}{focus_html}{next_html}{alerts}{calm}"
-            f"<h3 class=sub-h>最近三天的变化</h3>{changes}")
+    full = [(t, h, items, r, sev) for t, h, items, r, sev in attention if items]
+    quiet = [t for t, _, items, _, _ in attention if not items]
+
+    def _render_section(title, hint, items, render, sev):
+        hint_html = f"<span class=wd-hint>{e(hint)}</span>" if hint else ""
+        count_cls = f" {sev}" if sev else ""
+        return (f"<section class=wd-section><div class=wd-sec-head>"
+                f"<h3>{e(title)}</h3>{hint_html}"
+                f"<span class='wd-n{count_cls}'>{len(items)}</span></div>"
+                + "".join(render(it) for it in items) + "</section>")
+
+    alerts = "".join(_render_section(t, h, items, r, sev) for t, h, items, r, sev in full)
+    calm = f"<p class=wd-quiet>今天没有：{e('、'.join(quiet))}。</p>" if quiet else ""
+
+    def _recent_row(ev):
+        kind_label = KIND_LABELS.get(ev["kind"], ev["kind"])
+        meta = _local(ev['at'], tz) + (f" <span class=sep>·</span> {e(ev['reason'])}" if ev.get("reason") else "")
+        return _row("", f"<a href='/task/{e(ev['task_id'])}'>{e(ev['title'])}</a> <span class=wd-chip>{e(kind_label)}</span>", meta)
+    changes_body = "".join(_recent_row(ev) for ev in recent[:12]) if recent else "<p class=wd-empty>三天里没有新变化</p>"
+    changes_html = (f"<section class=wd-section><div class=wd-sec-head><h3>最近三天的变化</h3>"
+                    f"<span class=wd-n>{min(len(recent), 12)}</span></div>{changes_body}</section>")
+
+    # B's masthead: title + today's big date + a dek line
+    local_date = _local(now, tz, "%Y/%m/%d") if now else ""
+    local_sub = _local(now, tz, "%a · %H:%M") if now else ""
+    doing_n = len(ov.get("doing") or [])
+    done_today_n = len([t for t in (ov.get("recently_done") or []) if (t.get("completed_at") or "").startswith(local_date.replace("/", "-")[:10])])
+    needs_bit = f"，{needs_me_n} 件等你抬头看" if needs_me_n else ""
+    stale_bit = f"，{stale_n} 件三天没动" if stale_n else ""
+    dek = f"进行中 {doing_n} 件{needs_bit}{stale_bit}。"
+    mast = ("<header class=wd-mast-inner>"
+            "<div><span class=wd-eyebrow>WORKBENCH · 今天要动的事</span>"
+            f"<h1 class=wd-mast-title>今天</h1><p class=wd-mast-dek>{e(dek)}</p></div>"
+            f"<div><div class=wd-mast-d>{e(local_date)}</div><div class=wd-mast-sub>{e(local_sub)}</div></div>"
+            "</header>")
+
+    return (f"{mast}{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}")
 
 
 # The xiyue-* prefixes are fixed source ids written by the household assistant's gateway; the label uses
@@ -1055,7 +1182,7 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
         right = _today_pane(ov, recent, stagnation(database, actor=actor, now=now),
                             load, tz, names, owner_csrf=owner_csrf, task_meta=tmeta, back=back_url,
                             agent_reviews=agent_reviews, doing_stale=doing_stale,
-                            companion_pending=comp_pending)
+                            companion_pending=comp_pending, now=now)
     body = (f"<div class='mail{' has-sel' if selected else ''}'>"
             f"{_rail(ov, actor, names, tz, now, selected, owner_html, projects=projects, search=search, project=project, link_suffix=link_suffix)}"
             f"<section class=pane>{notice}{right}</section></div>")
@@ -1117,19 +1244,41 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         last_wd = (after - timedelta(days=1)).weekday()
         pads_after = "<div class=cal-pad></div>" * (6 - last_wd)
         grid = f"<div class=cal-grid>{headers}{pads_before}{''.join(cells)}{pads_after}</div>"
-        return _page("日历", "calendar", head + form + grid, now, tz,
-                     sub=cal_sub, owner=owner, requester=is_req, wide=True)
+        return _sheet_page("日历", "calendar", head + form + grid, now, tz,
+                           dek=cal_sub, owner=owner, requester=is_req)
 
-    rows, day = [], first
+    def _day_row(day, items_html, info):
+        bullet_cls = "warn" if info and info.get("overloaded") else ""
+        load_meta = (f"<span class=wd-chip warn>工作量 {info['load']}</span>" if info and info.get("overloaded")
+                     else (f"<span class=wd-m>工作量 {info['load']}</span>" if info else ""))
+        key_html = f"<b>{e(day.isoformat())}</b> 周{'一二三四五六日'[day.weekday()]}"
+        body_html = items_html or "<span class=wd-m>今天没有安排</span>"
+        return (f"<div class='wd-row {bullet_cls}'><span class=wd-bullet></span>"
+                f"<div class=wd-body><div class=wd-t>{key_html} {load_meta}</div>{body_html}</div></div>")
+
+    def _cal_item_line(i):
+        cls, label = CAL_TAGS[i["type"]]
+        target = f"/task/{e(i['task_id'])}" if i.get("task_id") else "#"
+        date_only = i["type"] == "official_due" and len(i.get("local_date") or "") == 10 and \
+            _local(i["at"], tz, "%H:%M:%S") == "23:59:59"
+        when = "" if date_only else _local(i["at"], tz, "%H:%M")
+        extra = f" · 给 {e(names.get(i.get('recipient_id'), ''))}" if i["type"] == "follow_up" else ""
+        return (f"<div class=wd-m><span class='wd-chip {cls}'>{e(label)}</span>"
+                f"<a href='{target}'>{e(i['title'])}</a> <span class=sep>·</span> {when}{e(extra)}</div>")
+
+    rows_html = []
+    day = first
     while day < after:
         key = day.isoformat()
-        info = weight.get(key)
-        badge = (f" <span class='{'warn' if info['overloaded'] else 'meta'}'>工作量 {info['load']}</span>" if info else "")
-        rows.append(f"<section><h2>{key} 周{'一二三四五六日'[day.weekday()]}{badge}</h2>"
-                    f"{_list(by_day.get(key, []), item, empty='今天没有安排')}</section>")
+        items_html = "".join(_cal_item_line(i) for i in by_day.get(key, []))
+        rows_html.append(_day_row(day, items_html, weight.get(key)))
         day += timedelta(days=1)
-    body = head + form + (f"<div class=grid>{''.join(rows)}</div>" if rows else '<p class="empty">这段时间没有期限和提醒</p>')
-    return _page("日历", "calendar", body, now, tz, sub=cal_sub, owner=owner, requester=is_req)
+    content = (f"<section class=wd-section><div class=wd-sec-head><h3>本{'周' if range_kind == 'week' else '月'}</h3>"
+               f"<span class=wd-n>{sum(1 for d in by_day.values() if d)}</span></div>"
+               + "".join(rows_html) + "</section>"
+               if rows_html else '<p class=wd-empty>这段时间没有期限和提醒</p>')
+    return _sheet_page("日历", "calendar", head + form + content, now, tz,
+                       dek=cal_sub, owner=owner, requester=is_req)
 
 
 # ------------------------------------------------------------------------------- Timeline
@@ -1148,9 +1297,9 @@ def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = 
     form = _filters("/timeline", actor, database,
                     {"project": project, "requester": requester, "kind": kind_group or ""},
                     {"range": range_kind}, kind_options=TIMELINE_KIND_FILTERS)
-    body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class="empty">这段时间没有记录</p>')
+    body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class=wd-empty>这段时间没有记录</p>')
     is_req = actor.role == "requester"
-    return _page("时间线", "timeline", body, now, tz, sub="一个任务一条线", owner=owner, requester=is_req)
+    return _sheet_page("时间线", "timeline", body, now, tz, dek="一个任务一条线", owner=owner, requester=is_req)
 
 
 RUN_KIND_LABELS = {"agent_handoff": "交接后自动执行", "responsibility_changed": "指派后自动执行",
@@ -1569,7 +1718,8 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
                        f"<summary>已完成/已取消的项目（{len(closed_pool)}）</summary>"
                        f"<div class=grid style='margin-top:8px'>{closed_cards}</div></details>")
     body = notice + create + form + active_html + closed_html
-    return _page("项目池", "projects", body, now, tz, owner=owner)
+    return _sheet_page("项目池", "projects", body, now, tz,
+                       dek="进行/暂停的项目在上，完成/取消默认收起", owner=owner)
 
 
 # ------------------------------------------------------------------------------ Schedules & Watches

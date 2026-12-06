@@ -151,7 +151,7 @@ class DashboardHttpTests(Base):
                      "/projects"):
             status, page = self.get(path)
             self.assertEqual(status, 200, path)
-            self.assertIn("<nav>", page)
+            self.assertIn("<nav", page)
         status, page = self.get("/life")
         self.assertEqual(status, 200)
         self.assertIn("Facetide 暂时连不上", page)

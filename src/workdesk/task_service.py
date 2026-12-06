@@ -162,6 +162,46 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
+def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[dict]:
+    """Accept op.get('attachments') and return a list of {'kind','path','name'} dicts.
+    Each entry's kind is 'photo' for images (sendPhoto) or 'document' otherwise (sendDocument).
+    If the executor passed no attachments but artifact_ref looks like a local image path, lift it in
+    (so a screenshot submitted as a deliverable rides along without extra plumbing). The dispatcher
+    decides what to actually send on the carrier host; this just records intent."""
+    out: list[dict] = []
+    if isinstance(raw, list):
+        for item in raw[:5]:  # Telegram caps 10 per media group; keep it small to avoid chatter
+            if isinstance(item, str):
+                path = item.strip()
+                if not path:
+                    continue
+                kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
+                out.append({"kind": kind, "path": path[:400]})
+            elif isinstance(item, dict) and item.get("path"):
+                path = str(item["path"])[:400]
+                kind = str(item.get("kind") or "").strip().lower()
+                if kind not in ("photo", "document"):
+                    kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
+                entry = {"kind": kind, "path": path}
+                if item.get("name"):
+                    entry["name"] = str(item["name"])[:120]
+                out.append(entry)
+    elif isinstance(raw, str) and raw.strip():
+        path = raw.strip()[:400]
+        kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
+        out.append({"kind": kind, "path": path})
+    if not out and artifact_ref:
+        ref = artifact_ref.strip()
+        if ref and not ref.startswith(("http://", "https://", "git://")):
+            low = ref.lower()
+            if low.endswith(_IMAGE_SUFFIXES):
+                out.append({"kind": "photo", "path": ref[:400]})
+    return out
+
+
 def _payload_hash(actor: ActorContext, operations: list[dict]) -> str:
     body = {"workspace": actor.workspace_id, "principal": actor.principal_id, "ops": operations}
     return hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
@@ -1497,12 +1537,20 @@ class _Batch:
         row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?", (self.ws, task_id)).fetchone()
         return bool(row and str(row["title"]).endswith(" 开发进度"))
 
-    def _enqueue_owner_notice(self, task_id: str, text: str, *, dedupe_key: str, kind: str = "notice") -> None:
+    def _enqueue_owner_notice(self, task_id: str, text: str, *, dedupe_key: str, kind: str = "notice",
+                              attachments: list[dict] | None = None) -> None:
+        """Attachments: [{'kind': 'photo'|'document', 'path': '/abs/path', 'name': 'optional-filename'}].
+        The dispatcher picks the carrier verb (sendPhoto/sendDocument) from kind and streams `path` as multipart;
+        `text` becomes the caption. If the file is missing on the carrier host, the dispatcher falls back to
+        a plain sendMessage with the text so the notice still lands (never a bare local path)."""
+        payload: dict = {"kind": kind, "text": text, "task_id": task_id}
+        if attachments:
+            payload["attachments"] = [a for a in attachments if a.get("path")]
         self.c.execute(
             """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
             (self.s._new_id("dlv-out"), self.ws, task_id, self.owner_id, "telegram",
-             _dumps({"kind": kind, "text": text, "task_id": task_id}), dedupe_key, self.now, self.now))
+             _dumps(payload), dedupe_key, self.now, self.now))
 
     def _has_active_agent_executor(self, task_id: str) -> str | None:
         row = self.c.execute(
@@ -1587,7 +1635,8 @@ class _Batch:
             msg += f"\n详情：{details}"
         if assignee == self.owner_id:
             msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
-        self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg)
+        attachments = _normalize_attachments(op.get("attachments"))
+        self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg, attachments=attachments)
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
@@ -1713,7 +1762,9 @@ class _Batch:
         msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
         if summary:
             msg += f"\n说明：{summary}"
-        self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}", kind="deliverable_submitted")
+        attachments = _normalize_attachments(op.get("attachments"), artifact_ref)
+        self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
+                                   kind="deliverable_submitted", attachments=attachments)
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "status": "SUBMITTED", "revision": revision, "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
@@ -2151,15 +2202,18 @@ class _Batch:
         return "batch" if self.role == "requester" else urgency
 
     def announce(self, task_id: str, assignee: str, urgency: str, title: str, request_id: str,
-                 text: str | None = None) -> None:
+                 text: str | None = None, attachments: list[dict] | None = None) -> None:
         if urgency not in ("notify", "interrupt"):
             return
+        payload: dict = {"text": ("【急】" if urgency == "interrupt" else "") + (text or "需要你处理：" + title),
+                         "human_action_id": request_id}
+        if attachments:
+            payload["attachments"] = [a for a in attachments if a.get("path")]
         self.c.execute(
             """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
             (self.s._new_id("dlv-out"), self.ws, task_id, assignee, "telegram",
-             _dumps({"text": ("【急】" if urgency == "interrupt" else "") + (text or "需要你处理：" + title),
-                     "human_action_id": request_id}), f"human:{request_id}", self.now, self.now))
+             _dumps(payload), f"human:{request_id}", self.now, self.now))
 
     def op_respond_human_action(self, op: dict, evidence: str) -> dict:
         request_id = self.ref(op.get("human_action_id"))

@@ -53,7 +53,8 @@ class OwnerNextRankingTests(Base):
         self.assertEqual(updated["next_action"], "继续第 14 行")
 
         html_text = render_dashboard(self.svc, self.owner, self.db, self.clock())
-        self.assertIn("接下来（按紧迫度排序）", html_text)
+        self.assertIn("接下来", html_text)
+        self.assertIn("按优先级与紧迫度排", html_text)
         self.assertIn("上次记下：已核对第 13 行", html_text)
 
     def test_requester_overview_omits_next_for_owner(self):
