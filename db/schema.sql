@@ -235,6 +235,32 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_pending ON inbox_messages(workspace_id,status,received_at);
 
+-- Outbound card ledger. Every Telegram message the Host sent on the owner's
+-- behalf is registered here with the task/approval/human_request it represents,
+-- so a native reply (reply_to_message_id) can resolve its context without the
+-- owner typing any id.
+CREATE TABLE IF NOT EXISTS outbound_cards (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  platform TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('ask_human','approval','report','plain')),
+  task_id TEXT,
+  human_request_id TEXT,
+  approval_id TEXT,
+  assignment_id TEXT,
+  delivery_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(platform, bot_id, chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_cards_task
+  ON outbound_cards(workspace_id, task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_cards_human_req
+  ON outbound_cards(workspace_id, human_request_id);
+CREATE INDEX IF NOT EXISTS idx_outbound_cards_approval
+  ON outbound_cards(workspace_id, approval_id);
+
 -- Business wake-event inbox. Agent Host owns the Run/Session referenced here.
 -- A source-specific id permits idempotent ingestion; an expired lease becomes
 -- unknown and requires Host reconciliation, not blind replay of side effects.

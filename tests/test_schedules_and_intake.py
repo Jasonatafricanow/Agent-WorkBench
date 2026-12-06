@@ -12,7 +12,7 @@ import test_owner_console
 from workdesk import ActorContext, views
 from workdesk.approvals import ApprovalService
 from workdesk.errors import EvidenceRequired, Forbidden, NotFound
-from workdesk.identity import bind_identity, record_edit, record_inbound, record_retract
+from workdesk.identity import bind_identity, record_edit, record_inbound, record_outbound_card, record_retract
 from workdesk.scheduler import fire_due
 
 
@@ -308,6 +308,62 @@ class SchedulesWatchesAttachmentsRetractionTests(test_owner_console.OwnerConsole
         # A second press changes nothing.
         self.post_form(self.form(nonce="ret-2", action="retract_source", inbox_id=msg["inbox_id"]))
         self.assertEqual(len(self.q("SELECT id FROM wake_events WHERE origin='telegram:workbot:retract'")), 2)
+
+    def test_replying_to_an_outbound_card_resolves_context_without_an_id(self):
+        # The Host registers each outbound Telegram message with the ask_human / approval / report it
+        # carries. A native Telegram reply (reply_to_message_id = that message) comes back as
+        # reply_context, so the Host can tell the Agent what the owner was replying to and the owner
+        # never has to type an id.
+        bind_identity(self.db, provider="telegram", bot_id="workbot", external_user_id="111", principal_id="gao")
+        tid = self.task("Gemini 注册小号", requester_id="gao")
+        # ask_human card: Telegram split the outbound into two messages 801 and 802; reply to either resolves.
+        for mid in ("801", "802"):
+            record_outbound_card(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                                 chat_id="111", message_id=mid, kind="ask_human",
+                                 task_id=tid, human_request_id="hum-q1", clock=self.clock)
+        # approval card at 901; plain report at 902.
+        record_outbound_card(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                             chat_id="111", message_id="901", kind="approval",
+                             task_id=tid, approval_id="apr-x", clock=self.clock)
+        record_outbound_card(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                             chat_id="111", message_id="902", kind="report", task_id=tid, clock=self.clock)
+
+        def inbound(update_id, reply_to):
+            return record_inbound(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                                  update_id=update_id, chat_id="111", message_id=update_id[-3:],
+                                  external_user_id="111",
+                                  raw_source_ref=f"tg://workbot/111/{update_id}",
+                                  reply_to_message_id=reply_to, clock=self.clock)
+
+        # Reply to the ask_human card (second half) → ask_human context.
+        reply_ask = inbound("reply-ask-1", "802")
+        self.assertEqual(reply_ask["reply_context"]["kind"], "ask_human")
+        self.assertEqual(reply_ask["reply_context"]["human_request_id"], "hum-q1")
+        self.assertEqual(reply_ask["reply_context"]["task_id"], tid)
+        # Reply to the approval card → approval context.
+        reply_appr = inbound("reply-appr-1", "901")
+        self.assertEqual(reply_appr["reply_context"]["kind"], "approval")
+        self.assertEqual(reply_appr["reply_context"]["approval_id"], "apr-x")
+        # Reply to the plain report card → report context, task_id still carried.
+        reply_rpt = inbound("reply-rpt-1", "902")
+        self.assertEqual(reply_rpt["reply_context"]["kind"], "report")
+        self.assertEqual(reply_rpt["reply_context"]["task_id"], tid)
+        # A reply pointing at a message the Host never registered (or came from elsewhere) returns None;
+        # the owner then still has to type an id, as before.
+        no_ctx = inbound("reply-none-1", "999")
+        self.assertIsNone(no_ctx["reply_context"])
+        # An inbound with no reply_to is unchanged.
+        plain = inbound("plain-1", None)
+        self.assertIsNone(plain["reply_context"])
+
+    def test_outbound_card_endpoint_rejects_bad_input(self):
+        from workdesk.errors import InvalidOperation
+        with self.assertRaises(InvalidOperation):
+            record_outbound_card(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                                 chat_id="111", message_id="801", kind="nonsense", clock=self.clock)
+        with self.assertRaises(InvalidOperation):
+            record_outbound_card(self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+                                 chat_id="", message_id="801", kind="report", clock=self.clock)
 
     def test_the_assistant_name_is_configuration_not_code(self):
         import os
