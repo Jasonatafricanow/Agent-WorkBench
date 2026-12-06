@@ -256,6 +256,31 @@ def _match_repo_from_job(job, roots):
     return None
 
 
+def _claude_transcript_exists(session_id):
+    return any((Path.home() / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
+
+
+def _claude_session(task_id, cwd):
+    """One Claude conversation per task: a re-wake of the same task (answer, rework, a Run cut short) resumes it,
+    so what the last Run read and planned is still there. Returns the CLI args and the cwd the session lives in."""
+    if not task_id:
+        return [], cwd
+    import uuid
+    path = state_dir() / "claude-sessions.json"
+    try:
+        sessions = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sessions = {}
+    known = sessions.get(task_id) or {}
+    if known.get("session") and _claude_transcript_exists(known["session"]):
+        # --resume finds the transcript through the project folder of its original cwd
+        return ["--resume", known["session"]], known.get("cwd") or cwd
+    session = str(uuid.uuid4())
+    sessions[task_id] = {"session": session, "cwd": cwd, "started_at": _utc_now()}
+    path.write_text(json.dumps(sessions, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ["--session-id", session], cwd
+
+
 def build_command(agent, exe, prompt, config, job, agent_cfg):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     matched_repo = _match_repo_from_job(job, roots) if roots else None
@@ -286,6 +311,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
         # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
         allow = agent_cfg.get("allow") or ["mcp__workbench-dev", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
         cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+        session_args, cwd = _claude_session(job.get("task_id"), cwd)
+        cmd += session_args
         for r in roots[:4]:
             cmd += ["--add-dir", r]
         model = agent_cfg.get("model")

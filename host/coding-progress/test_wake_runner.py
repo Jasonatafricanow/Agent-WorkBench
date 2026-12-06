@@ -115,6 +115,27 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(wrapped[1], str(js_file))
             self.assertEqual(wrapped[-1], "prompt\nline2")
 
+    def test_claude_rewake_of_same_task_resumes_its_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, state, root = Path(tmp) / "home", Path(tmp) / "state", Path(tmp) / "proj"
+            state.mkdir(); root.mkdir()
+            job = {"task_id": "t-1"}
+            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
+                 mock.patch.object(wake_runner.Path, "home", return_value=home):
+                first, cwd1, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job, {})
+                sid = first[first.index("--session-id") + 1]
+                # no transcript yet (the Run died before writing one): start fresh again
+                again, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job, {})
+                self.assertIn("--session-id", again)
+                sid = again[again.index("--session-id") + 1]
+                (home / ".claude/projects/C--proj").mkdir(parents=True)
+                (home / f".claude/projects/C--proj/{sid}.jsonl").write_text("{}", encoding="utf-8")
+                resumed, cwd2, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job, {})
+                other, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, {"task_id": "t-2"}, {})
+            self.assertEqual(resumed[resumed.index("--resume") + 1], sid)
+            self.assertEqual(cwd2, cwd1)
+            self.assertNotIn("--resume", other)
+
     def test_execute_assignment_fallback_passes_failed_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
