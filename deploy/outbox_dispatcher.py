@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Drain WorkBench delivery_outbox via /v1/delivery/claim -> Telegram Bot API -> /v1/delivery/settle."""
-import fcntl
 import json
 import os
 import sqlite3
@@ -8,6 +7,11 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - only used by Linux cron; tests import helpers
+    fcntl = None  # type: ignore[assignment]
 
 WB_URL = os.environ.get("WORKBENCH_URL", "http://127.0.0.1:8790").rstrip("/")
 WB_ENV = Path(os.environ.get("WORKBENCH_ENV_FILE", "/vol1/1000/personal-apps/workbench/workbench.env"))
@@ -58,28 +62,59 @@ def tg_identity(principal_id: str) -> tuple[str, str] | None:
         con.close()
 
 
+TG_CHUNK = 3900  # leave headroom under Telegram's 4096-char hard limit for headers
+
+
+def _split_for_telegram(text: str) -> list[str]:
+    """Split a long notice into Telegram-sized chunks on paragraph then line boundaries,
+    so the owner reads the whole thing instead of a silent truncation mid-sentence."""
+    if len(text) <= TG_CHUNK:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > TG_CHUNK:
+        window = remaining[:TG_CHUNK]
+        cut = window.rfind("\n\n")
+        if cut < TG_CHUNK // 2:
+            cut = window.rfind("\n")
+        if cut < TG_CHUNK // 2:
+            cut = TG_CHUNK
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 def tg_send(bot_token: str, chat_id: str, text: str) -> str:
     handlers = [urllib.request.ProxyHandler({"https": PROXY, "http": PROXY})] if PROXY else [urllib.request.ProxyHandler({})]
     opener = urllib.request.build_opener(*handlers)
-    body = json.dumps({"chat_id": chat_id, "text": text[:4000]}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{bot_token}/sendMessage",
-        data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    with opener.open(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        if not data.get("ok"):
-            raise RuntimeError("telegram api returned ok=false")
-        return str(data["result"]["message_id"])
+    parts = _split_for_telegram(text)
+    first_message_id = ""
+    for idx, part in enumerate(parts):
+        prefix = f"({idx + 1}/{len(parts)}) " if len(parts) > 1 else ""
+        body = json.dumps({"chat_id": chat_id, "text": prefix + part}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError("telegram api returned ok=false")
+            if not first_message_id:
+                first_message_id = str(data["result"]["message_id"])
+    return first_message_id
 
 
 def main() -> int:
     lock = open(LOCK_FILE, "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return 0
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
     wb_env = read_env(WB_ENV)
     tg_env = read_env(TG_ENV)
     wb_token = os.environ.get("WORKBENCH_HOST_TOKEN") or wb_env.get("WORKBENCH_HOST_TOKEN")

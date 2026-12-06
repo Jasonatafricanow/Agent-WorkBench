@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -73,6 +74,15 @@ REQUESTER_OPS = frozenset({"create_task", "append_progress", "request_human_acti
 # overwrite task fields, so the caller need not hold the latest version.
 NO_VERSION_CHECK = frozenset({"set_focus", "link_inbox", "respond_human_action"})
 MAX_TEXT = 4000
+
+_VERSION_SUFFIX_RE = re.compile(r"(?:\s*\(v\d+\))+\s*$")
+
+
+def _strip_version_suffix(title: str) -> str:
+    """Remove trailing `(vN)` markers an agent copied back from a prior deliverable title.
+    The system appends its own `(v{revision})` in the owner notice, so repeating it in
+    the stored title produces the `… (v3) (v3)` the owner saw on Telegram."""
+    return _VERSION_SUFFIX_RE.sub("", title).rstrip()
 
 
 def _delay_problem(op: dict) -> str:
@@ -1574,7 +1584,7 @@ class _Batch:
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         msg = f"💬 {who_name} 需要你答复（回复后自动唤醒继续）\n任务：{task['title']}\n问题：{question}"
         if details:
-            msg += f"\n详情：{details[:400]}"
+            msg += f"\n详情：{details}"
         if assignee == self.owner_id:
             msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg)
@@ -1668,7 +1678,7 @@ class _Batch:
         if self._is_standing_card(job["task_id"]):
             raise InvalidOperation("cannot submit_deliverable on a standing progress card")
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
-        title = _text(op.get("title"), "title", required=True)[:200]
+        title = _strip_version_suffix(_text(op.get("title"), "title", required=True))[:200]
         artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]
         summary = _text(op.get("summary"), "summary")
         did = (op.get("deliverable_id") or "").strip() or None
@@ -1702,7 +1712,7 @@ class _Batch:
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
         if summary:
-            msg += f"\n说明：{summary[:240]}"
+            msg += f"\n说明：{summary}"
         self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}", kind="deliverable_submitted")
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "status": "SUBMITTED", "revision": revision, "event_id": ev_id,

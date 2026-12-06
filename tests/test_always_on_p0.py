@@ -597,6 +597,70 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertEqual(resumed2[0]["resume_context"]["latest_human_response"]["response"]["reply"],
                          "同意，先停写30秒并备份")
 
+    def test_notices_keep_full_text_and_single_version_marker(self):
+        """ask_human/submit_deliverable Telegram notices must carry the whole text
+        the agent wrote, and a title already ending in "(vN)" must not double up
+        when the system appends its own revision marker."""
+        tid_ask, aid_ask = self._assign_task_to_agy("显示交互改进-ask")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "ntxt-c1", "assignment_id": aid_ask})
+
+        long_details = "细节段落-" + "字" * 600  # well past the old 400-char cap
+        _, ask = self._exec(self.tok_agy, "ask_human", {
+            "idempotency_key": "ntxt-ask-1",
+            "assignment_id": aid_ask,
+            "question": "继续方向 A 还是方向 B？",
+            "details": long_details,
+        })
+        hum_id = ask["result"]["human_action_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            payload = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"human:{hum_id}",)).fetchone()[0])
+        self.assertIn(long_details, payload["text"])
+
+        tid_dlv, aid_dlv = self._assign_task_to_agy("显示交互改进-dlv")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "ntxt-c2", "assignment_id": aid_dlv})
+        long_summary = "交付说明-" + "字" * 500  # well past the old 240-char cap
+        # The agent copied back the prior title with a "(v2)" marker already glued on.
+        _, dlv = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "ntxt-dlv-1",
+            "assignment_id": aid_dlv,
+            "title": "工作台显示整改 (v2)",
+            "artifact_ref": "repo@abc123",
+            "summary": long_summary,
+        })
+        did = dlv["result"]["deliverable_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            dlv_payload = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"dlv-sub:{did}:v1",)).fetchone()[0])
+            stored_title = c.execute(
+                "SELECT title FROM deliverables WHERE id=?", (did,)).fetchone()[0]
+        self.assertEqual(stored_title, "工作台显示整改")
+        self.assertIn("工作台显示整改 (v1)", dlv_payload["text"])
+        self.assertNotIn("(v2) (v", dlv_payload["text"])
+        self.assertIn(long_summary, dlv_payload["text"])
+
+
+class OutboxDispatcherChunkTests(unittest.TestCase):
+    """The dispatcher must split oversized Telegram sends, not truncate silently."""
+
+    def test_split_under_limit_single_chunk(self):
+        from deploy.outbox_dispatcher import _split_for_telegram
+        self.assertEqual(_split_for_telegram("hello"), ["hello"])
+
+    def test_split_long_breaks_on_paragraph(self):
+        from deploy.outbox_dispatcher import _split_for_telegram, TG_CHUNK
+        part_a = "A" * (TG_CHUNK - 100)
+        part_b = "B" * 500
+        text = part_a + "\n\n" + part_b
+        chunks = _split_for_telegram(text)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(chunks[0].startswith("A"))
+        self.assertTrue(chunks[1].startswith("B"))
+        self.assertEqual("".join(c.replace("\n", "") for c in chunks).count("A"), TG_CHUNK - 100)
+        self.assertEqual(chunks[1].count("B"), 500)
+
 
 if __name__ == "__main__":
     unittest.main()
