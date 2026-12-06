@@ -78,6 +78,20 @@ class AttachmentNormalizationTests(unittest.TestCase):
     def test_http_artifact_ref_is_not_an_attachment(self):
         self.assertEqual(_normalize_attachments(None, artifact_ref="https://example.com/x.png"), [])
 
+    def test_inline_bytes_b64_passes_through_without_a_path(self):
+        got = _normalize_attachments([{"kind": "photo", "bytes_b64": "ZmFrZQ==", "name": "work.png"}])
+        self.assertEqual(got, [{"kind": "photo", "bytes_b64": "ZmFrZQ==", "name": "work.png"}])
+
+    def test_inline_bytes_name_suffix_infers_kind_when_unset(self):
+        got = _normalize_attachments([{"bytes_b64": "ZmFrZQ==", "name": "x.pdf"}])
+        self.assertEqual(got[0]["kind"], "document")
+
+    def test_oversize_inline_bytes_is_dropped_not_truncated(self):
+        # A screenshot bigger than the per-item cap is dropped rather than silently truncated;
+        # the dispatcher would then fall back to a plain-text notice.
+        huge = "A" * 500_000
+        self.assertEqual(_normalize_attachments([{"kind": "photo", "bytes_b64": huge}]), [])
+
 
 class PublicPagesCarryMastheadTests(Fixture):
     def test_four_pages_all_render_the_shared_sheet(self):

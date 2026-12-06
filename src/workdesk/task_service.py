@@ -166,40 +166,61 @@ _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
 def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[dict]:
-    """Accept op.get('attachments') and return a list of {'kind','path','name'} dicts.
-    Each entry's kind is 'photo' for images (sendPhoto) or 'document' otherwise (sendDocument).
-    If the executor passed no attachments but artifact_ref looks like a local image path, lift it in
-    (so a screenshot submitted as a deliverable rides along without extra plumbing). The dispatcher
-    decides what to actually send on the carrier host; this just records intent."""
+    """Accept op.get('attachments') and return a list of send-intent dicts the dispatcher can act on.
+    Each entry carries `kind` ('photo' for sendPhoto, 'document' for sendDocument) and either:
+      - `path`: an absolute path the dispatcher host can read (the common case), OR
+      - `bytes_b64`: standard base64 the dispatcher decodes to a temp file (lets an executor on
+        another machine ship a screenshot through without a shared filesystem).
+    Also lifts a local image artifact_ref as an attachment when none were given, so a submitted
+    screenshot rides along without extra plumbing. Total payload is capped; oversized inline
+    bytes are dropped so the dispatcher never sees a bare path (the owner's 2026-12-06 rule)."""
     out: list[dict] = []
-    if isinstance(raw, list):
-        for item in raw[:5]:  # Telegram caps 10 per media group; keep it small to avoid chatter
-            if isinstance(item, str):
-                path = item.strip()
-                if not path:
-                    continue
+    MAX_B64_PER_ITEM = 350_000  # ~260 KB decoded; within Telegram photo/document limits with headroom
+    MAX_ITEMS = 8  # Telegram media group caps at 10; we also leave room for the caption message
+
+    def _add(item: Any) -> None:
+        if isinstance(item, str):
+            path = item.strip()
+            if not path:
+                return
+            kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
+            out.append({"kind": kind, "path": path[:400]})
+            return
+        if not isinstance(item, dict):
+            return
+        kind = str(item.get("kind") or "").strip().lower()
+        name = str(item["name"])[:120] if item.get("name") else ""
+        if item.get("bytes_b64"):
+            data = str(item["bytes_b64"])
+            if len(data) > MAX_B64_PER_ITEM:
+                return
+            if kind not in ("photo", "document"):
+                kind = "photo" if name.lower().endswith(_IMAGE_SUFFIXES) else "document"
+            entry = {"kind": kind, "bytes_b64": data}
+            if name:
+                entry["name"] = name
+            out.append(entry)
+            return
+        if item.get("path"):
+            path = str(item["path"])[:400]
+            if kind not in ("photo", "document"):
                 kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
-                out.append({"kind": kind, "path": path[:400]})
-            elif isinstance(item, dict) and item.get("path"):
-                path = str(item["path"])[:400]
-                kind = str(item.get("kind") or "").strip().lower()
-                if kind not in ("photo", "document"):
-                    kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
-                entry = {"kind": kind, "path": path}
-                if item.get("name"):
-                    entry["name"] = str(item["name"])[:120]
-                out.append(entry)
+            entry = {"kind": kind, "path": path}
+            if name:
+                entry["name"] = name
+            out.append(entry)
+
+    if isinstance(raw, list):
+        for item in raw[:MAX_ITEMS]:
+            _add(item)
     elif isinstance(raw, str) and raw.strip():
-        path = raw.strip()[:400]
-        kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
-        out.append({"kind": kind, "path": path})
+        _add(raw)
     if not out and artifact_ref:
         ref = artifact_ref.strip()
         if ref and not ref.startswith(("http://", "https://", "git://")):
-            low = ref.lower()
-            if low.endswith(_IMAGE_SUFFIXES):
+            if ref.lower().endswith(_IMAGE_SUFFIXES):
                 out.append({"kind": "photo", "path": ref[:400]})
-    return out
+    return out[:MAX_ITEMS]
 
 
 def _payload_hash(actor: ActorContext, operations: list[dict]) -> str:

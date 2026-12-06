@@ -758,7 +758,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                   **{k: body[k] for k in ("assignment_id", "question", "title", "details",
                                                           "request_kind", "target", "urgency", "due_at",
                                                           "next_action", "completed_steps", "unverified",
-                                                          "blockers", "artifact_refs", "repo_ref") if k in body}}
+                                                          "blockers", "artifact_refs", "repo_ref",
+                                                          "attachments") if k in body}}
                         elif action == "request_approval":
                             op = {"op": "executor_request_approval", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "summary", "tool_name", "action_details",
@@ -767,7 +768,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "submit_deliverable":
                             op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
-                                                          "deliverable_id") if k in body}}
+                                                          "deliverable_id", "attachments") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})
