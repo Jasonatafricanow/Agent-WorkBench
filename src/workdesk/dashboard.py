@@ -48,6 +48,7 @@ ul{list-style:none;margin:0;padding:0}li{padding:6px 0;border-top:1px solid var(
 form.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px}form.filters select,form.filters button{font:inherit;font-size:13px;padding:3px 6px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px}
 .bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-top:1px solid var(--line);text-align:left}th{color:var(--muted);font-weight:600;font-size:12px}
+table.proj-tbl th:not(:first-child),table.proj-tbl td:not(:first-child){white-space:nowrap}
 .num{font-family:var(--pb-mono);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
 .lines{display:grid;gap:12px}.line h2{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;color:var(--ink);font-size:16px;margin:0 0 2px}
 .line .tag{font-weight:400}.line ol{list-style:none;margin:8px 0 0;padding:0 0 0 14px;border-left:2px solid var(--line)}
@@ -58,16 +59,14 @@ main.wide{max-width:1360px}
 .rail{border-right:1px solid var(--line);padding:0 0 12px;max-height:calc(100vh - 190px);overflow:auto;min-width:0;word-break:keep-all}
 .rail h4{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
 .rail h4.bad{color:var(--pb-bad)}.rail h4 .n{font-family:var(--pb-mono);font-weight:400}
-.rail details.grp{margin:4px 0}
-.rail details.grp>summary{display:flex;justify-content:space-between;align-items:center;cursor:pointer;list-style:none;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px;padding:2px 0}
+.rail details.grp{display:block;margin:4px 0}
+.rail details.grp>summary{display:flex;align-items:center;gap:4px;cursor:pointer;list-style:none;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px;padding:2px 0}
 .rail details.grp>summary::-webkit-details-marker{display:none}
-.rail details.grp>summary::before{content:"▸";display:inline-block;transition:transform .15s;margin-right:4px;color:var(--muted)}
+.rail details.grp>summary::before{content:"▸";display:inline-block;transition:transform .15s;color:var(--muted)}
 .rail details.grp[open]>summary::before{transform:rotate(90deg)}
 .rail details.grp>summary.bad{color:var(--pb-bad)}
-.rail details.grp>summary .n{font-family:var(--pb-mono);font-weight:400;font-size:11px}
+.rail details.grp>summary .n{margin-left:auto;font-family:var(--pb-mono);font-weight:400;font-size:11px}
 .rail details.grp .scroll{max-height:min(44vh,480px);overflow:auto}
-.rail .grp{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:14px 16px 4px}
-.rail .grp span{font-family:var(--pb-mono);font-weight:400}
 .rail details.fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:14px 16px 4px}
 .rail a.it{display:block;padding:7px 16px 7px 13px;border:0;border-left:3px solid transparent;color:inherit}
 .rail a.it:hover{background:var(--pb-hover)}
@@ -171,7 +170,7 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .wd-summary .wd-stat .wd-s{font-size:12.5px;color:var(--muted);margin-top:4px}
 .wd-summary .wd-stat.warn .wd-n{color:var(--pb-warn)}
 .wd-summary .wd-stat.alert .wd-n{color:var(--pb-mark)}
-@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:900px){.wd-summary{grid-template-columns:repeat(2,1fr)}.wd-summary .wd-stat:last-child:nth-child(odd){grid-column:1 / -1}}
 /* Focus trio: inline rows (direction C), not cards */
 .wd-focus{display:flex;flex-direction:column;gap:12px;margin:0 0 32px}
 .wd-focus-row{display:grid;grid-template-columns:72px 1fr auto;gap:18px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--pb-line)}
@@ -1688,7 +1687,7 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
             f"<td>{e(names.get(t.get('executor_id'), t.get('executor_id') or ''))}</td>"
             f"<td class=num>{e(t.get('official_due_local') or _local(t['official_due_at'], tz, '%m-%d'))}</td></tr>"
             for t in p["tasks"])
-        table = (f"<table><tr><th>任务</th><th>状态</th><th>执行人</th><th class=num>官方期限</th></tr>{rows}</table>"
+        table = (f"<table class=proj-tbl><tr><th>任务</th><th>状态</th><th>执行人</th><th class=num>官方期限</th></tr>{rows}</table>"
                  if rows else '<p class="empty">没有任务</p>')
         blocked = f" · <span class=warn>阻塞 {p['blocked']}</span>" if p["blocked"] else ""
         goal = f"<div class=meta>目标：{e(p['goal'])}</div>" if p.get("goal") else ""
