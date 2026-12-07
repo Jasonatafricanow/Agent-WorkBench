@@ -61,3 +61,25 @@ class HandInReportTests(unittest.TestCase):
                     handin=parse_handin(body))
         day = task_lines([item], "2026-12-05T00:00:00Z")[0]["days"][0]
         self.assertEqual(day["handin"]["done"], "7 个用例通过")
+
+    def test_handin_supports_ui_label_aliases_and_client_names_strip_fingerprints(self):
+        from workdesk.dashboard import _clean_display_name, _story_names
+        from workdesk.views import parse_handin
+
+        body = "做了什么：修复前端\n遇到问题：窄屏表格挤压\n结果：全部测试通过\n下一步：提交代码"
+        self.assertEqual(parse_handin(body), {
+            "did": "修复前端", "trouble": "窄屏表格挤压", "done": "全部测试通过", "next": "提交代码",
+        })
+        names = {
+            "p1": "Claude Code · 杭州主力台式机 [b9a11526]",
+            "p2": "Antigravity (agy) · JSCSR [18ea8f13]",
+            "p3": "Claude Code · Mac Studio Home [deadbeef]",
+            "owner": "主人",
+        }
+        short = _story_names(names, "owner")
+        self.assertEqual(short["p1"], "杭州主力台式机 的 Claude Code")
+        self.assertEqual(short["p2"], "JSCSR 的 agy")
+        self.assertEqual(short["p3"], "Mac Studio Home 的 Claude Code")
+        self.assertEqual(short["owner"], "你")
+        self.assertEqual(_clean_display_name("Claude Code · 杭州主力台式机 [b9a11526]"), "杭州主力台式机 的 Claude Code")
+        self.assertNotIn("b9a11526", _clean_display_name("Claude Code · 杭州主力台式机 [b9a11526]"))

@@ -19,6 +19,7 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from .errors import InvalidOperation
+from .panel_base import url_for
 from .task_service import DELAY_KINDS, TRANSITIONS
 
 STATE_LABELS = {"INBOX": "收件箱", "READY": "待开工", "DOING": "进行中", "WAITING": "等待", "BLOCKED": "阻塞",
@@ -65,15 +66,21 @@ def _utc_to_input(value: str | None, tz: ZoneInfo) -> str:
 FORM_CSS = """
 .owner{border-color:var(--accent)}.owner h2{color:var(--accent)}
 .owner form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}
-.owner input,.owner select,.owner textarea,.owner button{font:inherit;font-size:14px;padding:6px 8px;min-height:36px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px}
+.owner input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]),.owner select,.owner textarea,.owner button{font:inherit;font-size:14px;padding:6px 8px;min-height:36px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px}
+.owner input[type=checkbox],.owner input[type=radio]{width:auto;min-height:auto;padding:0;margin:0 4px 0 0;vertical-align:middle}
+.owner input[type=file]{max-width:100%;min-height:auto;padding:4px 6px;font-size:13px}
 .owner input[type=text],.owner textarea{flex:1 1 220px;min-width:0}.owner button{cursor:pointer}.owner button.primary{background:var(--accent);color:var(--pb-accent-ink);border-color:var(--accent)}
 .owner button.danger{color:var(--warn);border-color:var(--warn)}.owner .row{display:flex;flex-wrap:wrap;gap:6px}
 form.inline-act{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0 0}
-form.inline-act input{font:inherit;font-size:13px;padding:3px 8px;min-height:28px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:5px;flex:1 1 160px;min-width:0}
+form.inline-act input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]){font:inherit;font-size:13px;padding:3px 8px;min-height:28px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:5px;flex:1 1 160px;min-width:0}
 form.inline-act select{font:inherit;font-size:12px;padding:3px 6px;min-height:28px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:5px}
 form.inline-act button{font:inherit;font-size:12px;padding:3px 10px;min-height:28px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:5px;cursor:pointer}
 form.inline-act button.primary{background:var(--accent);color:var(--pb-accent-ink);border-color:var(--accent)}
 form.inline-act button.danger{color:var(--warn);border-color:var(--warn)}
+details.inline-confirm{display:inline-block;margin:4px 0 0}
+details.inline-confirm>summary{cursor:pointer;font-size:12px;color:var(--warn);padding:3px 9px;border:1px solid var(--line);border-radius:5px;list-style:none;display:inline-block}
+details.inline-confirm>summary::-webkit-details-marker{display:none}
+details.inline-confirm[open]>summary{margin-bottom:4px;border-color:var(--warn)}
 .owner details.edit{margin-top:8px}
 .notice{padding:8px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--line)}.notice.bad{color:var(--warn);border-color:var(--warn)}.notice.good{color:var(--ok);border-color:var(--ok)}
 """
@@ -87,11 +94,11 @@ def assignable(conn, workspace_id: str) -> list[tuple[str, str]]:
            ORDER BY p.display_name""", (workspace_id,))]
 
 
-def _who_input(people, recent, placeholder: str) -> str:
+def _who_input(people, recent, placeholder: str, *, list_id: str = "wb-holders") -> str:
     names = list(dict.fromkeys([n for _, n in people] + list(recent)))
     options = "".join(f"<option value='{e(n)}'>" for n in names)
-    return (f"<input type=text name=holder list=wb-holders maxlength=80 placeholder='{e(placeholder)}' aria-label='谁来做'>"
-            f"<datalist id=wb-holders>{options}</datalist>")
+    return (f"<input type=text name=holder list={e(list_id)} maxlength=80 placeholder='{e(placeholder)}' aria-label='谁来做'>"
+            f"<datalist id={e(list_id)}>{options}</datalist>")
 
 
 def _executor_select(executors, heartbeats: dict | None = None) -> str:
@@ -127,10 +134,14 @@ def _delay_options() -> str:
     return "".join(f"<option value={k}>{DELAY_LABELS[k]}</option>" for k in sorted(DELAY_KINDS))
 
 
+def _ops_action() -> str:
+    return e(url_for("/owner/ops"))
+
+
 def event_redact_form(csrf: str, event_id: str, task_id: str, back: str = "/") -> str:
     """One-line redact: a reason is required so the audit entry explains why. The original row is
     kept, just marked redacted; progress events also trigger a recompute of done_summary."""
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='redact_event', event_id=event_id, task_id=task_id)}"
             "<input type=text name=reason placeholder='删除理由（必填，便于日后回溯）' required maxlength=400>"
             "<button class=danger>删除这条</button></form>")
@@ -140,7 +151,7 @@ def event_revise_form(csrf: str, event_id: str, task_id: str, current_text: str,
     """Rewrite a progress note. The original payload is saved into revised_from_json so the
     history page can still show "edited from …"."""
     return (f"<details class=edit style='margin-top:4px'><summary>编辑这条进展</summary>"
-            f"<form method=post action=/owner/ops class=inline-act>"
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='revise_event', event_id=event_id, task_id=task_id)}"
             f"<textarea name=text rows=3 required maxlength=4000 placeholder='改后的进展'>{e(current_text)}</textarea>"
             "<input type=text name=reason placeholder='修改原因（必填）' required maxlength=400>"
@@ -149,13 +160,13 @@ def event_revise_form(csrf: str, event_id: str, task_id: str, current_text: str,
 
 def merge_duplicate_progress_form(csrf: str, task_id: str, back: str = "/") -> str:
     """Scan this task's progress events and redact consecutive duplicates in one click."""
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='merge_duplicate_progress', task_id=task_id)}"
             "<button>合并连续重复的进展</button></form>")
 
 
 def today_focus_button(csrf: str, task_id: str, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='focus', slot='NOW', task_id=task_id)}"
             "<button>设为 NOW</button></form>")
 
@@ -165,13 +176,13 @@ def demote_doing_button(csrf: str, task_id: str, version: int, stagnant_days: in
     """One click to move a stale DOING task back to READY; the reason names the stagnation so the
     history explains why it slid, and the regular transition path records the state change."""
     reason = f"已停滞 {stagnant_days} 天，主人确认归位到待开工，等主动挑选"
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='READY', reason=reason)}"
             "<button class=primary>同意归位待开工</button></form>")
 
 
 def approval_buttons(csrf: str, approval_id: str, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='approval', approval_id=approval_id)}"
             "<button class=primary name=approve value=1>批准</button>"
             "<button class=danger name=approve value=0>拒绝</button></form>")
@@ -179,14 +190,14 @@ def approval_buttons(csrf: str, approval_id: str, back: str = "/") -> str:
 
 def adopt_soft_due_button(csrf: str, task_id: str, version: int, soft_due_local: str,
                           target_date: str, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='adopt_soft_due', task_id=task_id, version=version, soft_due=soft_due_local, target_date=target_date)}"
             f"<button class=primary>采纳：改为 {e(target_date)}</button></form>")
 
 
 def human_action_form(csrf: str, request_id: str, back: str = "/", *, can_apply: bool = False,
                       task_version: int | None = None, needs_delay_kind: bool = False) -> str:
-    base_form = (f"<form method=post action=/owner/ops class=inline-act>"
+    base_form = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                  f"{_hidden(csrf, back, action='human_reply', human_action_id=request_id)}"
                  "<input type=text name=reply placeholder='答复说明（可选）' maxlength=400>"
                  "<button class=primary name=status value=completed>确认处理</button>"
@@ -195,7 +206,7 @@ def human_action_form(csrf: str, request_id: str, back: str = "/", *, can_apply:
         return base_form
     ver_field = {"version": task_version} if task_version is not None else {}
     delay = f"<select name=delay_kind aria-label='延期原因'>{_delay_options()}</select>" if needs_delay_kind else ""
-    apply_form = (f"<form method=post action=/owner/ops class=inline-act>"
+    apply_form = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                   f"{_hidden(csrf, back, action='human_apply', human_action_id=request_id, **ver_field)}"
                   f"{delay}<button class=primary>同意并应用修改</button></form>")
     return apply_form + base_form
@@ -203,13 +214,14 @@ def human_action_form(csrf: str, request_id: str, back: str = "/", *, can_apply:
 
 def retract_source_button(csrf: str, inbox_id: str, back: str = "/") -> str:
     """Telegram tells a bot nothing when a message is deleted in an ordinary chat, so the owner marks it here."""
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<details class=inline-confirm><summary>这条消息作废</summary>"
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='retract_source', inbox_id=inbox_id)}"
-            "<button class=danger>这条消息作废</button></form>")
+            "<button class=danger>确认作废这条消息</button></form></details>")
 
 
 def commitment_buttons(csrf: str, commitment_id: str, task_id: str, version: int, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='commitment_status', commitment_id=commitment_id, task_id=task_id, version=version)}"
             "<button class=primary name=status value=kept>已履约</button>"
             "<button class=danger name=status value=broken>未履约</button>"
@@ -217,14 +229,14 @@ def commitment_buttons(csrf: str, commitment_id: str, task_id: str, version: int
 
 
 def cancel_reminder_button(csrf: str, reminder_id: str, task_id: str, version: int, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='cancel_reminder', reminder_id=reminder_id, task_id=task_id, version=version)}"
             "<button>取消提醒</button></form>")
 
 
 def resolve_dep_button(csrf: str, dependency_id: str, task_id: str, version: int,
                        *, auto_ready: bool = False, back: str = "/") -> str:
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='resolve_dep', dependency_id=dependency_id, task_id=task_id, version=version, auto_ready=('1' if auto_ready else '0'))}"
             "<input type=text name=reason placeholder='解决说明（可选）' maxlength=400>"
             "<button class=primary>已解决</button></form>")
@@ -232,13 +244,13 @@ def resolve_dep_button(csrf: str, dependency_id: str, task_id: str, version: int
 
 def reconcile_unknown_form(csrf: str, item: dict, back: str = "/") -> str:
     if item.get("kind") == "delivery":
-        return (f"<form method=post action=/owner/ops class=inline-act>"
+        return (f"<form method=post action='{_ops_action()}' class=inline-act>"
                 f"{_hidden(csrf, back, action='reconcile_delivery', delivery_id=item['id'])}"
                 "<input type=text name=receipt placeholder='回执编号（确认已发时必填）' maxlength=120>"
                 "<button class=primary name=status value=sent>核实已发出</button>"
                 "<button class=danger name=status value=failed>标记未发失败</button></form>")
     rewake = ("<button name=status value=rewake>🔄 重新唤醒 Agent</button>" if item.get("task_id") else "")
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='reconcile_wake', event_id=item['id'])}"
             "<button class=primary name=status value=completed>核实已完成</button>"
             f"{rewake}"
@@ -292,7 +304,7 @@ def schedule_toggle_button(csrf: str, schedule_id: str, active_now: bool, back: 
     label = "停用" if active_now else "恢复启用"
     target = "0" if active_now else "1"
     cls = "danger" if active_now else "primary"
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='toggle_schedule', schedule_id=schedule_id, active=target)}"
             f"<button class={cls}>{label}</button></form>")
 
@@ -310,7 +322,7 @@ def watch_create_form(csrf: str, tasks: list[tuple[str, str]], back: str = "/sch
 
 def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: int | None, back: str = "/schedules") -> str:
     extra = {"task_id": task_id, **({"version": version} if version is not None else {})} if task_id else {}
-    return (f"<form method=post action=/owner/ops class=inline-act>"
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='cancel_watch', watch_id=watch_id, **extra)}"
             "<button>停止监控</button></form>")
 
@@ -319,10 +331,10 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
                             *, task_state: str = "") -> str:
     done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
                 if task_state != "DONE" else "")
-    accept_only = (f"<form method=post action=/owner/ops class=inline-act>"
+    accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                    f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
                    f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
-    rework = (f"<form method=post action=/owner/ops class=inline-act>"
+    rework = (f"<form method=post action='{_ops_action()}' class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
               "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
               "<button class=danger>退回返工</button></form>")
@@ -330,11 +342,11 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
 
 
 def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/", *, task_state: str = "") -> str:
-    done_btn = (f"<form method=post action=/owner/ops class=inline-act>"
+    done_btn = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                 f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='DONE', reason='主人验收完成')}"
                 "<button class=primary>✅ 验收完结 (DONE)</button></form>") if task_state != "DONE" else ""
     btn_label = "🔄 重新打开并退回返工 / 唤醒 Agent" if task_state == "DONE" else "🔄 退回返工 / 唤醒 Agent"
-    rework_btn = (f"<form method=post action=/owner/ops class=inline-act>"
+    rework_btn = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                   f"{_hidden(csrf, back, action='rework_task', task_id=task_id, version=version)}"
                   "<input type=text name=feedback placeholder='退回返工或追加指令（自动唤醒执行 Agent）' required maxlength=800>"
                   f"<button class=danger>{btn_label}</button></form>")
@@ -345,12 +357,12 @@ def quick_add_form(csrf: str, back: str = "/", people: list[tuple[str, str]] = (
                    projects: list[tuple[str, str]] = (), executors=(), heartbeats: dict | None = None) -> str:
     """The work page's one-line add: a title and who does it; the rest folds away. Handing it to someone works like
     sending a mail: the task stays on the owner's board in WAITING until that person answers."""
-    assign = _who_input(people, recent, "交给谁（可空）")
+    assign = _who_input(people, recent, "交给谁（可空）", list_id="wb-holders-quick")
     priorities = "".join(f"<option value={p}{' selected' if p == 2 else ''}>优先级 {p}</option>" for p in range(5))
     ask = "<input type=text name=ask placeholder='交给别人/Agent 时：具体要求' maxlength=400>"
     proj = _project_select(projects) if projects else ""
     return (
-        f"<div class=quick><form method=post action=/owner/ops>{_hidden(csrf, back, action='create')}"
+        f"<div class=quick><form method=post action='{_ops_action()}'>{_hidden(csrf, back, action='create')}"
         "<input type=text name=title placeholder='新建或指派：要做什么' required maxlength=200 aria-label='要做什么'>"
         f"{assign}{_executor_select(executors, heartbeats=heartbeats)}<button class=primary>记下</button>"
         "<details><summary>更多：目标、下一步、截止、项目、状态、焦点</summary><div class=more>"
@@ -367,7 +379,7 @@ def quick_add_form(csrf: str, back: str = "/", people: list[tuple[str, str]] = (
 
 
 def _post(csrf: str, back: str, inner: str, **fields) -> str:
-    return f"<form method=post action=/owner/ops>{_hidden(csrf, back, **fields)}{inner}</form>"
+    return f"<form method=post action='{_ops_action()}'>{_hidden(csrf, back, **fields)}{inner}</form>"
 
 
 def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> str:
@@ -429,7 +441,7 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
     responsibility = task.get("responsibility") or {}
     from_agent = responsibility.get("status") in ("active", "paused") and responsibility.get("current_executor_id") in dict(task.get("executors", ()))
     hand = _post(csrf, back,
-                 _who_input(task.get("people", ()), task.get("recent", ()), "交给谁") +
+                 _who_input(task.get("people", ()), task.get("recent", ()), "交给谁", list_id="wb-holders-hand") +
                  _executor_select(task.get("executors", ()), heartbeats=task.get("heartbeats")) +
                  "<input type=text name=ask placeholder='要对方做什么（可空）' maxlength=400>"
                  f"<button class=primary>{'改交给他' if holder else '交给他'}</button>",

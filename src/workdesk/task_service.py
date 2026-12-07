@@ -1661,6 +1661,7 @@ class _Batch:
             "source_ref": job["id"],
         }, evidence)
         dep_id = dep_res["dependency_id"]
+        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         req_id = self.s._new_id("hum")
         req_payload = {
             "kind": "agent_question",
@@ -1669,6 +1670,8 @@ class _Batch:
             "resume_assignment_id": job["id"],
             "resume_executor_id": self.actor.principal_id,
         }
+        if attachments:
+            req_payload["attachments"] = attachments
         self.c.execute(
             """INSERT INTO human_action_requests(id,workspace_id,task_id,requested_by_principal_id,
                  assignee_principal_id,request_kind,title,request_json,due_at,urgency,created_at,updated_at)
@@ -1682,7 +1685,6 @@ class _Batch:
             msg += f"\n详情：{details}"
         if assignee == self.owner_id:
             msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
-        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg,
                       attachments=attachments, assignment_id=job["id"])
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
@@ -1802,16 +1804,19 @@ class _Batch:
                      submit_receipt_ref,submitted_at,created_at,updated_at)
                    VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?)""",
                 (did, self.ws, task["id"], title, artifact_ref, job["id"], self.now, self.now, self.now))
+        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
+        ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
+                    "revision": revision, "status": "SUBMITTED"}
+        if attachments:
+            ev_after["attachments"] = attachments
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
-                           evidence, after={"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
-                                            "revision": revision, "status": "SUBMITTED"})
+                           evidence, after=ev_after)
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
         if summary:
             msg += f"\n说明：{summary}"
-        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
                                    kind="deliverable_submitted", attachments=attachments,
                                    extra={"assignment_id": job["id"], "deliverable_id": did})

@@ -32,6 +32,7 @@ from .insights import schedule_load, stagnation
 from . import views
 from . import executors
 from .outboxes import DeliveryOutbox, MemoryPointerQueue
+from .panel_base import base_path, url_for
 from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
 from .storage import utc_now
@@ -481,6 +482,18 @@ def _sanitize_executor_attachments(raw: Any) -> list[dict]:
     return out
 
 
+def _strip_base(raw_path: str) -> tuple[str, str]:
+    """Strip WORKBENCH_BASE_PATH prefix if present; returns (internal_route, query)."""
+    route, _, query = raw_path.partition("?")
+    bp = base_path()
+    if bp:
+        if route == bp:
+            route = "/"
+        elif route.startswith(bp + "/"):
+            route = route[len(bp):]
+    return route, query
+
+
 def make_handler(app: WorkbenchApp, *, host_api: bool = True):
     """host_api=False: the LAN listener — read-only dashboard pages and /status/v1 by default
     (POST returns 405 unless WORKBENCH_LAN_ALLOW_FORMS=1 explicitly enables /owner/ops & /requester/ops).
@@ -510,11 +523,11 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path.split("?")[0] == "/healthz":
+            route, query = _strip_base(self.path)
+            if route == "/healthz":
                 return self._send(200, {"ok": True})
-            if self.path.split("?")[0] == "/status/v1":
+            if route == "/status/v1":
                 return _status_reply(self, app)
-            route, _, query = self.path.partition("?")
             if route not in ("/", "/dashboard", *pages) and not route.startswith("/task/"):
                 return self._send(404, {"code": "NOT_FOUND"})
             who = app.check_dashboard(self.headers.get("Authorization"))
@@ -656,7 +669,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             clean_qs = [(k, v) for k, v in parse_qsl(parsed.query) if k not in ("ok", "err")]
             qs = urlencode(clean_qs) + ("&" if clean_qs else "") + result
             self.send_response(303)
-            self.send_header("Location", f"{parsed.path or '/'}?{qs}")
+            self.send_header("Location", f"{url_for(parsed.path or '/')}?{qs}")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -691,21 +704,22 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             clean_qs = [(k, v) for k, v in parse_qsl(parsed.query) if k not in ("ok", "err")]
             qs = urlencode(clean_qs) + ("&" if clean_qs else "") + result
             self.send_response(303)
-            self.send_header("Location", f"{parsed.path or '/'}?{qs}")
+            self.send_header("Location", f"{url_for(parsed.path or '/')}?{qs}")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_POST(self):
             if not host_api and os.environ.get("WORKBENCH_LAN_ALLOW_FORMS") != "1":
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
-            if self.path.split("?")[0] == "/owner/ops":
+            route, _ = _strip_base(self.path)
+            if route == "/owner/ops":
                 return self._owner_post()
-            if self.path.split("?")[0] == "/requester/ops":
+            if route == "/requester/ops":
                 return self._requester_post()
             if not host_api:
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             auth = self.headers.get("Authorization")
-            executor_route = self.path in (
+            executor_route = route in (
                 "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
@@ -726,7 +740,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 if not isinstance(body, dict):
                     raise InvalidOperation("body must be a JSON object")
                 if executor:
-                    action = self.path.rsplit("/", 1)[1]
+                    action = route.rsplit("/", 1)[1]
                     if action == "inbox":
                         result = executors.inbox(app.db, executor)
                     elif action == "roster":
@@ -794,9 +808,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})
-                if not host and not app.check_companion(auth, self.path, body):
+                if not host and not app.check_companion(auth, route, body):
                     return self._send(403, {"code": "FORBIDDEN"})
-                return self._send(200, {"ok": True, "result": app.handle(self.path, body)})
+                return self._send(200, {"ok": True, "result": app.handle(route, body)})
             except LookupError:
                 return self._send(404, {"code": "NOT_FOUND"})
             except WorkbenchError as exc:

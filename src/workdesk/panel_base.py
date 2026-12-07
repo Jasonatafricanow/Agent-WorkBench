@@ -53,12 +53,14 @@ PB_CSS = r"""
 @media (max-width:520px){.pb-hub{padding:0 10px}.pb-hub b{display:none}.pb-hub a{padding:9px 7px}}
 
 /* --------------- Shared WorkBench B+C sheet (2026-12-06 unified rework) --------------- */
-.wd-sheet{max-width:1340px;margin:0 auto;padding:32px 32px 80px;color:var(--pb-ink);
+.wd-sheet{max-width:1340px;margin:0 auto;padding:32px 32px 80px;color:var(--pb-ink);overflow-x:clip;
   font:var(--pb-fs)/1.55 var(--pb-font);-webkit-font-smoothing:antialiased}
 body{background:var(--pb-bg)}
+input[type=hidden]{display:none!important}
 
 /* Two-column C layout: left sticky date/nav spine + right borderless agenda flow */
 .wd-cols{display:grid;grid-template-columns:276px minmax(0,1fr);gap:44px;align-items:start}
+.wd-cols>*{min-width:0;max-width:100%}
 .wd-spine{position:sticky;top:56px;align-self:start;min-width:0;max-height:calc(100vh - 76px);overflow:auto;
   padding-right:6px;scrollbar-width:thin;word-break:keep-all}
 .wd-spine-date{padding:0 0 18px;border-bottom:1px solid var(--pb-line)}
@@ -132,12 +134,12 @@ main.wd-flow,.wd-flow{min-width:0;width:100%;max-width:none;margin:0;padding:0}
 
 /* Agenda sections: C borderless container + B header & left-striped event cards */
 section.wd-section,.wd-section{background:transparent!important;border:0!important;border-radius:0!important;padding:0!important;margin:0 0 32px}
-.wd-sec-head{display:flex;align-items:baseline;gap:12px;padding:0 0 9px;margin-bottom:12px;border-bottom:1px solid var(--pb-line)}
+.wd-sec-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:12px;padding:0 0 9px;margin-bottom:12px;border-bottom:1px solid var(--pb-line)}
 .wd-sec-head .wd-n{font:500 22px/1 var(--pb-num);color:var(--pb-ink);font-variant-numeric:tabular-nums;min-width:30px;letter-spacing:-.02em}
 .wd-sec-head .wd-n.warn{color:var(--pb-warn)}
 .wd-sec-head .wd-n.alert{color:var(--pb-mark)}
 .wd-sec-head .wd-n.zero{color:var(--pb-muted-2)}
-.wd-sec-head h3{margin:0;font:500 16px/1.2 var(--pb-font);letter-spacing:-.005em;color:var(--pb-ink)}
+.wd-sec-head h3{margin:0;font:500 16px/1.2 var(--pb-font);letter-spacing:-.005em;color:var(--pb-ink);white-space:nowrap}
 .wd-sec-head .wd-hint{margin-left:auto;font:11px/1 var(--pb-mono);color:var(--pb-muted);letter-spacing:.05em;
   padding:3px 8px;background:var(--pb-surface-alt);border-radius:3px}
 
@@ -175,17 +177,29 @@ section.wd-section,.wd-section{background:transparent!important;border:0!importa
 
 .wd-quiet{font-style:italic;color:var(--pb-muted);padding:16px 0 0;border-top:1px dashed var(--pb-line);margin:20px 0 28px;font-size:13.5px}
 .wd-empty{color:var(--pb-muted);font-size:13.5px;padding:12px 0;font-style:italic}
+.mobile-rail-fold>summary{display:none;cursor:pointer;font-size:13px;font-weight:600;color:var(--pb-accent);padding:8px 10px;
+  border:1px solid var(--pb-line);border-radius:var(--pb-r);background:var(--pb-panel);margin-bottom:10px}
+.att-grid{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0}
+.att-card{display:inline-flex;flex-direction:column;gap:4px;padding:6px;background:var(--pb-panel);
+  border:1px solid var(--pb-line);border-radius:var(--pb-r);max-width:220px}
+.att-card a{border:0}
+.att-thumb{display:block;max-width:200px;max-height:150px;width:auto;height:auto;border-radius:3px;object-fit:contain;background:var(--pb-bg)}
+.att-cap{font-size:11.5px;color:var(--pb-muted);word-break:break-all}
+.att-doc{display:inline-flex;align-items:center;gap:4px;font-size:12.5px;padding:4px 9px;border:1px solid var(--pb-line);
+  border-radius:var(--pb-r);background:var(--pb-panel);color:var(--pb-ink)}
 
-/* Narrow screens (<=1000px): stack spine cleanly above flow */
+/* Narrow screens (<=1000px): stack spine cleanly above flow, except task detail goes on top */
 @media (max-width:1000px){
   .wd-sheet{padding:22px 18px 60px}
-  .wd-cols{grid-template-columns:1fr;gap:24px}
-  .wd-spine{position:static;max-height:none;overflow:visible;padding-right:0;padding-bottom:18px;border-bottom:1px solid var(--pb-line-strong)}
+  .wd-cols{grid-template-columns:1fr;gap:14px}
+  .wd-cols.has-sel{display:flex;flex-direction:column}
+  .wd-cols.has-sel main.wd-flow{order:-1}
+  .wd-cols.has-sel .wd-spine{border-bottom:0;border-top:1px solid var(--pb-line-strong);padding-top:14px}
+  .mobile-rail-fold>summary{display:block}
+  .wd-spine{position:static;max-height:none;overflow:visible;padding-right:0;padding-bottom:10px;border-bottom:1px solid var(--pb-line-strong)}
   .wd-spine-date{display:flex;align-items:baseline;gap:12px;padding-bottom:8px}
   .wd-spine-day{font-size:28px}
   .wd-spine-day sub{font-size:13px;vertical-align:2px}
-  .wd-cols{gap:14px}
-  .wd-spine{padding-bottom:10px}
   .wd-mast .wd-eyebrow{display:none}
   .wd-mast h1{font-size:24px}
   .wd-spine-month,.wd-spine-dow{margin-top:0}
@@ -211,6 +225,27 @@ def assistant_name() -> str:
     """What this household calls its assistant (WORKBENCH_ASSISTANT_NAME, default 助手): configuration, not code."""
     name = os.environ.get("WORKBENCH_ASSISTANT_NAME", "").strip()
     return name[:20] if name else "助手"
+
+
+def base_path() -> str:
+    """Normalized reverse-proxy mount prefix from WORKBENCH_BASE_PATH ('' or '/app/workbench')."""
+    raw = (os.environ.get("WORKBENCH_BASE_PATH") or "").strip().rstrip("/")
+    if not raw or raw == "/":
+        return ""
+    return raw if raw.startswith("/") else "/" + raw
+
+
+def url_for(path: str) -> str:
+    """Prepend WORKBENCH_BASE_PATH to an internal path (e.g. '/', '/task/1', '/owner/ops')."""
+    prefix = base_path()
+    if not path:
+        return prefix or "/"
+    if path.startswith(("http://", "https://", "data:", "#", "//")):
+        return path
+    norm = path if path.startswith("/") else "/" + path
+    if prefix and (norm == prefix or norm.startswith(prefix + "/")):
+        return norm
+    return f"{prefix}{norm}" if prefix else norm
 
 
 def hub(active: str) -> str:

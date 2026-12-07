@@ -263,9 +263,10 @@ _RUN_CAUSES = (
 )
 
 
-_HANDIN = {"做了什么": "did", "为什么": "why", "完成了什么": "done", "遇到的困难": "trouble", "卡在": "stuck", "阻塞": "stuck",
+_HANDIN = {"做了什么": "did", "为什么": "why", "完成了什么": "done", "结果": "done",
+           "遇到的困难": "trouble", "遇到问题": "trouble", "卡在": "stuck", "阻塞": "stuck",
            "下一步": "next"}
-_HANDIN_LINE = re.compile(r"^(做了什么|为什么|完成了什么|遇到的困难|卡在|阻塞|下一步)：(.*)$")
+_HANDIN_LINE = re.compile(r"^(做了什么|为什么|完成了什么|结果|遇到的困难|遇到问题|卡在|阻塞|下一步)：(.*)$")
 
 
 def parse_handin(raw: str) -> dict:
