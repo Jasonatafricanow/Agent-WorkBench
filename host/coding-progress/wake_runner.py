@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from bridge import database, digest, flush, http_call, principals, send_heartbeats, settings, state_dir, TransportError
 from device_store import store
@@ -101,22 +101,24 @@ def _wrap_windows_cmd(cmd):
     if os.name != "nt" or not cmd:
         return cmd
     exe = str(cmd[0])
-    if not exe.lower().endswith((".cmd", ".bat")):
+    win_shim = PureWindowsPath(exe)
+    if win_shim.suffix.lower() not in (".cmd", ".bat"):
         return cmd
-    shim = Path(exe)
-    if shim.is_file():
-        try:
-            import re as _re
-            txt = shim.read_text(encoding="utf-8", errors="ignore")
-            m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
-            if m:
-                script = shim.parent / m.group(1).replace("\\", "/")
-                sibling_node = shim.parent / "node.exe"
-                node_bin = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
-                if script.is_file() and node_bin:
-                    return [node_bin, str(script), *cmd[1:]]
-        except OSError:
-            pass
+    if sys.platform == "win32":
+        shim = Path(exe)
+        if shim.is_file():
+            try:
+                import re as _re
+                txt = shim.read_text(encoding="utf-8", errors="ignore")
+                m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
+                if m:
+                    script = shim.parent / m.group(1).replace("\\", "/")
+                    sibling_node = shim.parent / "node.exe"
+                    node_bin = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
+                    if script.is_file() and node_bin:
+                        return [node_bin, str(script), *cmd[1:]]
+            except OSError:
+                pass
     return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
 
 
