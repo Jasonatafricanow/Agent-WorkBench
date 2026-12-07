@@ -16,8 +16,20 @@ from zoneinfo import ZoneInfo
 
 from .errors import InvalidOperation
 from .owner_ui import _local_input_to_utc
+from .panel_base import url_for
 from .storage import connect
 from .task_service import REQUESTER_EVENT_SCOPE
+
+REQUESTER_CSS = """
+.mail{display:grid;grid-template-columns:320px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);min-height:calc(100vh - 190px);overflow:hidden}
+.mail .rail{padding:12px;border-right:1px solid var(--line);background:var(--pb-bg)}
+.mail .rail .grp{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted);margin:12px 4px 4px}
+@media (max-width:1000px){
+  .mail{display:flex;flex-direction:column;min-height:0}
+  .mail .rail{border-right:0;border-bottom:1px solid var(--line);max-height:none;word-break:normal}
+  .mail.has-sel .pane{order:-1;border-bottom:1px solid var(--line)}
+}
+"""
 
 e = lambda v: escape("" if v is None else str(v), quote=True)
 
@@ -60,7 +72,7 @@ def _local(ts: str | None, tz: ZoneInfo, fmt: str = "%m-%d %H:%M") -> str:
 
 def render_requester_dashboard(tasks, actor, database: str, now: str, *, selected: str | None = None,
                                csrf: str = "", notice: str = "") -> str:
-    from .dashboard import _ctx, _page
+    from .dashboard import _ctx, _deliverable_attachments_map, _human_attachments, _page, render_inline_attachments
     tz, names = _ctx(actor, database)
     my_name = names.get(actor.principal_id, actor.principal_id)
     ov = tasks.overview(actor=actor, limit=100)
@@ -84,9 +96,10 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
             (actor.workspace_id,)).fetchone()
         owner_name = owner_row[0] if owner_row else "负责人"
 
+    req_ops = e(url_for("/requester/ops"))
     back_url = f"/task/{selected}" if selected else "/"
     add_form = (
-        f"<div class=quick><form method=post action=/requester/ops>{_hidden(csrf, back_url, action='create_request')}"
+        f"<div class=quick><form method=post action='{req_ops}'>{_hidden(csrf, back_url, action='create_request')}"
         f"<input type=text name=title placeholder='向{e(owner_name)}派单：需要办什么事？' required maxlength=200>"
         "<button class=primary>提交派单</button>"
         f"<details{' open' if not selected else ''}><summary>补充说明与期望截止日期（可选）</summary><div class=more>"
@@ -105,7 +118,7 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
         st = STATE_LABELS.get(t["state"], t["state"])
         badge = "<span class='chip warn'>待验收</span> " if t["id"] in pending_dlv_tids else ""
         meta = f"{st}{' · 截止 ' + due if due else ''}"
-        return f"<a class='it{sel}' href='/task/{e(t['id'])}'><span class=t>{badge}{e(t['title'])}</span><span class=m>{e(meta)}</span></a>"
+        return f"<a class='it{sel}' href='{e(url_for('/task/' + t['id']))}'><span class=t>{badge}{e(t['title'])}</span><span class=m>{e(meta)}</span></a>"
 
     rail_groups = []
     if open_list:
@@ -116,39 +129,48 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
     if not rail_groups:
         rail_groups.append("<p class=empty style='padding:12px'>还没有派单记录，在上方可直接发一条新派单</p>")
 
+    dlv_atts_cache: dict[str, dict[str, list[dict]]] = {}
+
+    def _atts_for_dlv(task_id: str, dlv_id: str) -> list[dict]:
+        if task_id not in dlv_atts_cache:
+            dlv_atts_cache[task_id] = _deliverable_attachments_map(database, actor.workspace_id, task_id)
+        return dlv_atts_cache[task_id].get(dlv_id) or []
+
     def action_card(h):
         req = json.loads(h.get("request_json") or "{}")
         ask = h.get("title") or req.get("ask") or req.get("question") or req.get("summary") or h["request_kind"]
         detail_txt = req.get("ask") if req.get("ask") and req.get("ask") != ask else ""
         kind_lbl = REQ_KIND_LABELS.get(h["request_kind"], h["request_kind"])
         due = f" · 截止 {_local(h['due_at'], tz)}" if h.get("due_at") else ""
-        tlink = f" · <a href='/task/{e(h['task_id'])}'>{e(h['task_title'] or '查看任务')}</a>" if h.get("task_id") else ""
-        form = (f"<form method=post action=/requester/ops class=inline-act>"
+        tlink = f" · <a href='{e(url_for('/task/' + h['task_id']))}'>{e(h['task_title'] or '查看任务')}</a>" if h.get("task_id") else ""
+        atts_html = render_inline_attachments(_human_attachments(database, actor.workspace_id, h))
+        form = (f"<form method=post action='{req_ops}' class=inline-act>"
                 f"{_hidden(csrf, back_url, action='respond_human_action', human_action_id=h['id'])}"
                 "<input type=text name=reply placeholder='输入你的答复或确认意见' required maxlength=1000>"
                 "<button class=primary>回复</button></form>")
         det_html = f"<div class=meta>{e(detail_txt)}</div>" if detail_txt else ""
-        return f"<div><b>{e(ask)}</b>{det_html}<div class=meta>{e(kind_lbl)}{due}{tlink}</div>{form}</div>"
+        return f"<div><b>{e(ask)}</b>{det_html}{atts_html}<div class=meta>{e(kind_lbl)}{due}{tlink}</div>{form}</div>"
 
     def dlv_card(d, show_task: bool = False):
         lbl, cls = DLV_LABELS.get(d["status"], (d["status"], ""))
         ref_str = d.get("artifact_ref") or ""
         ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                     if ref_str.startswith(("http://", "https://")) else e(ref_str))
-        tlink = f"<div class=meta>所属派单：<a href='/task/{e(d['task_id'])}'>{e(d.get('task_title') or '查看任务')}</a></div>" if show_task else ""
+        tlink = f"<div class=meta>所属派单：<a href='{e(url_for('/task/' + d['task_id']))}'>{e(d.get('task_title') or '查看任务')}</a></div>" if show_task else ""
+        atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
         forms = ""
         if d["status"] in ("SUBMITTED", "ACKNOWLEDGED"):
-            acc = (f"<form method=post action=/requester/ops class=inline-act>"
+            acc = (f"<form method=post action='{req_ops}' class=inline-act>"
                    f"{_hidden(csrf, back_url, action='review_deliverable', deliverable_id=d['id'], decision='ACCEPTED')}"
                    "<button class=primary>✅ 确认验收</button></form>")
-            rev = (f"<form method=post action=/requester/ops class=inline-act>"
+            rev = (f"<form method=post action='{req_ops}' class=inline-act>"
                    f"{_hidden(csrf, back_url, action='review_deliverable', deliverable_id=d['id'], decision='REVIEW_REQUIRED')}"
                    "<input type=text name=reason placeholder='填写修改意见或退回原因' required maxlength=600>"
                    "<button class=danger>退回修改</button></form>")
             forms = acc + rev
         return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
                 f"<span class=meta>v{d['revision']}</span>{tlink}"
-                f"<div class=meta>{ref_html}</div>{forms}</div>")
+                f"<div class=meta>{ref_html}</div>{atts_html}{forms}</div>")
 
     if selected:
         view = tasks.read(actor=actor, task_id=selected)
@@ -188,7 +210,7 @@ def render_requester_dashboard(tasks, actor, database: str, now: str, *, selecte
             steps.append(f"<li class=ev><div class=when>{_local(ev['occurred_at'], tz)} · {e(who)}</div>"
                          f"<div class=what>{lbl}{'：' + e(ev['reason']) if ev.get('reason') else ''}</div></li>")
         note_form = (f"<section class=owner><h2>给{e(owner_name)}补充留言</h2>"
-                     f"<form method=post action=/requester/ops>{_hidden(csrf, back_url, action='requester_note', task_id=selected)}"
+                     f"<form method=post action='{req_ops}'>{_hidden(csrf, back_url, action='requester_note', task_id=selected)}"
                      "<input type=text name=text placeholder='补充信息、修改意见或催办留言' required maxlength=1500>"
                      "<button class=primary>发送留言</button></form></section>")
         right = (f"<div class=head><div><h2>{e(t['title'])}</h2><div class=who><span>派单人 <b>{e(my_name)}</b></span>"

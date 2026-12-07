@@ -59,24 +59,18 @@ class UnknownOutcomesHumanizeTests(Fixture):
 
 
 class AttachmentNormalizationTests(unittest.TestCase):
-    def test_list_of_paths_assigns_kinds_by_suffix(self):
-        got = _normalize_attachments(["/tmp/a.png", "/tmp/b.pdf", "/tmp/c.JPG"])
+    def test_bare_paths_are_rejected_by_default_and_allowed_only_explicitly(self):
+        self.assertEqual(_normalize_attachments(["/tmp/a.png", "/tmp/b.pdf", {"kind": "photo", "path": "/etc/passwd"}]), [])
+        got = _normalize_attachments(["/tmp/a.png", "/tmp/b.pdf", "/tmp/c.JPG"], allow_paths=True)
         self.assertEqual(got, [
             {"kind": "photo", "path": "/tmp/a.png"},
             {"kind": "document", "path": "/tmp/b.pdf"},
             {"kind": "photo", "path": "/tmp/c.JPG"},
         ])
 
-    def test_explicit_kind_wins(self):
-        got = _normalize_attachments([{"kind": "document", "path": "/tmp/x.png", "name": "x.png"}])
+    def test_explicit_kind_wins_when_paths_allowed(self):
+        got = _normalize_attachments([{"kind": "document", "path": "/tmp/x.png", "name": "x.png"}], allow_paths=True)
         self.assertEqual(got, [{"kind": "document", "path": "/tmp/x.png", "name": "x.png"}])
-
-    def test_lifts_local_image_from_artifact_ref_when_no_attachments(self):
-        got = _normalize_attachments(None, artifact_ref="/tmp/screenshot.PNG")
-        self.assertEqual(got, [{"kind": "photo", "path": "/tmp/screenshot.PNG"}])
-
-    def test_http_artifact_ref_is_not_an_attachment(self):
-        self.assertEqual(_normalize_attachments(None, artifact_ref="https://example.com/x.png"), [])
 
     def test_inline_bytes_b64_passes_through_without_a_path(self):
         got = _normalize_attachments([{"kind": "photo", "bytes_b64": "ZmFrZQ==", "name": "work.png"}])
@@ -120,6 +114,140 @@ class PublicPagesCarryMastheadTests(Fixture):
         self.assertIn("@media (max-width:1000px)", html)
         # And the rail itself keeps the group label on one line.
         self.assertIn("word-break:keep-all", html)
+
+    def test_all_owner_pages_unified_onto_sheet_page_and_fixes_applied(self):
+        from workdesk.dashboard import render_life, render_schedules, render_task
+        from workdesk.device_ui import render as render_devices
+        from workdesk.governance_ui import render as render_governance
+        from workdesk.owner_ui import quick_add_form, task_panel
+        from zoneinfo import ZoneInfo
+
+        pages = {
+            "/schedules": render_schedules(self.svc, self.actor, str(self.db), NOW, owner=True, owner_csrf="tok"),
+            "/life": render_life(self.actor, str(self.db), NOW, None, owner=True),
+            "/devices": render_devices(str(self.db), self.actor, NOW, "tok", ""),
+            "/governance": render_governance(str(self.db), self.actor, NOW, "tok", ""),
+        }
+        for path, html in pages.items():
+            self.assertIn("wd-sheet", html, path)
+            self.assertIn("wd-spine", html, path)
+            self.assertIn("wd-mast", html, path)
+            self.assertIn("input[type=hidden]{display:none!important}", html, path)
+
+        # Task page has mobile-rail-fold, wd-cols has-sel, no dead .mail.has-sel, and unique datalists.
+        task_html = render_task(
+            self.svc, self.actor, str(self.db), "t1", NOW,
+            owner_html=quick_add_form("tok", people=[("p1", "Alice")]),
+            owner_panel=lambda t, slot, tz: task_panel("tok", dict(t, people=[("p1", "Alice")]), slot, tz),
+            owner_csrf="tok",
+        )
+        self.assertIn("wd-cols has-sel", task_html)
+        self.assertIn("mobile-rail-fold", task_html)
+        self.assertNotIn(".mail.has-sel", task_html)
+        self.assertIn("id=wb-holders-quick", task_html)
+        self.assertIn("id=wb-holders-hand", task_html)
+        self.assertEqual(task_html.count("id=wb-holders-quick"), 1)
+        self.assertEqual(task_html.count("id=wb-holders-hand"), 1)
+
+        # Calendar supports 'today' pill
+        cal_today = render_calendar(self.svc, self.actor, str(self.db), NOW, range_kind="today")
+        self.assertIn("range=today", cal_today)
+        self.assertIn(">今天<", cal_today)
+
+    def test_base_path_subpath_routing_links_and_redirects(self):
+        import base64
+        import os
+        import threading
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from unittest import mock
+        from urllib.parse import urlencode
+        from workdesk.http_api import WorkbenchApp, make_handler
+        from workdesk.owner_ui import csrf_value
+
+        owner_tok = "owner-subpath-token-12345"
+        app = WorkbenchApp(self.db, host_token="h" * 32, dashboard_token="v" * 20,
+                           dashboard_workspace="ws", dashboard_principal="owner",
+                           owner_token=owner_tok, clock=lambda: NOW)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        auth = "Basic " + base64.b64encode(f"owner:{owner_tok}".encode()).decode()
+
+        with mock.patch.dict(os.environ, {"WORKBENCH_BASE_PATH": "/app/workbench/"}):
+            for subpath in ("/app/workbench/", "/app/workbench/calendar", "/app/workbench/devices",
+                            "/app/workbench/governance", "/app/workbench/schedules", "/app/workbench/task/t1"):
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", subpath, headers={"Authorization": auth})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                conn.close()
+                self.assertEqual(resp.status, 200, subpath)
+                self.assertIn("href='/app/workbench/calendar'", body, subpath)
+                if subpath == "/app/workbench/calendar":
+                    self.assertIn("action='/app/workbench/calendar'", body, subpath)
+                else:
+                    self.assertIn("action='/app/workbench/owner/ops'", body, subpath)
+
+            form = urlencode({"csrf": csrf_value(owner_tok), "nonce": "bp1", "back": "/task/t1",
+                              "action": "focus", "slot": "NOW", "task_id": "t1"}).encode()
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/app/workbench/owner/ops", body=form, headers={
+                "Authorization": auth, "Content-Type": "application/x-www-form-urlencoded",
+                "Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+            })
+            resp = conn.getresponse()
+            loc = resp.getheader("Location") or ""
+            conn.close()
+            self.assertEqual(resp.status, 303)
+            self.assertTrue(loc.startswith("/app/workbench/task/t1?"), loc)
+
+    def test_web_renders_inline_b64_attachments_on_owner_and_requester_views(self):
+        import base64
+        from workdesk import executors
+        from workdesk.dashboard import render_task
+        from workdesk.profiles import DelegationProfileAdmin
+        from workdesk.requester_ui import render_requester_dashboard
+
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('gao','高老师','human',?)", (NOW,))
+            c.execute("INSERT INTO memberships(workspace_id,principal_id,role) VALUES('ws','gao','requester')")
+        DelegationProfileAdmin(self.db).publish(
+            owner=self.actor, work_class=executors.REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised", allowed_actions=[])
+        executors.register(self.db, "ws", "agy", "Antigravity (agy)", "T" * 40)
+        res = self.svc.apply(actor=self.actor, idempotency_key="att-web-mk", operations=[
+            {"op": "create_task", "ref": "t", "title": "截图验收单", "state": "READY", "requester_id": "gao",
+             "evidence_type": "explicit_user", "source_ref": "owner:t", "reason": "r"},
+            {"op": "assign_responsibility", "task_id": "$t", "executor_id": "agy",
+             "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+             "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:t", "reason": "a"},
+        ])
+        tid, aid = res[0]["task_id"], res[1]["wake_event_id"]
+        exec_actor = ActorContext("ws", "agy", "editor", "executor")
+        self.svc.apply(actor=exec_actor, idempotency_key="att-web-c", operations=[
+            {"op": "executor_receipt", "assignment_id": aid, "action": "claim", "evidence_type": "system"},
+        ])
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nPREVIEW").decode("ascii")
+        self.svc.apply(actor=exec_actor, idempotency_key="att-web-dlv", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid, "title": "首页截图",
+             "artifact_ref": "https://nas.local/shot.png", "evidence_type": "reported_third_party",
+             "attachments": [{"kind": "photo", "name": "shot.png", "bytes_b64": png_b64}]},
+            {"op": "executor_ask_human", "assignment_id": aid, "question": "请看图确认", "target": "requester",
+             "evidence_type": "reported_third_party",
+             "attachments": [{"kind": "photo", "name": "qshot.png", "bytes_b64": png_b64}]},
+        ])
+        owner_html = render_task(self.svc, self.actor, str(self.db), tid, NOW, owner_csrf="tok")
+        self.assertIn(f"data:image/png;base64,{png_b64}", owner_html)
+        self.assertIn("class=att-thumb", owner_html)
+
+        gao = ActorContext("ws", "gao", "requester", "requester")
+        gao_html = render_requester_dashboard(self.svc, gao, str(self.db), NOW, selected=tid, csrf="rc")
+        self.assertIn(f"data:image/png;base64,{png_b64}", gao_html)
+        self.assertIn("qshot.png", gao_html)
+        self.assertIn("shot.png", gao_html)
 
 
 if __name__ == "__main__":

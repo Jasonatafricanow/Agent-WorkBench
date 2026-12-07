@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 from contextlib import closing
 
-from .dashboard import _ctx, _local, _page, _today, e
+from .dashboard import _clean_display_name, _ctx, _local, _sheet_page, _spine_totals, _today, e
 from .errors import InvalidOperation
 from .executors import roster
 from .imports import import_rows, rows_from_csv
 from .owner_ui import _hidden, _post
+from .panel_base import url_for
 from .profiles import LEVELS, DelegationProfileAdmin
 from .promotion import collect_evidence
 from .storage import connect
@@ -137,7 +138,7 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
                 if ev.completed_runs > 0 or ev.policy_violations > 0:
                     evidence_rows.append({
                         "work_class": p["work_class"],
-                        "executor_name": pname,
+                        "executor_name": _clean_display_name(pname),
                         "runs": ev.completed_runs,
                         "successes": ev.verified_successes,
                         "no_rework": ev.accepted_without_rework,
@@ -178,7 +179,7 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
                 f"期限变动 {len(s.get('due_changed') or [])} · 消失待核 {len(s.get('missing') or [])}</td></tr>")
 
     batch_html = (
-        f"<table><tr><th>导入时间</th><th>数据源</th><th>账期</th><th>对账结果</th></tr>{''.join(batch_row(b) for b in batches)}</table>"
+        f"<div class=table-scroll><table><tr><th>导入时间</th><th>数据源</th><th>账期</th><th>对账结果</th></tr>{''.join(batch_row(b) for b in batches)}</table></div>"
         if batches else "<p class=empty>暂无 CSV 导入记录</p>"
     )
 
@@ -209,7 +210,7 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
         "</div>"
     )
     review_btn = (
-        f"<form method=post action=/owner/ops class=inline-act style='margin-top:8px'>"
+        f"<form method=post action='{e(url_for('/owner/ops'))}' class=inline-act style='margin-top:8px'>"
         f"{_hidden(csrf, '/governance', action='run_promotion_review')}"
         "<button>🔍 立即扫描在途委托晋级证据</button></form>"
     )
@@ -230,20 +231,20 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
                 f"<td>{e(allowed)}</td><td>{e(conds)}</td><td>{e(pol_txt)}</td></tr>")
 
     prof_table = (
-        f"<table><tr><th>工作类别</th><th>自主权上限</th><th>允许动作</th><th>强制审批条件</th><th>晋级门槛</th></tr>"
-        f"{''.join(prof_row(p) for p in profiles)}</table>"
+        f"<div class=table-scroll><table><tr><th>工作类别</th><th>自主权上限</th><th>允许动作</th><th>强制审批条件</th><th>晋级门槛</th></tr>"
+        f"{''.join(prof_row(p) for p in profiles)}</table></div>"
         if profiles else "<p class=empty>暂无生效委托策略</p>"
     )
 
     ev_table = (
-        "<table><tr><th>工作类别</th><th>Agent</th><th class=num>已提交交付</th><th class=num>已验收通过</th>"
+        "<div class=table-scroll><table><tr><th>工作类别</th><th>Agent</th><th class=num>已提交交付</th><th class=num>已验收通过</th>"
         "<th class=num>一次通过</th><th class=num>返工次数</th><th class=num>越权/撤回</th></tr>" +
         "".join(
             f"<tr><td>{e(r['work_class'])}</td><td>{e(r['executor_name'])}</td>"
             f"<td class=num>{r['runs']}</td><td class=num>{r['successes']}</td>"
             f"<td class=num>{r['no_rework']}</td><td class=num>{r['rework']}</td><td class=num>{r['violations']}</td></tr>"
             for r in evidence_rows
-        ) + "</table>"
+        ) + "</table></div>"
         if evidence_rows else "<p class=empty>暂无已提交交付物的晋级统计样本</p>"
     )
 
@@ -255,5 +256,10 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
         f"</div>"
         f"<section style='margin-top:14px'><h2>最近 CSV 导入对账批次</h2>{batch_html}</section>"
     )
-    return _page("导入与委托治理", "governance", body, now, tz,
-                 sub="官方期限对账 · 渐进式委托边界（不对模型开放写权限）", owner=True, wide=True)
+    totals = _spine_totals([
+        ("生效策略", len(profiles), ""),
+        ("实绩样本", len(evidence_rows), ""),
+        ("导入批次", len(batches), ""),
+    ])
+    return _sheet_page("导入与委托治理", "governance", body, now, tz,
+                       dek="官方期限对账 · 渐进式委托边界（不对模型开放写权限）", owner=True, spine_extra=totals)

@@ -5,10 +5,11 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from .dashboard import _age, _ctx, _local, _page, e
+from .dashboard import _age, _ctx, _local, _sheet_page, _spine_totals, e
 from .devices import NAMES, inventory, legacy_clients
 from .executors import heartbeats_map, roster
 from .owner_ui import _post
+from .panel_base import url_for
 from .storage import connect
 
 
@@ -29,7 +30,7 @@ def _hb_badge(hb: dict | None, now: str, tz) -> str:
     if hb.get("online"):
         age = _age(hb.get("last_seen_at"), now)
         if hb.get("runner_status") == "busy":
-            tlink = f" · <a href='/task/{e(hb['active_task_id'])}'>执行中</a>" if hb.get("active_task_id") else " · 执行中"
+            tlink = f" · <a href='{e(url_for('/task/' + hb['active_task_id']))}'>执行中</a>" if hb.get("active_task_id") else " · 执行中"
             return f"<span class='dot busy'></span><b>忙碌</b>{tlink}<span class=meta>（{e(age)}前）</span>"
         return f"<span class='dot on'></span><b>在线</b> <span class=meta>（{e(age)}前）</span>"
     seen = _local(hb.get("last_seen_at"), tz)
@@ -51,7 +52,7 @@ def _recent_run_html(hb: dict | None, tz) -> str:
     st = run.get("status") or ""
     when = _local(run.get("finished_at") or run.get("started_at"), tz)
     summary = (run.get("summary") or "")[:90]
-    tlink = f"<a href='/task/{e(run['task_id'])}'>任务</a> · " if run.get("task_id") else ""
+    tlink = f"<a href='{e(url_for('/task/' + run['task_id']))}'>任务</a> · " if run.get("task_id") else ""
     return f"<div class=meta>最近 Run：{tlink}{e(st)} · {e(when)}{(' · ' + e(summary)) if summary else ''}</div>"
 
 
@@ -105,8 +106,8 @@ def render(database, owner, now, csrf, notice):
                 device_repos = hb["repos"]
         body.append(f"<section class=card style='margin-bottom:12px'><h2>{e(label)}</h2><p class=meta>{e(identifier)}</p>")
         if any(r["active"] for r in rows):
-            body.append(f"<p><a download='workbench-device.json' href='/devices/config?device={e(identifier)}'>下载设备配置</a></p>")
-        body.append("<table><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>进度卡</th><th>操作</th></tr>")
+            body.append(f"<p><a download='workbench-device.json' href='{e(url_for('/devices/config'))}?device={e(identifier)}'>下载设备配置</a></p>")
+        body.append("<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>进度卡</th><th>操作</th></tr>")
         for r in rows:
             client = r["client"]
             pid = r["principal_id"]
@@ -116,17 +117,19 @@ def render(database, owner, now, csrf, notice):
                 if r["active"] else ""
             )
             revoke_btn = (
-                _post(csrf, "/devices", "<button>停用</button>", action="device_revoke", device=identifier, client=client)
+                "<details class=inline-confirm><summary>停用</summary>"
+                + _post(csrf, "/devices", "<button class=danger>确认停用</button>", action="device_revoke", device=identifier, client=client)
+                + "</details>"
                 if r["active"] else "<span class=meta>已停用</span>"
             )
             body.append(
                 f"<tr><td><b>{e(NAMES.get(client, client))}</b>{_recent_run_html(hb, tz)}</td>"
                 f"<td>{_hb_badge(hb, now, tz)}</td>"
                 f"<td>{_wake_badge(hb)}</td>"
-                f"<td><a href='/task/{e(r['card_id'])}'>查看进度</a></td>"
+                f"<td><a href='{e(url_for('/task/' + r['card_id']))}'>查看进度</a></td>"
                 f"<td><div class=row>{wake_test}{revoke_btn}</div></td></tr>"
             )
-        body.append("</table>")
+        body.append("</table></div>")
         body.append(_repos_html(device_repos))
         if not rows[0]["revoked_at"]:
             body.append("<details style='margin-top:8px'><summary>停用整台设备</summary>" + _post(csrf, "/devices", "<button class=danger>确认停用这台设备的所有客户端</button>",
@@ -141,7 +144,7 @@ def render(database, owner, now, csrf, notice):
             if hb and hb.get("repos") and not legacy_repos:
                 legacy_repos = hb["repos"]
         body.append("<section class=card style='margin-bottom:12px'><h2>已有单机接入 Agent</h2>")
-        body.append("<table><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>操作</th></tr>")
+        body.append("<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>操作</th></tr>")
         for pid, name in legacy_execs:
             hb = hbs.get(pid)
             wake_test = _post(csrf, "/devices", "<button class=primary>唤醒自检</button>", action="device_wake_test", executor_id=pid)
@@ -151,7 +154,7 @@ def render(database, owner, now, csrf, notice):
                 f"<td>{_wake_badge(hb)}</td>"
                 f"<td>{wake_test}</td></tr>"
             )
-        body.append("</table>")
+        body.append("</table></div>")
         body.append(_repos_html(legacy_repos))
         old_names = legacy_clients(database, owner)
         if old_names:
@@ -165,7 +168,7 @@ def render(database, owner, now, csrf, notice):
     <details><summary>迁移已有单机配置</summary><label><input type=checkbox name=adopt value=yes>
     沿用指纹相同的旧执行人和进度卡</label></details><button class=primary>注册所选客户端</button></div>"""
     form = _post(csrf, "/devices", fields, action="device_register")
-    body.append("<section class=card><h2>注册新设备</h2><p><a download href='/devices/client.zip'>下载设备接入工具 (含 Wake Runner)</a>。"
+    body.append(f"<section class=card><h2>注册新设备</h2><p><a download href='{e(url_for('/devices/client.zip'))}'>下载设备接入工具 (含 Wake Runner)</a>。"
                 "在目标设备解压，运行 <code>python device.py prepare --name 笔记本 --agents codex agy</code>。"
                 "将生成的申请粘贴到下方，注册后下载该设备的配置。</p>" + form + "</section>")
 
@@ -185,4 +188,11 @@ def render(database, owner, now, csrf, notice):
       } catch { /* Keep the user's input editable while they paste. */ }
     });
     </script>""")
-    return _page("Agent 指挥中心", "devices", "".join(body), now, tz, owner=True, wide=True)
+    totals = _spine_totals([
+        ("在线 Agent", f"{online_agents}/{total_agents}", ""),
+        ("自动唤醒", wake_agents, ""),
+        ("执行中", busy_agents, "warn" if busy_agents else ""),
+        ("感知仓库", len(all_repo_names), ""),
+    ])
+    return _sheet_page("Agent 指挥中心", "devices", "".join(body), now, tz,
+                       dek="多机在线心跳 · 仓库感知 · 唤醒自检与设备注册", owner=True, spine_extra=totals)
