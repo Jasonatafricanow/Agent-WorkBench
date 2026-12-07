@@ -7,6 +7,7 @@ services:
     init: true
     # Bind to the host loopback / Tailscale interface only; this is not an Internet API.
     ports: ["127.0.0.1:8790:8790"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes: ["/vol1/1000/personal-apps/data/workbench:/data"]
     env_file: ["/vol1/1000/personal-apps/config/workbench.env"]   # WORKBENCH_HOST_TOKEN, WORKBENCH_DASHBOARD_*
     logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }

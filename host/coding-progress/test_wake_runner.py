@@ -1,4 +1,5 @@
 """Unit tests for wake_runner prompt building, command construction, and standing-card exclusion."""
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -166,6 +167,7 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertIs(reports[0]["final"], False)
             self.assertIs(reports[0]["failed"], True)
 
+    @unittest.skipUnless(importlib.util.find_spec("mcp") is not None, "mcp package not installed")
     def test_agent_mcp_exposes_memory_tools(self):
         import agent_mcp
         cfg = {
@@ -230,6 +232,15 @@ class WakeRunnerTests(unittest.TestCase):
             doc = json.loads(mcp_path.read_text(encoding="utf-8"))
             self.assertEqual(list(doc["mcpServers"].keys()), ["workbench-dev"])
             self.assertFalse(doc["mcpServers"]["workbench-dev"]["command"].lower().endswith("pythonw.exe"))
+
+    def test_wrap_windows_cmd_safe_on_linux_with_mocked_nt(self):
+        with mock.patch.object(wake_runner.os, "name", "nt"), \
+             mock.patch.object(wake_runner.sys, "platform", "linux"), \
+             mock.patch.object(wake_runner, "Path", side_effect=NotImplementedError("WindowsPath on Linux")):
+            wrapped = wake_runner._wrap_windows_cmd([r"C:\Users\dev\AppData\Roaming\npm\claude.cmd", "-p", "hi"])
+            self.assertEqual(wrapped[1:4], ["/d", "/c", r"C:\Users\dev\AppData\Roaming\npm\claude.cmd"])
+            untouched = wake_runner._wrap_windows_cmd([r"C:\Program Files\claude.exe", "-p", "hi"])
+            self.assertEqual(untouched, [r"C:\Program Files\claude.exe", "-p", "hi"])
 
 
 if __name__ == "__main__":
