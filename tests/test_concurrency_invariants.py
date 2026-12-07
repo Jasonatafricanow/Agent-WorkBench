@@ -186,6 +186,81 @@ class MigrationPreStepTests(unittest.TestCase):
                 rows = dict(c.execute("SELECT id,status FROM wake_events").fetchall())
             self.assertEqual(rows, {"a": "leased", "b": "unknown", "x": "leased"})
 
+    def test_upgrade_from_main_v8_adds_credential_uses_and_rebuilds_executor_safe_index(self):
+        from workdesk.storage import _migration_files, _statements, schema_version
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            db = Path(d) / "main_v8.sqlite"
+            with closing(sqlite3.connect(db)) as c:
+                c.execute("PRAGMA foreign_keys=ON")
+                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.execute("DROP TABLE IF EXISTS credential_uses")
+                c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
+                c.execute("INSERT INTO schema_migrations VALUES(1,'schema.sql',?)", (NOW,))
+                for ver, path in _migration_files():
+                    if 2 <= ver <= 7:
+                        for stmt in _statements(path.read_text(encoding="utf-8")):
+                            c.execute(stmt)
+                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, path.name, NOW))
+                # Recreate main's v8 partial unique index (missing executor:% exclusion).
+                c.execute("""CREATE UNIQUE INDEX uq_wake_one_background_lease ON wake_events(workspace_id)
+                             WHERE status='leased' AND COALESCE(host_run_ref,'')<>'inline'""")
+                c.execute("INSERT INTO schema_migrations VALUES(8,'0008_one_background_lease_per_workspace.sql',?)", (NOW,))
+                c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
+                c.execute("INSERT INTO workspaces VALUES('ws','W','o','UTC',?)", (NOW,))
+                _wake(c, "ex1", "leased", "executor:exec-claude:1")
+                # Under main v8 index, a second executor lease fails.
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _wake(c, "ex2", "leased", "executor:exec-agy:1")
+                c.commit()
+            self.assertEqual(schema_version(db), 8)
+            applied = migrate(db)
+            self.assertEqual(applied, [9, 10, 11, 12, 13, 14, 15])
+            self.assertEqual(schema_version(db), 15)
+            with closing(sqlite3.connect(db)) as c, c:
+                tbl = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='credential_uses'").fetchone()
+                self.assertIsNotNone(tbl)
+                # After v15 rebuild, two executors can hold leases simultaneously while background lane stays single.
+                _wake(c, "ex2", "leased", "executor:exec-agy:1")
+                _wake(c, "bg1", "leased")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _wake(c, "bg2", "leased")
+
+    def test_upgrade_from_feat_v14_preserves_existing_data_and_enforces_index(self):
+        from workdesk.storage import _migration_files, _statements, schema_version
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            db = Path(d) / "feat_v14.sqlite"
+            with closing(sqlite3.connect(db)) as c:
+                c.execute("PRAGMA foreign_keys=ON")
+                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
+                c.execute("INSERT INTO schema_migrations VALUES(1,'schema.sql',?)", (NOW,))
+                for ver, path in _migration_files():
+                    if 2 <= ver <= 14:
+                        for stmt in _statements(path.read_text(encoding="utf-8")):
+                            c.execute(stmt)
+                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, path.name, NOW))
+                c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
+                c.execute("INSERT INTO workspaces VALUES('ws','W','o','UTC',?)", (NOW,))
+                c.execute("INSERT INTO tasks(id,workspace_id,title,created_at,updated_at) VALUES('t-keep','ws','Keep Me',?,?)", (NOW, NOW))
+                c.execute("""INSERT INTO credential_uses(id,workspace_id,item_ref,item_kind,host,field,recorded_by,used_at)
+                             VALUES('cu1','ws','ref1','login','example.com','user','xiyue',?)""", (NOW,))
+                _wake(c, "ex1", "leased", "executor:exec-claude:1")
+                _wake(c, "ex2", "leased", "executor:exec-agy:1")
+                _wake(c, "bg-old", "leased", updated_at="2026-11-17T01:00:00Z")
+                _wake(c, "bg-new", "leased", updated_at="2026-11-17T01:30:00Z")
+                c.commit()
+            self.assertEqual(schema_version(db), 14)
+            self.assertEqual(migrate(db), [15])
+            self.assertEqual(schema_version(db), 15)
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(c.execute("SELECT title FROM tasks WHERE id='t-keep'").fetchone(), ("Keep Me",))
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM credential_uses").fetchone(), (1,))
+                self.assertEqual(dict(c.execute("SELECT id,status FROM wake_events").fetchall()),
+                                 {"ex1": "leased", "ex2": "leased", "bg-old": "leased", "bg-new": "unknown"})
+                with self.assertRaises(sqlite3.IntegrityError):
+                    with c:
+                        _wake(c, "bg-third", "leased")
+
 
 class IdempotencyReceiptTests(Base):
     def test_unknown_workspace_is_forbidden_not_a_crash(self):

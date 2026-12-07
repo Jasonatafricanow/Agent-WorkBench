@@ -1671,7 +1671,9 @@ class _Batch:
             "resume_executor_id": self.actor.principal_id,
         }
         if attachments:
-            req_payload["attachments"] = attachments
+            # Keep only lightweight metadata in human_action_requests so overview() never pulls base64 blobs;
+            # inline bytes_b64 live solely in delivery_outbox for Telegram + on-demand Web preview.
+            req_payload["attachment_count"] = len(attachments)
         self.c.execute(
             """INSERT INTO human_action_requests(id,workspace_id,task_id,requested_by_principal_id,
                  assignee_principal_id,request_kind,title,request_json,due_at,urgency,created_at,updated_at)
@@ -1808,7 +1810,8 @@ class _Batch:
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
                     "revision": revision, "status": "SUBMITTED"}
         if attachments:
-            ev_after["attachments"] = attachments
+            # Keep task_events.after_json lightweight so timeline() never loads base64 blobs.
+            ev_after["attachment_count"] = len(attachments)
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
@@ -2259,16 +2262,28 @@ class _Batch:
     def announce(self, task_id: str, assignee: str, urgency: str, title: str, request_id: str,
                  text: str | None = None, attachments: list[dict] | None = None,
                  assignment_id: str | None = None) -> None:
+        valid_atts = [a for a in (attachments or []) if a.get("bytes_b64") or a.get("path")]
         if urgency not in ("notify", "interrupt"):
+            if not valid_atts:
+                return
+            # Batch ask_human with inline attachments: store a cancelled/web-only row so Web UI can
+            # preview the attachment on demand without triggering a Telegram push or bloating request_json.
+            payload: dict = {"text": text or "需要你处理：" + title, "human_action_id": request_id,
+                             "attachments": valid_atts}
+            if assignment_id:
+                payload["assignment_id"] = assignment_id
+            self.c.execute(
+                """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
+                     status,provider_message_id,dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (self.s._new_id("dlv-out"), self.ws, task_id, assignee, "telegram",
+                 _dumps(payload), "cancelled", "web-only", f"human:{request_id}", self.now, self.now))
             return
-        payload: dict = {"text": ("【急】" if urgency == "interrupt" else "") + (text or "需要你处理：" + title),
-                         "human_action_id": request_id}
+        payload = {"text": ("【急】" if urgency == "interrupt" else "") + (text or "需要你处理：" + title),
+                   "human_action_id": request_id}
         if assignment_id:
             payload["assignment_id"] = assignment_id
-        if attachments:
-            valid = [a for a in attachments if a.get("bytes_b64") or a.get("path")]
-            if valid:
-                payload["attachments"] = valid
+        if valid_atts:
+            payload["attachments"] = valid_atts
         self.c.execute(
             """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
