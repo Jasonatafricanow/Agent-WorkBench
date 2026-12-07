@@ -104,21 +104,21 @@ def _wrap_windows_cmd(cmd):
     win_shim = PureWindowsPath(exe)
     if win_shim.suffix.lower() not in (".cmd", ".bat"):
         return cmd
-    if sys.platform == "win32":
-        shim = Path(exe)
-        if shim.is_file():
-            try:
-                import re as _re
-                txt = shim.read_text(encoding="utf-8", errors="ignore")
-                m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
-                if m:
-                    script = shim.parent / m.group(1).replace("\\", "/")
-                    sibling_node = shim.parent / "node.exe"
-                    node_bin = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
-                    if script.is_file() and node_bin:
-                        return [node_bin, str(script), *cmd[1:]]
-            except OSError:
-                pass
+    if os.path.isfile(exe):
+        try:
+            import re as _re
+            with open(exe, encoding="utf-8", errors="ignore") as fh:
+                txt = fh.read()
+            m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
+            if m:
+                parent = os.path.dirname(exe)
+                script = os.path.normpath(os.path.join(parent, m.group(1).replace("\\", "/")))
+                sibling_node = os.path.join(parent, "node.exe")
+                node_bin = sibling_node if os.path.isfile(sibling_node) else shutil.which("node")
+                if os.path.isfile(script) and node_bin:
+                    return [node_bin, script, *cmd[1:]]
+        except OSError:
+            pass
     return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
 
 

@@ -234,13 +234,27 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertFalse(doc["mcpServers"]["workbench-dev"]["command"].lower().endswith("pythonw.exe"))
 
     def test_wrap_windows_cmd_safe_on_linux_with_mocked_nt(self):
-        with mock.patch.object(wake_runner.os, "name", "nt"), \
-             mock.patch.object(wake_runner.sys, "platform", "linux"), \
-             mock.patch.object(wake_runner, "Path", side_effect=NotImplementedError("WindowsPath on Linux")):
-            wrapped = wake_runner._wrap_windows_cmd([r"C:\Users\dev\AppData\Roaming\npm\claude.cmd", "-p", "hi"])
-            self.assertEqual(wrapped[1:4], ["/d", "/c", r"C:\Users\dev\AppData\Roaming\npm\claude.cmd"])
-            untouched = wake_runner._wrap_windows_cmd([r"C:\Program Files\claude.exe", "-p", "hi"])
-            self.assertEqual(untouched, [r"C:\Program Files\claude.exe", "-p", "hi"])
+        with tempfile.TemporaryDirectory() as tmp:
+            shim_dir = Path(tmp)
+            js_dir = shim_dir / "node_modules/@openai/codex/bin"
+            js_dir.mkdir(parents=True)
+            js_file = js_dir / "codex.js"
+            js_file.write_text("console.log('ok');", encoding="utf-8")
+            node_exe = shim_dir / "node.exe"
+            node_exe.write_text("", encoding="utf-8")
+            shim = shim_dir / "codex.cmd"
+            shim.write_text('@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+            with mock.patch.object(wake_runner.os, "name", "nt"), \
+                 mock.patch.object(wake_runner.sys, "platform", "linux"), \
+                 mock.patch.object(wake_runner, "Path", side_effect=NotImplementedError("WindowsPath on Linux")):
+                # Existing shim on disk still resolves to sibling node.exe + script without touching Path()
+                resolved = wake_runner._wrap_windows_cmd([str(shim), "exec", "hi"])
+                self.assertEqual(resolved, [str(node_exe), str(js_file), "exec", "hi"])
+                # Non-existent shim falls back cleanly to cmd.exe
+                wrapped = wake_runner._wrap_windows_cmd([r"C:\Users\dev\AppData\Roaming\npm\claude.cmd", "-p", "hi"])
+                self.assertEqual(wrapped[1:4], ["/d", "/c", r"C:\Users\dev\AppData\Roaming\npm\claude.cmd"])
+                untouched = wake_runner._wrap_windows_cmd([r"C:\Program Files\claude.exe", "-p", "hi"])
+                self.assertEqual(untouched, [r"C:\Program Files\claude.exe", "-p", "hi"])
 
 
 if __name__ == "__main__":
