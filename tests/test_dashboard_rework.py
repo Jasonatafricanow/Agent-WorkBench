@@ -134,6 +134,15 @@ class PublicPagesCarryMastheadTests(Fixture):
             self.assertIn("wd-mast", html, path)
             self.assertIn("input[type=hidden]{display:none!important}", html, path)
 
+        # Inline <script> DOM bindings on /devices and /governance remain intact under _sheet_page.
+        self.assertIn("id=device-request", pages["/devices"])
+        self.assertIn("id=device-clients", pages["/devices"])
+        self.assertIn("id=device-choose", pages["/devices"])
+        self.assertIn("getElementById('device-request')", pages["/devices"])
+        self.assertIn("id=wb-csv-box", pages["/governance"])
+        self.assertIn("wbLoadCsv(this)", pages["/governance"])
+        self.assertIn("getElementById('wb-csv-box')", pages["/governance"])
+
         # Task page has mobile-rail-fold, wd-cols has-sel, no dead .mail.has-sel, and unique datalists.
         task_html = render_task(
             self.svc, self.actor, str(self.db), "t1", NOW,
@@ -156,6 +165,7 @@ class PublicPagesCarryMastheadTests(Fixture):
 
     def test_base_path_subpath_routing_links_and_redirects(self):
         import base64
+        import json
         import os
         import threading
         from http.client import HTTPConnection
@@ -163,12 +173,15 @@ class PublicPagesCarryMastheadTests(Fixture):
         from unittest import mock
         from urllib.parse import urlencode
         from workdesk.http_api import WorkbenchApp, make_handler
+        from workdesk.identity import bind_identity
         from workdesk.owner_ui import csrf_value
 
+        bind_identity(self.db, provider="telegram", bot_id="workbot", external_user_id="1001", principal_id="owner")
         owner_tok = "owner-subpath-token-12345"
+        status_tok = "status-subpath-token-12345"
         app = WorkbenchApp(self.db, host_token="h" * 32, dashboard_token="v" * 20,
                            dashboard_workspace="ws", dashboard_principal="owner",
-                           owner_token=owner_tok, clock=lambda: NOW)
+                           owner_token=owner_tok, status_token=status_tok, clock=lambda: NOW)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -177,6 +190,23 @@ class PublicPagesCarryMastheadTests(Fixture):
         auth = "Basic " + base64.b64encode(f"owner:{owner_tok}".encode()).decode()
 
         with mock.patch.dict(os.environ, {"WORKBENCH_BASE_PATH": "/app/workbench/"}):
+            # 1. Unprefixed loopback calls continue working alongside WORKBENCH_BASE_PATH.
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/healthz")
+            r_h = conn.getresponse()
+            self.assertEqual((r_h.status, json.loads(r_h.read())["ok"]), (200, True))
+            conn.request("GET", "/status/v1", headers={"Authorization": f"Bearer {status_tok}"})
+            r_s = conn.getresponse()
+            self.assertEqual(r_s.status, 200)
+            r_s.read()
+            conn.request("POST", "/v1/tools/list_tasks",
+                         body=json.dumps({"workspace_id": "ws", "identity": {"provider": "telegram", "bot_id": "workbot", "external_user_id": "1001"}}).encode(),
+                         headers={"Authorization": "Bearer " + "h" * 32, "Content-Type": "application/json"})
+            r_api = conn.getresponse()
+            self.assertEqual((r_api.status, json.loads(r_api.read())["ok"]), (200, True))
+            conn.close()
+
+            # 2. Prefixed Web routes & form POST -> 303 Location stay inside /app/workbench.
             for subpath in ("/app/workbench/", "/app/workbench/calendar", "/app/workbench/devices",
                             "/app/workbench/governance", "/app/workbench/schedules", "/app/workbench/task/t1"):
                 conn = HTTPConnection("127.0.0.1", port, timeout=5)
@@ -206,10 +236,23 @@ class PublicPagesCarryMastheadTests(Fixture):
 
     def test_web_renders_inline_b64_attachments_on_owner_and_requester_views(self):
         import base64
-        from workdesk import executors
-        from workdesk.dashboard import render_task
+        import json
+        from workdesk import executors, views
+        from workdesk.dashboard import render_inline_attachments, render_task
         from workdesk.profiles import DelegationProfileAdmin
         from workdesk.requester_ui import render_requester_dashboard
+
+        # Strict raster MIME whitelist: reject SVG and HTML even if disguised as kind='photo' / '.png'.
+        svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>").decode("ascii")
+        html_b64 = base64.b64encode(b"<html><script>alert(1)</script></html>").decode("ascii")
+        bad_render = render_inline_attachments([
+            {"kind": "photo", "name": "evil.svg", "bytes_b64": svg_b64},
+            {"kind": "photo", "name": "evil.html", "bytes_b64": html_b64},
+            {"kind": "photo", "name": "disguised.png", "bytes_b64": svg_b64},
+        ])
+        self.assertEqual(bad_render, "")
+        self.assertNotIn("image/svg+xml", bad_render)
+        self.assertNotIn("text/html", bad_render)
 
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('gao','高老师','human',?)", (NOW,))
@@ -239,6 +282,12 @@ class PublicPagesCarryMastheadTests(Fixture):
              "evidence_type": "reported_third_party",
              "attachments": [{"kind": "photo", "name": "qshot.png", "bytes_b64": png_b64}]},
         ])
+        # overview() and timeline() must NEVER pull base64 blobs from request_json / after_json!
+        ov_json = json.dumps(self.svc.overview(actor=self.actor, limit=50))
+        tl_json = json.dumps(views.timeline(str(self.db), actor=self.actor, start="2026-12-01T00:00:00Z", end="2026-12-10T00:00:00Z"))
+        self.assertNotIn(png_b64, ov_json)
+        self.assertNotIn(png_b64, tl_json)
+
         owner_html = render_task(self.svc, self.actor, str(self.db), tid, NOW, owner_csrf="tok")
         self.assertIn(f"data:image/png;base64,{png_b64}", owner_html)
         self.assertIn("class=att-thumb", owner_html)

@@ -320,11 +320,25 @@ REQ_NAV = (("work", "/", "我的派单"), ("calendar", "/calendar", "日历"), (
 
 
 _B64_SAFE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
-_PHOTO_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+_DANGEROUS_INLINE_EXT = (".svg", ".svgz", ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs")
+
+
+def _sniff_raster_mime(raw_bytes: bytes) -> str | None:
+    """Strictly allow only raster image formats (png/jpeg/gif/webp) for inline data: rendering; never svg/html."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def render_inline_attachments(attachments: list[dict] | None) -> str:
-    """Render inline bytes_b64 attachments as safe thumbnail previews (photos) or download chips (docs)."""
+    """Render inline bytes_b64 attachments as safe raster thumbnails (png/jpeg/gif/webp only) or download chips."""
+    import base64
     if not attachments:
         return ""
     items: list[str] = []
@@ -335,11 +349,19 @@ def render_inline_attachments(attachments: list[dict] | None) -> str:
         if not raw_b64 or not _B64_SAFE.match(raw_b64):
             continue
         clean_b64 = "".join(raw_b64.split())
+        try:
+            raw_bytes = base64.b64decode(clean_b64, validate=True)
+        except (ValueError, TypeError):
+            continue
         kind = str(att.get("kind") or "document").lower()
         name = str(att.get("name") or f"attachment-{idx + 1}").strip()[:120]
-        suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        lower_name = name.lower()
         if kind == "photo":
-            mime = _PHOTO_MIME.get(suffix, "image/png")
+            if lower_name.endswith(_DANGEROUS_INLINE_EXT):
+                continue
+            mime = _sniff_raster_mime(raw_bytes)
+            if not mime:
+                continue
             data_url = f"data:{mime};base64,{clean_b64}"
             items.append(
                 f"<div class=att-card><a href='{data_url}' target=_blank rel=noopener title='点击查看原图'>"
@@ -353,22 +375,9 @@ def render_inline_attachments(attachments: list[dict] | None) -> str:
 
 
 def _deliverable_attachments_map(database: str, workspace_id: str, task_id: str) -> dict[str, list[dict]]:
-    """Collect inline attachments per deliverable_id from deliverable_submitted events (with outbox fallback)."""
+    """Collect inline attachments per deliverable_id on demand from delivery_outbox (keeping task_events lean)."""
     out: dict[str, list[dict]] = {}
     with closing(connect(database)) as conn:
-        for row in conn.execute(
-            """SELECT after_json FROM task_events
-               WHERE workspace_id=? AND task_id=? AND kind='deliverable_submitted'
-               ORDER BY occurred_at, rowid""", (workspace_id, task_id)
-        ):
-            try:
-                after = json.loads(row["after_json"] or "{}")
-            except ValueError:
-                continue
-            did = after.get("deliverable_id")
-            atts = after.get("attachments")
-            if did and isinstance(atts, list) and atts:
-                out[did] = atts
         for row in conn.execute(
             """SELECT dedupe_key, payload_json FROM delivery_outbox
                WHERE workspace_id=? AND task_id=? AND dedupe_key LIKE 'dlv-sub:%'
@@ -385,20 +394,13 @@ def _deliverable_attachments_map(database: str, workspace_id: str, task_id: str)
             if not did:
                 parts = str(row["dedupe_key"] or "").split(":")
                 did = parts[1] if len(parts) >= 2 else None
-            if did and did not in out:
+            if did:
                 out[did] = atts
     return out
 
 
 def _human_attachments(database: str, workspace_id: str, human_row: dict) -> list[dict]:
-    """Extract inline attachments from human_action_requests.request_json (with outbox fallback)."""
-    try:
-        rj = json.loads(human_row.get("request_json") or "{}")
-    except ValueError:
-        rj = {}
-    atts = rj.get("attachments")
-    if isinstance(atts, list) and atts:
-        return atts
+    """Extract inline attachments on demand from delivery_outbox (keeping human_action_requests lean)."""
     hid = human_row.get("id")
     if not hid:
         return []
