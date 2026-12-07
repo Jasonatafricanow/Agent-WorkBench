@@ -165,21 +165,22 @@ def _dumps(value: Any) -> str:
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
-def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[dict]:
+def _normalize_attachments(raw: Any, *, allow_paths: bool = False) -> list[dict]:
     """Accept op.get('attachments') and return a list of send-intent dicts the dispatcher can act on.
-    Each entry carries `kind` ('photo' for sendPhoto, 'document' for sendDocument) and either:
-      - `path`: an absolute path the dispatcher host can read (the common case), OR
-      - `bytes_b64`: standard base64 the dispatcher decodes to a temp file (lets an executor on
-        another machine ship a screenshot through without a shared filesystem).
-    Also lifts a local image artifact_ref as an attachment when none were given, so a submitted
-    screenshot rides along without extra plumbing. Total payload is capped; oversized inline
-    bytes are dropped so the dispatcher never sees a bare path (the owner's 2026-12-06 rule)."""
+    Each entry carries `kind` ('photo' for sendPhoto, 'document' for sendDocument) and:
+      - `bytes_b64`: standard base64 the dispatcher decodes and uploads (the ONLY channel accepted
+        from remote/HTTP executors — bare host paths are rejected/ignored to prevent arbitrary file reads);
+      - `path`: ONLY accepted when `allow_paths=True` (trusted local callers).
+    Local image `artifact_ref` strings are NEVER implicitly promoted to host file reads."""
+    import base64
     out: list[dict] = []
     MAX_B64_PER_ITEM = 350_000  # ~260 KB decoded; within Telegram photo/document limits with headroom
     MAX_ITEMS = 8  # Telegram media group caps at 10; we also leave room for the caption message
 
     def _add(item: Any) -> None:
         if isinstance(item, str):
+            if not allow_paths:
+                return
             path = item.strip()
             if not path:
                 return
@@ -191,8 +192,12 @@ def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[di
         kind = str(item.get("kind") or "").strip().lower()
         name = str(item["name"])[:120] if item.get("name") else ""
         if item.get("bytes_b64"):
-            data = str(item["bytes_b64"])
-            if len(data) > MAX_B64_PER_ITEM:
+            data = str(item["bytes_b64"]).strip()
+            if not data or len(data) > MAX_B64_PER_ITEM:
+                return
+            try:
+                base64.b64decode(data, validate=True)
+            except (ValueError, TypeError):
                 return
             if kind not in ("photo", "document"):
                 kind = "photo" if name.lower().endswith(_IMAGE_SUFFIXES) else "document"
@@ -201,7 +206,7 @@ def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[di
                 entry["name"] = name
             out.append(entry)
             return
-        if item.get("path"):
+        if allow_paths and item.get("path"):
             path = str(item["path"])[:400]
             if kind not in ("photo", "document"):
                 kind = "photo" if path.lower().endswith(_IMAGE_SUFFIXES) else "document"
@@ -215,11 +220,6 @@ def _normalize_attachments(raw: Any, artifact_ref: str | None = None) -> list[di
             _add(item)
     elif isinstance(raw, str) and raw.strip():
         _add(raw)
-    if not out and artifact_ref:
-        ref = artifact_ref.strip()
-        if ref and not ref.startswith(("http://", "https://", "git://")):
-            if ref.lower().endswith(_IMAGE_SUFFIXES):
-                out.append({"kind": "photo", "path": ref[:400]})
     return out[:MAX_ITEMS]
 
 
@@ -1581,14 +1581,18 @@ class _Batch:
         return bool(row and str(row["title"]).endswith(" 开发进度"))
 
     def _enqueue_owner_notice(self, task_id: str, text: str, *, dedupe_key: str, kind: str = "notice",
-                              attachments: list[dict] | None = None) -> None:
-        """Attachments: [{'kind': 'photo'|'document', 'path': '/abs/path', 'name': 'optional-filename'}].
-        The dispatcher picks the carrier verb (sendPhoto/sendDocument) from kind and streams `path` as multipart;
-        `text` becomes the caption. If the file is missing on the carrier host, the dispatcher falls back to
-        a plain sendMessage with the text so the notice still lands (never a bare local path)."""
+                              attachments: list[dict] | None = None,
+                              extra: dict | None = None) -> None:
+        """Attachments: [{'kind': 'photo'|'document', 'bytes_b64': '...', 'name': 'optional-filename'}].
+        The dispatcher picks the carrier verb (sendPhoto/sendDocument) from kind and streams bytes as multipart;
+        `text` becomes the caption. If upload fails, the dispatcher falls back to a plain sendMessage."""
         payload: dict = {"kind": kind, "text": text, "task_id": task_id}
+        if extra:
+            payload.update({k: v for k, v in extra.items() if v is not None})
         if attachments:
-            payload["attachments"] = [a for a in attachments if a.get("path")]
+            valid = [a for a in attachments if a.get("bytes_b64") or a.get("path")]
+            if valid:
+                payload["attachments"] = valid
         self.c.execute(
             """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -1678,8 +1682,9 @@ class _Batch:
             msg += f"\n详情：{details}"
         if assignee == self.owner_id:
             msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
-        attachments = _normalize_attachments(op.get("attachments"))
-        self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg, attachments=attachments)
+        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
+        self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg,
+                      attachments=attachments, assignment_id=job["id"])
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
@@ -1747,7 +1752,8 @@ class _Batch:
         self._enqueue_owner_notice(
             task["id"],
             f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
-            dedupe_key=f"approval:{approval_id}", kind="approval_request")
+            dedupe_key=f"approval:{approval_id}", kind="approval_request",
+            extra={"approval_id": approval_id, "assignment_id": job["id"]})
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
         if task["state"] != "WAITING":
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?", (self.ws, task["id"]))
@@ -1805,9 +1811,10 @@ class _Batch:
         msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
         if summary:
             msg += f"\n说明：{summary}"
-        attachments = _normalize_attachments(op.get("attachments"), artifact_ref)
+        attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
-                                   kind="deliverable_submitted", attachments=attachments)
+                                   kind="deliverable_submitted", attachments=attachments,
+                                   extra={"assignment_id": job["id"], "deliverable_id": did})
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "status": "SUBMITTED", "revision": revision, "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
@@ -2245,13 +2252,18 @@ class _Batch:
         return "batch" if self.role == "requester" else urgency
 
     def announce(self, task_id: str, assignee: str, urgency: str, title: str, request_id: str,
-                 text: str | None = None, attachments: list[dict] | None = None) -> None:
+                 text: str | None = None, attachments: list[dict] | None = None,
+                 assignment_id: str | None = None) -> None:
         if urgency not in ("notify", "interrupt"):
             return
         payload: dict = {"text": ("【急】" if urgency == "interrupt" else "") + (text or "需要你处理：" + title),
                          "human_action_id": request_id}
+        if assignment_id:
+            payload["assignment_id"] = assignment_id
         if attachments:
-            payload["attachments"] = [a for a in attachments if a.get("path")]
+            valid = [a for a in attachments if a.get("bytes_b64") or a.get("path")]
+            if valid:
+                payload["attachments"] = valid
         self.c.execute(
             """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",

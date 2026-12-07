@@ -38,6 +38,7 @@ export function createWorkbench({ Type, owner }) {
   const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(owner || '') };
   let turn = null;        // the owner's own Telegram message of this turn, if any
   let recorded = null;    // its source_ref once recorded in WorkBench
+  let lastReplyContext = null;  // resolved outbound_card context when replying to a WorkBench notice
 
   async function recordMessage(message) {
     if (message?.source === 'web' && message?.approval_id) {
@@ -64,11 +65,17 @@ export function createWorkbench({ Type, owner }) {
     const chatId = message?.chat?.id ?? message?.chat_id;
     if (!message?.update_id || !chatId || !message?.message_id) return null;
     const ref = `tg://${BOT_ID}/${chatId}/${message.message_id}`;
-    await call('/v1/companion/message', {
+    const replyTo = message?.reply_to_message?.message_id ?? message?.reply_to_message_id;
+    const body = {
       platform: 'telegram', bot_id: BOT_ID, update_id: String(message.update_id),
       chat_id: String(chatId), message_id: String(message.message_id),
       external_user_id: String(owner), raw_source_ref: ref,
-    });
+    };
+    if (replyTo != null && String(replyTo).trim()) {
+      body.reply_to_message_id = String(replyTo);
+    }
+    const res = await call('/v1/companion/message', body);
+    lastReplyContext = res?.reply_context ?? null;
     return ref;
   }
 
@@ -247,7 +254,22 @@ export function createWorkbench({ Type, owner }) {
     // Only the owner's own inbound message counts as their word (the same rule as panel approval).
     beginTurn(message) {
       recorded = null;
-      turn = message ? { update_id: message.update_id, chat_id: message.chat?.id, message_id: message.message_id } : null;
+      lastReplyContext = null;
+      const replyTo = message?.reply_to_message?.message_id ?? message?.reply_to_message_id ?? null;
+      turn = message ? {
+        update_id: message.update_id,
+        chat_id: message.chat?.id ?? message.chat_id,
+        message_id: message.message_id,
+        ...(replyTo != null ? { reply_to_message_id: String(replyTo) } : {}),
+      } : null;
+    },
+    async recordInbound(message) {
+      if (!ready) return { source_ref: null, reply_context: null };
+      const ref = await recordMessage(message || turn);
+      return { source_ref: ref, reply_context: lastReplyContext };
+    },
+    replyContext() {
+      return lastReplyContext;
     },
   };
 }

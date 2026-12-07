@@ -146,3 +146,47 @@ class LanListener(StatusFixture):
         body = json.dumps({"workspace_id": "ws"}).encode()
         self.assertEqual(self.call("/v1/wake/claim", token=HOST, method="POST", data=body)[0], 405)
         self.assertIsNone(self.app.host_seen_at)  # a refused LAN call is not a Host heartbeat
+
+    def test_lan_listener_blocks_forms_by_default_and_allows_when_opted_in(self):
+        import base64
+        import os
+        from unittest import mock
+        from urllib.parse import urlencode
+        from workdesk.owner_ui import csrf_value
+        owner_tok = "o" * 24
+        self.app = WorkbenchApp(self.db, host_token=HOST, dashboard_token="d" * 20, dashboard_workspace="ws",
+                                dashboard_principal="owner", owner_token=owner_tok, clock=self.clock, status_token=STATUS)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app, host_api=False))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        auth = "Basic " + base64.b64encode(f"owner:{owner_tok}".encode()).decode()
+
+        def post_form(path, data):
+            req = urllib.request.Request(self.base + path, data=data, method="POST",
+                                         headers={"Authorization": auth, "Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        form = urlencode({"csrf": csrf_value(owner_tok), "nonce": "lan1", "back": "/", "action": "add", "title": "LAN item"}).encode()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WORKBENCH_LAN_ALLOW_FORMS", None)
+            self.assertEqual(post_form("/owner/ops", form), 405)
+            self.assertEqual(post_form("/requester/ops", b"csrf=x"), 405)
+        with mock.patch.dict(os.environ, {"WORKBENCH_LAN_ALLOW_FORMS": "1"}):
+            # /owner/ops is now accepted (redirects or succeeds); Host API /v1/* still returns 405
+            from http.client import HTTPConnection
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request("POST", "/owner/ops", body=form, headers={
+                "Authorization": auth, "Content-Type": "application/x-www-form-urlencoded",
+                "Host": f"127.0.0.1:{server.server_port}",
+                "Origin": f"http://127.0.0.1:{server.server_port}",
+            })
+            self.assertEqual(conn.getresponse().status, 303)
+            conn.close()
+            self.assertEqual(self.call("/v1/wake/claim", token=HOST, method="POST",
+                                       data=json.dumps({"workspace_id": "ws"}).encode())[0], 405)
