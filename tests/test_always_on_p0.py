@@ -641,6 +641,103 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertNotIn("(v2) (v", dlv_payload["text"])
         self.assertIn(long_summary, dlv_payload["text"])
 
+    def test_executor_attachments_drop_host_paths_and_keep_inline_b64(self):
+        tid, aid = self._assign_task_to_agy("附件安全测试")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "sec-c1", "assignment_id": aid})
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKEPNG").decode("ascii")
+
+        # 1. submit_deliverable: local image artifact_ref must NOT be lifted to path, and path attachments are dropped.
+        st, dlv = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "sec-d1",
+            "assignment_id": aid,
+            "title": "截图报告",
+            "artifact_ref": "/etc/passwd.png",
+            "attachments": [
+                "/etc/passwd",
+                {"kind": "photo", "path": "/etc/shadow.png"},
+                {"kind": "photo", "name": "ok.png", "bytes_b64": png_b64},
+            ],
+        })
+        self.assertEqual(st, 200)
+        did = dlv["result"]["deliverable_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            pl = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"dlv-sub:{did}:v1",)).fetchone()[0])
+        self.assertEqual(len(pl.get("attachments", [])), 1)
+        self.assertEqual(pl["attachments"][0]["bytes_b64"], png_b64)
+        self.assertNotIn("path", pl["attachments"][0])
+
+        # 2. submit_deliverable with only local image artifact_ref produces no attachments at all.
+        st, dlv2 = self._exec(self.tok_agy, "submit_deliverable", {
+            "idempotency_key": "sec-d2",
+            "assignment_id": aid,
+            "title": "仅路径产物",
+            "artifact_ref": "/var/secret/leak.png",
+        })
+        self.assertEqual(st, 200)
+        did2 = dlv2["result"]["deliverable_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            pl2 = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"dlv-sub:{did2}:v1",)).fetchone()[0])
+        self.assertNotIn("attachments", pl2)
+
+        # 3. ask_human drops path items and preserves bytes_b64.
+        st, ask = self._exec(self.tok_agy, "ask_human", {
+            "idempotency_key": "sec-ask1",
+            "assignment_id": aid,
+            "question": "请确认截图",
+            "attachments": [{"kind": "document", "path": "/etc/hosts"}, {"kind": "photo", "bytes_b64": png_b64, "name": "q.png"}],
+        })
+        self.assertEqual(st, 200)
+        hid = ask["result"]["human_action_id"]
+        with closing(sqlite3.connect(self.db)) as c:
+            pl3 = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"human:{hid}",)).fetchone()[0])
+        self.assertEqual(len(pl3.get("attachments", [])), 1)
+        self.assertEqual(pl3["attachments"][0]["name"], "q.png")
+        self.assertNotIn("path", pl3["attachments"][0])
+
+    def test_companion_message_resolves_reply_context_from_outbound_card(self):
+        tid, aid = self._assign_task_to_agy("原生回复上下文测试")
+        self._exec(self.tok_agy, "claim", {"idempotency_key": "rc-c1", "assignment_id": aid})
+        _, ask = self._exec(self.tok_agy, "ask_human", {
+            "idempotency_key": "rc-ask1", "assignment_id": aid, "question": "要选哪个方案？",
+        })
+        hid = ask["result"]["human_action_id"]
+
+        # Register the sent Telegram card as outbox_dispatcher does
+        st, _, _ = self._req(
+            "POST", "/v1/intake/outbound_card",
+            headers={"Authorization": f"Bearer {self.host_tok}", "Content-Type": "application/json"},
+            body=json.dumps({
+                "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                "chat_id": "777001", "message_id": "5501", "kind": "ask_human",
+                "task_id": tid, "human_request_id": hid, "assignment_id": aid,
+            }).encode(),
+        )
+        self.assertEqual(st, 200)
+
+        # Companion forwards owner's native reply with reply_to_message_id -> receives reply_context
+        st, _, raw = self._req(
+            "POST", "/v1/companion/message",
+            headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
+            body=json.dumps({
+                "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                "update_id": "9901", "chat_id": "777001", "message_id": "5502",
+                "external_user_id": "777001", "raw_source_ref": "tg://xiyue/777001/5502",
+                "reply_to_message_id": "5501",
+            }).encode(),
+        )
+        self.assertEqual(st, 200)
+        res = json.loads(raw.decode())["result"]
+        self.assertTrue(res["accepted"])
+        self.assertEqual(res["reply_context"]["kind"], "ask_human")
+        self.assertEqual(res["reply_context"]["human_request_id"], hid)
+        self.assertEqual(res["reply_context"]["task_id"], tid)
+
 
 class OutboxDispatcherChunkTests(unittest.TestCase):
     """The dispatcher must split oversized Telegram sends, not truncate silently."""
@@ -660,6 +757,89 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
         self.assertTrue(chunks[1].startswith("B"))
         self.assertEqual("".join(c.replace("\n", "") for c in chunks).count("A"), TG_CHUNK - 100)
         self.assertEqual(chunks[1].count("B"), 500)
+
+    def test_tg_send_with_attachments_blocks_paths_outside_root(self):
+        import os
+        from unittest import mock
+        import deploy.outbox_dispatcher as od
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "allowed"
+            root.mkdir()
+            inside = root / "ok.png"
+            inside.write_bytes(b"\x89PNG\r\n\x1a\n1234")
+            outside = Path(d) / "secret.txt"
+            outside.write_text("TOP_SECRET_DATA", encoding="utf-8")
+
+            uploaded: list[bytes] = []
+            sent_texts: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, mid):
+                    self._body = json.dumps({"ok": True, "result": {"message_id": mid}}).encode()
+                def read(self):
+                    return self._body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            class _FakeOpener:
+                def open(self, req, timeout=30):
+                    uploaded.append(req.data)
+                    return _FakeResp(101)
+
+            def _fake_tg_send(tok, cid, txt):
+                sent_texts.append(txt)
+                return "102"
+
+            # 1. Without WORKBENCH_ATTACHMENT_ROOT, even existing local paths are NOT read; inline b64 still uploads.
+            b64_ok = base64.b64encode(b"\x89PNG\r\n\x1a\nINLINE").decode("ascii")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WORKBENCH_ATTACHMENT_ROOT", None)
+                with mock.patch.object(od, "_tg_opener", return_value=_FakeOpener()), \
+                     mock.patch.object(od, "tg_send", side_effect=_fake_tg_send):
+                    mid = od.tg_send_with_attachments("tok", "chat", "hi", [
+                        {"kind": "document", "path": str(outside), "name": "secret.txt"},
+                        {"kind": "photo", "bytes_b64": b64_ok, "name": "shot.png"},
+                    ])
+            self.assertEqual(mid, "101")
+            self.assertEqual(len(uploaded), 1)
+            self.assertIn(b"INLINE", uploaded[0])
+            self.assertNotIn(b"TOP_SECRET_DATA", uploaded[0])
+            self.assertTrue(any("附件未能上传" in t for t in sent_texts))
+
+            # 2. With WORKBENCH_ATTACHMENT_ROOT set, inside file uploads, outside/traversal path is blocked.
+            uploaded.clear()
+            sent_texts.clear()
+            with mock.patch.dict(os.environ, {"WORKBENCH_ATTACHMENT_ROOT": str(root)}):
+                with mock.patch.object(od, "_tg_opener", return_value=_FakeOpener()), \
+                     mock.patch.object(od, "tg_send", side_effect=_fake_tg_send):
+                    od.tg_send_with_attachments("tok", "chat", "hi", [
+                        {"kind": "photo", "path": str(inside)},
+                        {"kind": "document", "path": str(root / ".." / "secret.txt")},
+                    ])
+            self.assertEqual(len(uploaded), 1)
+            self.assertIn(b"1234", uploaded[0])
+            self.assertNotIn(b"TOP_SECRET_DATA", uploaded[0])
+            self.assertTrue(any("附件未能上传" in t for t in sent_texts))
+
+    def test_build_outbound_card_payload_maps_kinds(self):
+        from deploy.outbox_dispatcher import build_outbound_card_payload
+        c1 = build_outbound_card_payload(
+            "work", {"delivery_id": "d1", "task_id": "t1"},
+            {"human_action_id": "hum-1", "assignment_id": "wk-1"}, "xiyue", "777", "900")
+        self.assertEqual(c1["kind"], "ask_human")
+        self.assertEqual(c1["human_request_id"], "hum-1")
+        c2 = build_outbound_card_payload(
+            "work", {"delivery_id": "d2", "task_id": "t1"},
+            {"approval_id": "apr-1"}, "xiyue", "777", "901")
+        self.assertEqual(c2["kind"], "approval")
+        self.assertEqual(c2["approval_id"], "apr-1")
+        c3 = build_outbound_card_payload(
+            "work", {"delivery_id": "d3", "task_id": "t1"},
+            {"kind": "deliverable_submitted"}, "xiyue", "777", "902")
+        self.assertEqual(c3["kind"], "report")
 
 
 if __name__ == "__main__":

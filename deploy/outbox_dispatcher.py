@@ -163,14 +163,17 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
             except (ValueError, TypeError):
                 data = None
         if data is None and att.get("path"):
-            p = Path(att["path"])
-            if p.is_file():
+            root_env = (os.environ.get("WORKBENCH_ATTACHMENT_ROOT") or "").strip()
+            if root_env:
                 try:
-                    data = p.read_bytes()
-                    if not filename:
-                        filename = p.name
-                    suffix = p.suffix.lower()
-                except OSError:
+                    allowed_root = Path(root_env).resolve()
+                    resolved = Path(att["path"]).resolve(strict=True)
+                    if resolved.is_relative_to(allowed_root) and resolved.is_file():
+                        data = resolved.read_bytes()
+                        if not filename:
+                            filename = resolved.name
+                        suffix = resolved.suffix.lower()
+                except (OSError, ValueError, RuntimeError):
                     data = None
         if data is None:
             unsent.append(att)
@@ -196,7 +199,7 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
     tail = overflow
     if unsent:
         def _label(a: dict) -> str:
-            hint = a.get("name") or a.get("path") or ("inline bytes" if a.get("bytes_b64") else "file")
+            hint = a.get("name") or (Path(a["path"]).name if a.get("path") else ("inline bytes" if a.get("bytes_b64") else "file"))
             return f"（附件未能上传：{a.get('kind', 'file')} {hint}）"
         tail = (tail + "\n" + "\n".join(_label(a) for a in unsent)).strip()
     if not first_id or tail:
@@ -204,6 +207,38 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
         if not first_id:
             first_id = msg_id
     return first_id
+
+
+def build_outbound_card_payload(workspace: str, item: dict, payload: dict,
+                                bot_id: str, chat_id: str, msg_id: str) -> dict:
+    """Build /v1/intake/outbound_card registration body for a sent Telegram delivery."""
+    human_id = payload.get("human_action_id") or payload.get("human_request_id")
+    approval_id = payload.get("approval_id")
+    if human_id:
+        kind = "ask_human"
+    elif approval_id:
+        kind = "approval"
+    else:
+        kind = "report"
+    card: dict = {
+        "workspace_id": workspace,
+        "platform": "telegram",
+        "bot_id": str(bot_id),
+        "chat_id": str(chat_id),
+        "message_id": str(msg_id),
+        "kind": kind,
+        "delivery_id": item.get("delivery_id"),
+    }
+    task_id = item.get("task_id") or payload.get("task_id")
+    if task_id:
+        card["task_id"] = task_id
+    if human_id:
+        card["human_request_id"] = human_id
+    if approval_id:
+        card["approval_id"] = approval_id
+    if payload.get("assignment_id"):
+        card["assignment_id"] = payload["assignment_id"]
+    return card
 
 
 def main() -> int:
@@ -256,6 +291,11 @@ def main() -> int:
                 msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments)
             else:
                 msg_id = tg_send(token, chat_id, full_text)
+            try:
+                card_body = build_outbound_card_payload(workspace, item, payload, bot_id, chat_id, msg_id)
+                wb_post("/v1/intake/outbound_card", wb_token, card_body)
+            except Exception as exc:  # noqa: BLE001 - never block settle after Telegram send
+                print(f"outbound_card registration failed for {did}: {exc}", file=sys.stderr)
             wb_post("/v1/delivery/settle", wb_token, {
                 "workspace_id": workspace, "delivery_id": did, "status": "sent",
                 "provider_message_id": f"tg:{chat_id}:{msg_id}",

@@ -15,6 +15,7 @@ import base64
 import hmac
 import html
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -291,12 +292,15 @@ class WorkbenchApp:
         result = record_inbound(self.db, clock=self.clock, workspace_id=ws, platform=body["platform"],
                                 bot_id=self.companion_bot_id, update_id=body["update_id"], chat_id=body["chat_id"],
                                 message_id=body["message_id"], external_user_id=body["external_user_id"],
-                                raw_source_ref=body["raw_source_ref"], handled_inline=True)
+                                raw_source_ref=body["raw_source_ref"], handled_inline=True,
+                                reply_to_message_id=body.get("reply_to_message_id"))
         if result.get("wake_event_id"):
             self.dispatcher.settle(ws, result["wake_event_id"], HostOutcome("completed", f"companion:{self.companion_bot_id}"))
         if result.get("inbox_id") and result.get("accepted"):
             finish_inbound(self.db, workspace_id=ws, inbox_id=result["inbox_id"], ok=True, clock=self.clock)
-        return {"source_ref": body["raw_source_ref"], "accepted": bool(result.get("accepted")) or bool(result.get("duplicate"))}
+        return {"source_ref": body["raw_source_ref"],
+                "accepted": bool(result.get("accepted")) or bool(result.get("duplicate")),
+                "reply_context": result.get("reply_context")}
 
     def owner_form(self, form: dict) -> str:
         """Run one owner form; returns the success message (raises WorkbenchError on refusal)."""
@@ -465,9 +469,22 @@ def _event_dict(event):
                                            "source_ref", "created_at", "task_id")}
 
 
+def _sanitize_executor_attachments(raw: Any) -> list[dict]:
+    """HTTP /v1/executor/* callers must never pass host filesystem paths; keep only inline bytes_b64."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("bytes_b64"):
+            clean = {k: item[k] for k in ("kind", "name", "bytes_b64") if k in item}
+            out.append(clean)
+    return out
+
+
 def make_handler(app: WorkbenchApp, *, host_api: bool = True):
-    """host_api=False: the LAN listener — dashboard pages and /status/v1 only, no POST at all, so the
-    Host API (the only write path) never leaves loopback."""
+    """host_api=False: the LAN listener — read-only dashboard pages and /status/v1 by default
+    (POST returns 405 unless WORKBENCH_LAN_ALLOW_FORMS=1 explicitly enables /owner/ops & /requester/ops).
+    The Host API (/v1/*) never leaves loopback."""
     from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse
     from .dashboard import (render_calendar, render_dashboard, render_life, render_projects, render_schedules,
                             render_task, render_timeline)
@@ -679,6 +696,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             self.end_headers()
 
         def do_POST(self):
+            if not host_api and os.environ.get("WORKBENCH_LAN_ALLOW_FORMS") != "1":
+                return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             if self.path.split("?")[0] == "/owner/ops":
                 return self._owner_post()
             if self.path.split("?")[0] == "/requester/ops":
@@ -758,8 +777,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                   **{k: body[k] for k in ("assignment_id", "question", "title", "details",
                                                           "request_kind", "target", "urgency", "due_at",
                                                           "next_action", "completed_steps", "unverified",
-                                                          "blockers", "artifact_refs", "repo_ref",
-                                                          "attachments") if k in body}}
+                                                          "blockers", "artifact_refs", "repo_ref") if k in body}}
+                            if "attachments" in body:
+                                op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "request_approval":
                             op = {"op": "executor_request_approval", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "summary", "tool_name", "action_details",
@@ -768,7 +788,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "submit_deliverable":
                             op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
-                                                          "deliverable_id", "attachments") if k in body}}
+                                                          "deliverable_id") if k in body}}
+                            if "attachments" in body:
+                                op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})
@@ -867,7 +889,10 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
         l_host, _, l_port = lan_bind.rpartition(":")
         lan_server = ThreadingHTTPServer((l_host or "0.0.0.0", int(l_port)), make_handler(app, host_api=False))
         threading.Thread(target=lan_server.serve_forever, daemon=True).start()
-        print(f"WorkBench LAN (read-only dashboard + status) listening on {l_host}:{l_port}", flush=True)
+        lan_mode = ("dashboard + forms + status; Host API disabled"
+                    if os.environ.get("WORKBENCH_LAN_ALLOW_FORMS") == "1"
+                    else "read-only dashboard + status; POST disabled")
+        print(f"WorkBench LAN ({lan_mode}) listening on {l_host}:{l_port}", flush=True)
     status_bind = os.environ.get("WORKBENCH_STATUS_BIND")
     if status_bind and app.status_token:
         s_host, _, s_port = status_bind.rpartition(":")

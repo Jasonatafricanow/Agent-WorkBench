@@ -93,3 +93,61 @@ test('retryMemoryWrites handles 200 ok, 403 revoked grant, 4xx drop, and 5xx ret
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('xiyue-companion workbench.mjs forwards reply_to_message_id and returns reply_context', async () => {
+  const { createWorkbench } = await import('../host/xiyue-companion/workbench.mjs');
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      seen.push({ url: req.url, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        result: {
+          source_ref: body.raw_source_ref,
+          accepted: true,
+          reply_context: body.reply_to_message_id === '5501'
+            ? { kind: 'ask_human', task_id: 'tsk-1', human_request_id: 'hum-1' }
+            : null,
+        },
+      }));
+    });
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const prevUrl = process.env.WORKBENCH_URL;
+  const prevTok = process.env.WORKBENCH_COMPANION_TOKEN;
+  const prevWs = process.env.WORKBENCH_WORKSPACE;
+  const prevBot = process.env.WORKBENCH_COMPANION_BOT_ID;
+  process.env.WORKBENCH_URL = `http://127.0.0.1:${srv.address().port}`;
+  process.env.WORKBENCH_COMPANION_TOKEN = 'test-companion-tok';
+  process.env.WORKBENCH_WORKSPACE = 'work';
+  process.env.WORKBENCH_COMPANION_BOT_ID = 'xiyue';
+  try {
+    const DummyType = {
+      Object: () => ({}), Optional: () => ({}), Integer: () => ({}),
+      String: () => ({}), Array: () => ({}), Record: () => ({}), Any: () => ({}),
+    };
+    const wb = createWorkbench({ Type: DummyType, owner: '777001' });
+    wb.beginTurn({
+      update_id: 901,
+      chat: { id: 777001 },
+      message_id: 5502,
+      reply_to_message: { message_id: 5501 },
+    });
+    const out = await wb.recordInbound();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, '/v1/companion/message');
+    assert.equal(seen[0].body.reply_to_message_id, '5501');
+    assert.deepEqual(out.reply_context, { kind: 'ask_human', task_id: 'tsk-1', human_request_id: 'hum-1' });
+    assert.deepEqual(wb.replyContext(), out.reply_context);
+  } finally {
+    srv.close();
+    if (prevUrl === undefined) delete process.env.WORKBENCH_URL; else process.env.WORKBENCH_URL = prevUrl;
+    if (prevTok === undefined) delete process.env.WORKBENCH_COMPANION_TOKEN; else process.env.WORKBENCH_COMPANION_TOKEN = prevTok;
+    if (prevWs === undefined) delete process.env.WORKBENCH_WORKSPACE; else process.env.WORKBENCH_WORKSPACE = prevWs;
+    if (prevBot === undefined) delete process.env.WORKBENCH_COMPANION_BOT_ID; else process.env.WORKBENCH_COMPANION_BOT_ID = prevBot;
+  }
+});
