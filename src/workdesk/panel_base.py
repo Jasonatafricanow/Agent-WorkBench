@@ -85,7 +85,10 @@ main.wd-flow,.wd-flow{min-width:0;width:100%;max-width:none;margin:0;padding:0}
 
 /* Masthead (B style) */
 .wd-mast,.wd-mast-inner{display:grid;grid-template-columns:1fr auto;align-items:end;gap:20px;
-  padding:0 0 18px;margin:0 0 24px;border-bottom:1px solid var(--pb-line-strong)}
+  padding:0 0 12px;margin:0 0 16px;border-bottom:1px solid var(--pb-line-strong)}
+/* The spine already carries today's date: the masthead date beside it only repeated it */
+.wd-cols .wd-mast-r{display:none}
+.wd-cols .wd-mast{grid-template-columns:1fr}
 .wd-mast .wd-eyebrow,.wd-mast-inner .wd-eyebrow{font:600 11px/1 var(--pb-mono);letter-spacing:.14em;
   color:var(--pb-muted);text-transform:uppercase;display:block;margin-bottom:8px}
 .wd-mast h1,.wd-mast-inner h1,.wd-mast-inner .wd-mast-title{font:500 30px/1.15 var(--pb-font);letter-spacing:-.018em;margin:0;color:var(--pb-ink)}
@@ -178,8 +181,13 @@ section.wd-section,.wd-section{background:transparent!important;border:0!importa
   .wd-sheet{padding:22px 18px 60px}
   .wd-cols{grid-template-columns:1fr;gap:24px}
   .wd-spine{position:static;max-height:none;overflow:visible;padding-right:0;padding-bottom:18px;border-bottom:1px solid var(--pb-line-strong)}
-  .wd-spine-date{display:flex;align-items:baseline;gap:14px;padding-bottom:12px}
-  .wd-spine-day{font-size:40px}
+  .wd-spine-date{display:flex;align-items:baseline;gap:12px;padding-bottom:8px}
+  .wd-spine-day{font-size:28px}
+  .wd-spine-day sub{font-size:13px;vertical-align:2px}
+  .wd-cols{gap:14px}
+  .wd-spine{padding-bottom:10px}
+  .wd-mast .wd-eyebrow{display:none}
+  .wd-mast h1{font-size:24px}
   .wd-spine-month,.wd-spine-dow{margin-top:0}
   .wd-spine .wd-nav{flex-direction:row;flex-wrap:wrap;gap:4px 12px;margin-top:12px}
   .wd-spine .wd-nav a{padding:5px 10px;border-left:0;border-bottom:2px solid transparent;border-radius:3px}
