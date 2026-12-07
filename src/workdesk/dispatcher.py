@@ -6,11 +6,12 @@ Host about that event id; it is never blindly re-submitted.
 """
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .runtime_bridge import HostOutcome, WakeEvent
+from .runtime_bridge import HostOutcome, WakeEvent, is_lane_conflict
 from .storage import utc_now, write_transaction
 
 
@@ -35,7 +36,11 @@ class Dispatcher:
                             WHERE workspace_id=? AND status='leased' AND lease_until<=?""",
                          (now, workspace_id, now))
             # One live background Run per workspace. Chat turns answered inline run in their own
-            # per-chat lane on the Host and do not hold this lane.
+            # per-chat lane on the Host and do not hold this lane. This check is only the fast path:
+            # the invariant itself is the partial unique index `uq_wake_one_background_lease`
+            # (migration 0015), so it still holds if this code ever runs without SQLite's
+            # whole-database write lock (e.g. PostgreSQL READ COMMITTED, where two claimers can both
+            # see "no live lease" here).
             if conn.execute("""SELECT 1 FROM wake_events WHERE workspace_id=? AND status='leased'
                                AND COALESCE(host_run_ref,'')!='inline' AND COALESCE(host_run_ref,'') NOT LIKE 'executor:%'""",
                             (workspace_id,)).fetchone():
@@ -54,9 +59,22 @@ class Dispatcher:
                 except ValueError:  # a malformed row must not block the whole inbox
                     conn.execute("UPDATE wake_events SET status='failed', updated_at=? WHERE id=?", (now, row[1]))
                     continue
-                conn.execute("""UPDATE wake_events SET status='leased', attempts=attempts+1, lease_until=?, updated_at=?
-                                WHERE id=? AND status='pending'""", (_plus(now, lease_seconds), now, row[1]))
-                return event
+                # SAVEPOINT: on PostgreSQL a unique violation aborts the whole transaction, which would
+                # also discard the expiry/failed updates above. Rolling back to the savepoint keeps them.
+                conn.execute("SAVEPOINT lease")
+                try:
+                    leased = conn.execute(
+                        """UPDATE wake_events SET status='leased', attempts=attempts+1, lease_until=?, updated_at=?
+                           WHERE id=? AND status='pending'""", (_plus(now, lease_seconds), now, row[1])).rowcount
+                except sqlite3.IntegrityError as exc:
+                    conn.execute("ROLLBACK TO lease")
+                    conn.execute("RELEASE lease")
+                    if is_lane_conflict(exc):  # another claimer holds the lane: not our turn
+                        return None
+                    raise
+                conn.execute("RELEASE lease")
+                if leased:
+                    return event
             return None
 
     def settle(self, workspace_id: str, event_id: str, outcome: HostOutcome) -> None:

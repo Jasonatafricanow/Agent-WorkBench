@@ -543,15 +543,36 @@ class SqliteTaskService:
             raise InvalidOperation("idempotency_key required")
         payload_hash = _payload_hash(actor, operations)
         with (write_transaction(self._database) if _connection is None else nullcontext(_connection)) as conn:
-            prior = conn.execute(
-                "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",
-                (actor.workspace_id, idempotency_key)).fetchone()
-            if prior is not None:
+            now = self._clock()
+            # Claim the receipt first and let its primary key arbitrate. A prior SELECT would only be
+            # safe under SQLite's whole-database write lock; with row-level locking (PostgreSQL READ
+            # COMMITTED) two writers with the same key could both see "no receipt", both run the batch,
+            # and the loser would fail on the receipt insert instead of getting the stored result.
+            # The receipt row is written and filled in this same transaction, so nobody ever reads
+            # the placeholder.
+            # Unknown workspace: answer Forbidden before the insert. Catching the FK error afterwards would
+            # not port, because PostgreSQL aborts the transaction on it and the follow-up query fails too.
+            if conn.execute("SELECT 1 FROM workspaces WHERE id=?", (actor.workspace_id,)).fetchone() is None:
+                self._role(conn, actor)
+            claimed = conn.execute(
+                """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
+                   VALUES(?,?,?,'null',?) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING""",
+                (actor.workspace_id, idempotency_key, payload_hash, now)).rowcount
+            if not claimed:
+                prior = conn.execute(
+                    "SELECT payload_hash,result_json FROM command_receipts WHERE workspace_id=? AND idempotency_key=?",
+                    (actor.workspace_id, idempotency_key)).fetchone()
+                # Under READ COMMITTED (and SQLite) the conflicting INSERT waits for the winner, and this
+                # SELECT sees its committed receipt. Under REPEATABLE READ or stricter it would still read
+                # the transaction's first snapshot and find nothing: fail loudly instead of crashing on None.
+                if prior is None:
+                    raise RuntimeError("idempotency receipt not visible after conflict; "
+                                       "apply() requires READ COMMITTED (see ADR-0004)")
                 if prior["payload_hash"] != payload_hash:
                     raise IdempotencyConflict("idempotency key reused with a different payload")
                 return json.loads(prior["result_json"])
             role = self._role(conn, actor)
-            batch = _Batch(self, conn, actor, role, self._clock())
+            batch = _Batch(self, conn, actor, role, now)
             results = []
             for index, op in enumerate(operations):
                 try:
@@ -562,10 +583,11 @@ class SqliteTaskService:
                         self._denied(actor, f"apply:{op.get('op')}", exc.code)
                     raise
             batch.finish(results)
-            conn.execute(
-                """INSERT INTO command_receipts(workspace_id,idempotency_key,payload_hash,result_json,created_at)
-                   VALUES(?,?,?,?,?)""",
-                (actor.workspace_id, idempotency_key, payload_hash, _dumps(results), batch.now))
+            filled = conn.execute(
+                """UPDATE command_receipts SET result_json=? WHERE workspace_id=? AND idempotency_key=?""",
+                (_dumps(results), actor.workspace_id, idempotency_key)).rowcount
+            if filled != 1:  # never commit a placeholder receipt that would replay as None
+                raise RuntimeError("idempotency receipt was not filled")
             return results
 
     # ------------------------------------------------------------------ helpers
