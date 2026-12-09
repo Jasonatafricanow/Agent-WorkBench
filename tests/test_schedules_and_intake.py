@@ -368,11 +368,13 @@ class SchedulesWatchesAttachmentsRetractionTests(test_owner_console.OwnerConsole
     def test_the_assistant_name_is_configuration_not_code(self):
         import os
         from unittest import mock
-        self.assertIn('data-k="chat">助手</a>', self.get("/", self.owner_auth))
-        with mock.patch.dict(os.environ, {"WORKBENCH_ASSISTANT_NAME": "小管家"}):
-            self.assertIn('data-k="chat">小管家</a>', self.get("/", self.owner_auth))
-            from workdesk.dashboard import _source_word
-            self.assertEqual(_source_word("xiyue-automation:daily"), "小管家定时任务")
+        nav = json.dumps([{"href": "/chat", "label": "{assistant}", "key": "chat"}])
+        with mock.patch.dict(os.environ, {"WORKBENCH_NAV_LINKS_JSON": nav}):
+            self.assertIn('data-k="chat">助手</a>', self.get("/", self.owner_auth))
+            with mock.patch.dict(os.environ, {"WORKBENCH_ASSISTANT_NAME": "小管家"}):
+                self.assertIn('data-k="chat">小管家</a>', self.get("/", self.owner_auth))
+                from workdesk.dashboard import _source_word
+                self.assertEqual(_source_word("xiyue-automation:daily"), "小管家定时任务")
 
 
 for _name in [n for n in dir(test_owner_console.OwnerConsoleTests) if n.startswith("test_")]:

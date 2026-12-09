@@ -6,12 +6,37 @@ SMB/NFS shared by several writers.
 """
 from __future__ import annotations
 
+import importlib.resources as importlib_resources
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+_DB_RESOURCES = importlib_resources.files("workdesk").joinpath("_resources", "db")
 SCHEMA = Path(__file__).resolve().parents[2] / "db" / "schema.sql"
+MIGRATIONS = SCHEMA.parent / "migrations"
+
+
+def _schema_text() -> str:
+    res = _DB_RESOURCES.joinpath("schema.sql")
+    if res.is_file():
+        return res.read_text(encoding="utf-8")
+    return SCHEMA.read_text(encoding="utf-8")
+
+
+def _migration_entries() -> list[tuple[int, str, str]]:
+    mig_dir = _DB_RESOURCES.joinpath("migrations")
+    if mig_dir.is_dir():
+        items = []
+        for entry in sorted(mig_dir.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if len(name) >= 6 and name[:4].isdigit() and name[4] == "_" and name.endswith(".sql"):
+                items.append((int(name[:4]), name, entry.read_text(encoding="utf-8")))
+        return items
+    items = []
+    for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql")):
+        items.append((int(path.name[:4]), path.name, path.read_text(encoding="utf-8")))
+    return items
 
 
 def utc_now() -> str:
@@ -26,13 +51,11 @@ def connect(database: str | Path) -> sqlite3.Connection:
     return conn
 
 
-MIGRATIONS = SCHEMA.parent / "migrations"
-
-
 def _migration_files() -> list[tuple[int, Path]]:
     files = []
-    for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql")):
-        files.append((int(path.name[:4]), path))
+    if MIGRATIONS.is_dir():
+        for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql")):
+            files.append((int(path.name[:4]), path))
     return files
 
 
@@ -53,7 +76,7 @@ def migrate(database: str | Path, *, backup_to: str | Path | None = None) -> lis
         raise RuntimeError(f"SQLite >= 3.24 required, found {sqlite3.sqlite_version}")
     applied: list[int] = []
     current = schema_version(database)
-    pending = [(v, p) for v, p in _migration_files() if v > max(current, 1)]
+    pending = [(v, name, sql) for v, name, sql in _migration_entries() if v > max(current, 1)]
     if current >= 1 and pending and backup_to is not None:
         with closing(connect(database)) as src, closing(sqlite3.connect(str(backup_to))) as dst:
             src.backup(dst)
@@ -61,18 +84,18 @@ def migrate(database: str | Path, *, backup_to: str | Path | None = None) -> lis
         if current == 0:
             if str(database) != ":memory:":
                 conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+            conn.executescript(_schema_text())
         conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations(
                           version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)""")
         conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(1,'schema.sql',?)", (utc_now(),))
         if current == 0:
             applied.append(1)
-        for version, path in pending:
+        for version, name, sql in pending:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for statement in _statements(path.read_text(encoding="utf-8")):
+                for statement in _statements(sql):
                     conn.execute(statement)
-                conn.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (version, path.name, utc_now()))
+                conn.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (version, name, utc_now()))
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")

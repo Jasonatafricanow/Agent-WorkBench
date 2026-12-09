@@ -41,24 +41,39 @@ def _make_mrmem_handler(state: _MockMrMemState):
                 return self._reply(503, {"error": "mrmem_down"})
             length = int(self.headers.get("Content-Length") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if (body.get("scope"), body.get("collection")) != ("workbench", "memory"):
-                return self._reply(403, {"error": "bad_scope"})
-            if self.path == "/upsert":
-                if body.get("kind") != "aml-compiled-v1":
-                    return self._reply(400, {"error": "bad_kind"})
-                srcs = body.get("sources") or []
-                if not srcs or len(srcs[0].get("fingerprint", "")) != 64:
-                    return self._reply(400, {"error": "bad_sources"})
-                state.entries[body["id"]] = body
-                return self._reply(200, {"id": body["id"], "vector_indexed": True})
+            if self.path == "/add":
+                req_id = body.get("request_id")
+                msgs = body.get("messages") or []
+                if not req_id or not msgs or not isinstance(msgs[0].get("timestamp"), int):
+                    return self._reply(400, {"error": "bad_add_payload"})
+                state.entries[req_id] = {
+                    "id": req_id,
+                    "user_id": body.get("user_id"),
+                    "session_id": body.get("session_id"),
+                    "text": msgs[0]["content"],
+                    "timestamp": msgs[0]["timestamp"],
+                }
+                return self._reply(
+                    200,
+                    {
+                        "success": True,
+                        "request_id": req_id,
+                        "user_id": body.get("user_id"),
+                        "session_id": body.get("session_id"),
+                        "blocks": 1,
+                    },
+                )
             if self.path == "/search":
-                q = (body.get("text") or "").lower()
+                q = (body.get("query") or "").lower()
+                if body.get("profile") != "elastic":
+                    return self._reply(400, {"error": "missing_elastic_profile"})
                 hits = [
-                    {"id": v["id"], "kind": v["kind"], "text": v["text"], "sources": v["sources"], "score": 0.95}
+                    {"id": v["id"], "content": v["text"], "text": v["text"], "score": 0.95}
                     for v in state.entries.values()
                     if q in v["text"].lower()
                 ]
-                return self._reply(200, {"mode": "hybrid", "items": hits[: body.get("limit", 5)]})
+                hits.append({"id": "meta:no_recorded_evidence", "content": "empty", "score": 0.0})
+                return self._reply(200, {"data": hits[: body.get("top_k", 5) + 1]})
             return self._reply(404, {"error": "not_found"})
 
     return Handler
@@ -129,7 +144,7 @@ class MemoryBridgeTests(unittest.TestCase):
         })
         self.assertEqual(st, 200, wr)
         self.assertFalse(wr["result"]["queued"])
-        self.assertTrue(wr["result"]["vector_indexed"])
+        self.assertEqual(wr["result"]["blocks"], 1)
 
         st, sr = self._exec(self.tok_codex, "memory_search", {"query": "执行器租约", "limit": 5})
         self.assertEqual(st, 200, sr)

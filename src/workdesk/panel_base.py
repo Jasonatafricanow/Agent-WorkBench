@@ -2,6 +2,7 @@
 and C's spine/no-card agenda flow into the shared base so every WorkBench page reads as the same
 designed sheet (/, /calendar, /timeline, /projects). Each panel still sets its own --pb-* vars."""
 
+import json
 import os
 from html import escape
 
@@ -218,11 +219,31 @@ section.wd-section,.wd-section{background:transparent!important;border:0!importa
 }
 """
 
-HUB = '<nav class="pb-hub" aria-label="家里的面板"><b>家里的面板</b><a href="/app/piweb/chat" data-k="chat">{assistant}</a><a href="/app/piweb/manage" data-k="manage">管理</a><a href="/app/piweb/manage?tab=atlas" data-k="atlas">记忆图谱</a><a href="/app/workbench/" data-k="workbench">工作台</a><a href="/app/nutrition/" data-k="nutrition">家庭健康</a><a href="/app/stock/" data-k="stock">涨停</a><a href="/app/proxypanel/" data-k="proxy">旁路代理</a></nav>'
+def nav_links() -> list[dict[str, str]]:
+    """Optional cross-panel navigation links from WORKBENCH_NAV_LINKS_JSON (default empty)."""
+    raw = (os.environ.get("WORKBENCH_NAV_LINKS_JSON") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        href = str(item.get("href") or "").strip()
+        label = str(item.get("label") or "").strip()
+        key = str(item.get("key") or "").strip()
+        if href and label:
+            out.append({"href": href, "label": label, "key": key})
+    return out
 
 
 def assistant_name() -> str:
-    """What this household calls its assistant (WORKBENCH_ASSISTANT_NAME, default 助手): configuration, not code."""
+    """What this deployment calls its assistant (WORKBENCH_ASSISTANT_NAME, default 助手)."""
     name = os.environ.get("WORKBENCH_ASSISTANT_NAME", "").strip()
     return name[:20] if name else "助手"
 
@@ -249,5 +270,18 @@ def url_for(path: str) -> str:
 
 
 def hub(active: str) -> str:
-    """The bar back to the other panels, with this one marked."""
-    return HUB.replace("{assistant}", escape(assistant_name()), 1).replace(f'data-k="{active}"', f'data-k="{active}" aria-current="page"', 1)
+    """Optional cross-panel navigation bar configured via WORKBENCH_NAV_LINKS_JSON."""
+    links = nav_links()
+    if not links:
+        return ""
+    title = escape(os.environ.get("WORKBENCH_HUB_TITLE", "WorkBench").strip() or "WorkBench")
+    asst = escape(assistant_name())
+    anchors = []
+    for item in links:
+        href = escape(item["href"], quote=True)
+        label = escape(item["label"].replace("{assistant}", asst))
+        key = item["key"]
+        curr = ' aria-current="page"' if key and key == active else ""
+        k_attr = f' data-k="{escape(key, quote=True)}"' if key else ""
+        anchors.append(f'<a href="{href}"{k_attr}{curr}>{label}</a>')
+    return f'<nav class="pb-hub" aria-label="{title}"><b>{title}</b>{"".join(anchors)}</nav>'
