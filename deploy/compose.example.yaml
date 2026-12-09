@@ -1,32 +1,34 @@
-# Example only — review paths, network and secrets before using on the NAS.
+# Minimal standalone WorkBench + Outbox Worker example.
+# Copy deploy/workbench.env.example to deploy/workbench.env and fill in tokens before starting.
 services:
   workbench:
-    build: { context: .., dockerfile: deploy/Dockerfile }
+    build:
+      context: ..
+      dockerfile: Dockerfile
     container_name: workbench
     restart: unless-stopped
     init: true
-    # Bind to the host loopback / Tailscale interface only; this is not an Internet API.
+    # Bind to the host loopback interface only; front with a reverse proxy or Tailscale if needed.
     ports: ["127.0.0.1:8790:8790"]
-    extra_hosts: ["host.docker.internal:host-gateway"]
-    volumes: ["/vol1/1000/personal-apps/data/workbench:/data"]
-    env_file: ["/vol1/1000/personal-apps/config/workbench.env"]   # WORKBENCH_HOST_TOKEN, WORKBENCH_DASHBOARD_*
+    volumes: ["./data:/data"]
+    env_file: ["./workbench.env"]
     logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
 
-  workbot:
-    # Reuses the Pi runtime image; a separate process, agent dir, sessions and Telegram token from the companion bot.
-    image: xiyue-pi-runtime:1.5.2-full
-    container_name: workbot
+  workbench-outbox:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: workbench-outbox
     restart: unless-stopped
     init: true
-    network_mode: host
-    working_dir: /workbot/app
-    command: ["node", "gateway.mjs"]
-    volumes:
-      - "../host/pi-workbot:/workbot/app:ro"
-      - "/vol1/1000/personal-apps/data/workbot/agent:/workbot/agent"        # settings.json, auth.json, WORKBOT.md
-      - "/vol1/1000/personal-apps/data/workbot/workspace:/workbot/workspace" # chats, ledger.jsonl
+    depends_on:
+      workbench:
+        condition: service_healthy
+    command: ["dispatch-outbox", "--interval-seconds", "15"]
+    # Pure HTTP API worker; does not mount the SQLite /data volume.
+    healthcheck:
+      disable: true
+    env_file: ["./workbench.env"]
     environment:
-      WORKBOT_ENV_FILES: /workbot/agent/workbot.env
-      PI_RUNTIME: /opt/xiyue-runtime
-      WORKBENCH_URL: http://127.0.0.1:8790
+      WORKBENCH_URL: http://workbench:8790
     logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
