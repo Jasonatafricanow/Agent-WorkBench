@@ -167,7 +167,10 @@ class WorkbenchApp:
             "/v1/delivery/claim": lambda: self.delivery.claim(workspace_id=ws, limit=int(body.get("limit", 10))),
             "/v1/delivery/settle": lambda: self.delivery.settle(
                 workspace_id=ws, delivery_id=body["delivery_id"], status=body["status"],
-                provider_message_id=body.get("provider_message_id")),
+                provider_message_id=body.get("provider_message_id"),
+                delivered_at=body.get("delivered_at"),
+                fail_reason=body.get("fail_reason")),
+            "/v1/delivery/callbacks/flush": lambda: self._flush_delivery_callbacks(body),
             "/v1/delivery/report": lambda: self.delivery.report(workspace_id=ws),
             "/v1/memory/authorize": lambda: self._memory_authorize(body),
             "/v1/memory/enqueue": lambda: self.memory.enqueue(
@@ -199,6 +202,19 @@ class WorkbenchApp:
             return routes[path]()
         except KeyError as exc:
             raise InvalidOperation(f"missing field {exc}") from exc
+
+    def _flush_delivery_callbacks(self, body: dict) -> dict:
+        from .outboxes import flush_delivery_callbacks
+        mr_url = (body.get("mr_url") or os.environ.get("MR_HTTP_URL") or "").strip()
+        mr_token = (body.get("mr_token") or os.environ.get("MR_HTTP_TOKEN") or "").strip() or None
+        limit = int(body.get("limit", 20))
+        return flush_delivery_callbacks(
+            self.db,
+            mr_url=mr_url,
+            mr_token=mr_token,
+            limit=limit,
+            clock=self.clock,
+        )
 
     def _claim(self, ws: str, lease_seconds: int) -> dict | None:
         event = _event_dict(self.dispatcher.claim(ws, lease_seconds=lease_seconds))
@@ -815,7 +831,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 return self._send(404, {"code": "NOT_FOUND"})
             except WorkbenchError as exc:
                 status = {"NOT_FOUND": 404, "FORBIDDEN": 403, "VERSION_CONFLICT": 409,
-                          "IDEMPOTENCY_CONFLICT": 409}.get(exc.code, 422)
+                          "IDEMPOTENCY_CONFLICT": 409, "CONFLICT": 409,
+                          "delivery_dedupe_conflict": 409}.get(exc.code, 422)
                 return self._send(status, {"ok": False, "error": exc.to_dict()})
             except (ValueError, TypeError) as exc:
                 return self._send(422, {"ok": False, "error": {"code": "INVALID", "message": str(exc)[:300]}})

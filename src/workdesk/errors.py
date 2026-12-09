@@ -40,3 +40,12 @@ class VersionConflict(WorkbenchError):
 
 class IdempotencyConflict(WorkbenchError):
     code = "IDEMPOTENCY_CONFLICT"
+
+
+class ConflictError(WorkbenchError):
+    code = "CONFLICT"
+
+    def __init__(self, message: str = "", *, code: str | None = None, **details):
+        if code:
+            self.code = code
+        super().__init__(message, **details)
