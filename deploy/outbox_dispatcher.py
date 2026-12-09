@@ -209,6 +209,61 @@ def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachment
     return first_id
 
 
+def format_telegram_text(payload: dict, text: str) -> str:
+    """Format outbound Telegram text; Mind-Runtime proactive companion messages omit the [WorkBench] prefix."""
+    if isinstance(payload, dict) and payload.get("kind") == "mr_proactive":
+        return text
+    return f"[WorkBench]\n{text}"
+
+
+def notify_mind_runtime_receipt(
+    mr_url: str,
+    mr_token: str | None,
+    mr_meta: dict,
+    *,
+    ok: bool,
+    receipt_id: str = "",
+    fail_reason: str = "delivery_failed",
+) -> None:
+    """Callback Mind-Runtime /v1/proactive/commit or /v1/proactive/abort directly (bypassing HTTP proxies)."""
+    if not mr_url or not isinstance(mr_meta, dict):
+        return
+    agent_id = str(mr_meta.get("agent_id") or "").strip()
+    wake_id = str(mr_meta.get("wake_id") or "").strip()
+    if not agent_id or not wake_id:
+        return
+    if ok:
+        path = "/v1/proactive/commit"
+        body: dict[str, object] = {
+            "agent_id": agent_id,
+            "wake_id": wake_id,
+            "delivery_receipt_id": receipt_id,
+            "channel": "telegram",
+        }
+    else:
+        path = "/v1/proactive/abort"
+        body = {
+            "agent_id": agent_id,
+            "wake_id": wake_id,
+            "reason": fail_reason or "delivery_failed",
+        }
+    headers = {"Content-Type": "application/json"}
+    if mr_token:
+        headers["Authorization"] = f"Bearer {mr_token}"
+    req = urllib.request.Request(
+        mr_url.rstrip("/") + path,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=15) as resp:
+            resp.read()
+    except Exception as exc:  # noqa: BLE001 - never block outbox_dispatcher settle
+        print(f"mind_runtime receipt callback failed ({path} wake={wake_id}): {exc}", file=sys.stderr)
+
+
 def build_outbound_card_payload(workspace: str, item: dict, payload: dict,
                                 bot_id: str, chat_id: str, msg_id: str) -> dict:
     """Build /v1/intake/outbound_card registration body for a sent Telegram delivery."""
@@ -242,72 +297,95 @@ def build_outbound_card_payload(workspace: str, item: dict, payload: dict,
 
 
 def main() -> int:
-    lock = open(LOCK_FILE, "w")
-    if fcntl is not None:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0
-    wb_env = read_env(WB_ENV)
-    tg_env = read_env(TG_ENV)
-    wb_token = os.environ.get("WORKBENCH_HOST_TOKEN") or wb_env.get("WORKBENCH_HOST_TOKEN")
-    companion_bot_token = os.environ.get("XIYUE_BOT_TOKEN") or tg_env.get("XIYUE_BOT_TOKEN")
-    workbot_token = os.environ.get("WORKBOT_TELEGRAM_TOKEN") or wb_env.get("WORKBOT_TELEGRAM_TOKEN") or tg_env.get("WORKBOT_TELEGRAM_TOKEN")
-    if not wb_token or not (companion_bot_token or workbot_token):
-        print("missing required env tokens", file=sys.stderr)
-        return 1
-    workspace = os.environ.get("WORKBENCH_WORKSPACE") or wb_env.get("WORKBENCH_DASHBOARD_WORKSPACE") or "work"
-    claimed = wb_post("/v1/delivery/claim", wb_token, {"workspace_id": workspace, "limit": 10}).get("result") or []
-    sent, failed, deferred = 0, 0, 0
-    for item in claimed:
-        did = item["delivery_id"]
-        if item.get("channel") != "telegram":
-            wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
-            failed += 1
-            continue
-        ident = tg_identity(item["recipient_id"])
-        payload = item.get("payload") if isinstance(item.get("payload"), dict) else json.loads(item.get("payload_json") or "{}")
-        text = (payload.get("text") or "").strip()
-        if not text:
-            wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
-            failed += 1
-            continue
-        if not ident:
-            # Recipient has no Telegram binding (uses fnOS Web Requester Portal); settle cleanly as cancelled
-            wb_post("/v1/delivery/settle", wb_token, {
-                "workspace_id": workspace, "delivery_id": did,
-                "status": "cancelled", "provider_message_id": "web-portal-only",
-            })
-            continue
-        bot_id, chat_id = ident
-        token = workbot_token if (bot_id != "xiyue" and workbot_token) else companion_bot_token
-        if not token:
-            deferred += 1
-            continue
-        attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
-        try:
-            full_text = f"[WorkBench]\n{text}"
-            if attachments:
-                msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments)
-            else:
-                msg_id = tg_send(token, chat_id, full_text)
+    with open(LOCK_FILE, "w") as lock:
+        if fcntl is not None:
             try:
-                card_body = build_outbound_card_payload(workspace, item, payload, bot_id, chat_id, msg_id)
-                wb_post("/v1/intake/outbound_card", wb_token, card_body)
-            except Exception as exc:  # noqa: BLE001 - never block settle after Telegram send
-                print(f"outbound_card registration failed for {did}: {exc}", file=sys.stderr)
-            wb_post("/v1/delivery/settle", wb_token, {
-                "workspace_id": workspace, "delivery_id": did, "status": "sent",
-                "provider_message_id": f"tg:{chat_id}:{msg_id}",
-            })
-            sent += 1
-        except Exception as exc:
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+        wb_env = read_env(WB_ENV)
+        tg_env = read_env(TG_ENV)
+        wb_token = os.environ.get("WORKBENCH_HOST_TOKEN") or wb_env.get("WORKBENCH_HOST_TOKEN")
+        companion_bot_token = os.environ.get("XIYUE_BOT_TOKEN") or tg_env.get("XIYUE_BOT_TOKEN")
+        workbot_token = os.environ.get("WORKBOT_TELEGRAM_TOKEN") or wb_env.get("WORKBOT_TELEGRAM_TOKEN") or tg_env.get("WORKBOT_TELEGRAM_TOKEN")
+        mr_url = (os.environ.get("MR_HTTP_URL") or wb_env.get("MR_HTTP_URL") or tg_env.get("MR_HTTP_URL") or "").strip()
+        mr_token = (os.environ.get("MR_HTTP_TOKEN") or wb_env.get("MR_HTTP_TOKEN") or tg_env.get("MR_HTTP_TOKEN") or "").strip() or None
+        if not wb_token or not (companion_bot_token or workbot_token):
+            print("missing required env tokens", file=sys.stderr)
+            return 1
+        workspace = os.environ.get("WORKBENCH_WORKSPACE") or wb_env.get("WORKBENCH_DASHBOARD_WORKSPACE") or "work"
+        claimed = wb_post("/v1/delivery/claim", wb_token, {"workspace_id": workspace, "limit": 10}).get("result") or []
+        sent, failed, deferred = 0, 0, 0
+        for item in claimed:
+            did = item["delivery_id"]
+            payload = item.get("payload") if isinstance(item.get("payload"), dict) else json.loads(item.get("payload_json") or "{}")
+            mr_meta = payload.get("mr_proactive") if isinstance(payload, dict) and isinstance(payload.get("mr_proactive"), dict) else None
+            if item.get("channel") != "telegram":
                 wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
-            failed += 1
-    if sent or failed:
-        print(json.dumps({"claimed": len(claimed), "sent": sent, "failed": failed, "deferred": deferred}))
-    return 0
+                if mr_meta is not None:
+                    notify_mind_runtime_receipt(mr_url, mr_token, mr_meta, ok=False, fail_reason="unsupported_channel")
+                failed += 1
+                continue
+            ident = tg_identity(item["recipient_id"])
+            text = (payload.get("text") or "").strip() if isinstance(payload, dict) else ""
+            if not text:
+                wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
+                if mr_meta is not None:
+                    notify_mind_runtime_receipt(mr_url, mr_token, mr_meta, ok=False, fail_reason="empty_text")
+                failed += 1
+                continue
+            if not ident:
+                # Recipient has no Telegram binding (uses fnOS Web Requester Portal); settle cleanly as cancelled
+                wb_post("/v1/delivery/settle", wb_token, {
+                    "workspace_id": workspace, "delivery_id": did,
+                    "status": "cancelled", "provider_message_id": "web-portal-only",
+                })
+                if mr_meta is not None:
+                    notify_mind_runtime_receipt(mr_url, mr_token, mr_meta, ok=False, fail_reason="no_telegram_identity")
+                continue
+            bot_id, chat_id = ident
+            if isinstance(payload, dict) and payload.get("kind") == "mr_proactive":
+                token = companion_bot_token
+            else:
+                token = workbot_token if (bot_id != "xiyue" and workbot_token) else companion_bot_token
+            if not token:
+                deferred += 1
+                continue
+            attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
+            try:
+                full_text = format_telegram_text(payload, text)
+                if attachments:
+                    msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments)
+                else:
+                    msg_id = tg_send(token, chat_id, full_text)
+                if not (isinstance(payload, dict) and payload.get("kind") == "mr_proactive"):
+                    try:
+                        card_body = build_outbound_card_payload(workspace, item, payload, bot_id, chat_id, msg_id)
+                        wb_post("/v1/intake/outbound_card", wb_token, card_body)
+                    except Exception as exc:  # noqa: BLE001 - never block settle after Telegram send
+                        print(f"outbound_card registration failed for {did}: {exc}", file=sys.stderr)
+                wb_post("/v1/delivery/settle", wb_token, {
+                    "workspace_id": workspace, "delivery_id": did, "status": "sent",
+                    "provider_message_id": f"tg:{chat_id}:{msg_id}",
+                })
+                if mr_meta is not None:
+                    notify_mind_runtime_receipt(
+                        mr_url, mr_token, mr_meta,
+                        ok=True, receipt_id=f"wb:{did}:tg:{chat_id}:{msg_id}",
+                    )
+                sent += 1
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403):
+                    wb_post("/v1/delivery/settle", wb_token, {"workspace_id": workspace, "delivery_id": did, "status": "failed"})
+                    if mr_meta is not None:
+                        notify_mind_runtime_receipt(
+                            mr_url, mr_token, mr_meta,
+                            ok=False, fail_reason=f"telegram_http_{exc.code}",
+                        )
+                failed += 1
+        if sent or failed:
+            print(json.dumps({"claimed": len(claimed), "sent": sent, "failed": failed, "deferred": deferred}))
+        return 0
 
 
 if __name__ == "__main__":

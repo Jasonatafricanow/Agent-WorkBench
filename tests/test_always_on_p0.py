@@ -841,6 +841,185 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
             {"kind": "deliverable_submitted"}, "xiyue", "777", "902")
         self.assertEqual(c3["kind"], "report")
 
+    def test_format_telegram_text_omits_prefix_for_mr_proactive(self):
+        from deploy.outbox_dispatcher import format_telegram_text
+        self.assertEqual(
+            format_telegram_text({"kind": "mr_proactive", "text": "晚风挺舒服的"}, "晚风挺舒服的"),
+            "晚风挺舒服的",
+        )
+        self.assertEqual(
+            format_telegram_text({"kind": "deliverable_submitted"}, "已提交报告"),
+            "[WorkBench]\n已提交报告",
+        )
+        self.assertEqual(
+            format_telegram_text({}, "常规通知"),
+            "[WorkBench]\n常规通知",
+        )
+
+    def test_notify_mind_runtime_receipt_commit_abort_and_bypass_proxy(self):
+        import io
+        import os
+        import urllib.error
+        from http.server import BaseHTTPRequestHandler
+        from unittest import mock
+        import deploy.outbox_dispatcher as od
+
+        received: list[dict] = []
+
+        class _MrHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body,
+                })
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MrHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        mr_url = f"http://127.0.0.1:{port}/"
+        try:
+            # Force broken HTTP_PROXY/HTTPS_PROXY to prove notify_mind_runtime_receipt uses ProxyHandler({}).
+            with mock.patch.dict(os.environ, {
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "HTTPS_PROXY": "http://127.0.0.1:1",
+                "http_proxy": "http://127.0.0.1:1",
+                "https_proxy": "http://127.0.0.1:1",
+            }):
+                # Missing url / missing keys are silent no-ops
+                od.notify_mind_runtime_receipt("", "tok", {"agent_id": "xiyue", "wake_id": "w0"}, ok=True, receipt_id="r0")
+                od.notify_mind_runtime_receipt(mr_url, "tok", {"agent_id": "xiyue"}, ok=True, receipt_id="r0")
+                self.assertEqual(len(received), 0)
+
+                # Commit on successful delivery
+                od.notify_mind_runtime_receipt(
+                    mr_url, "mr-secret", {"agent_id": "xiyue", "wake_id": "wake-42"},
+                    ok=True, receipt_id="wb:dlv-9:tg:777001:321",
+                )
+                # Abort on permanent failure
+                od.notify_mind_runtime_receipt(
+                    mr_url, "mr-secret", {"agent_id": "xiyue", "wake_id": "wake-43"},
+                    ok=False, fail_reason="telegram_http_403",
+                )
+
+            self.assertEqual(len(received), 2)
+            self.assertEqual(received[0]["path"], "/v1/proactive/commit")
+            self.assertEqual(received[0]["auth"], "Bearer mr-secret")
+            self.assertEqual(received[0]["body"], {
+                "agent_id": "xiyue",
+                "wake_id": "wake-42",
+                "delivery_receipt_id": "wb:dlv-9:tg:777001:321",
+                "channel": "telegram",
+            })
+            self.assertEqual(received[1]["path"], "/v1/proactive/abort")
+            self.assertEqual(received[1]["auth"], "Bearer mr-secret")
+            self.assertEqual(received[1]["body"], {
+                "agent_id": "xiyue",
+                "wake_id": "wake-43",
+                "reason": "telegram_http_403",
+            })
+
+            # End-to-end main() dispatch for mr_proactive: no [WorkBench] header, commit on sent, abort on 403 & empty text
+            received.clear()
+            wb_calls: list[tuple[str, dict]] = []
+            tg_calls: list[tuple[str, str, str]] = []
+
+            def _fake_wb_post(path, token, payload):
+                wb_calls.append((path, payload))
+                if path == "/v1/delivery/claim":
+                    return {
+                        "result": [
+                            {
+                                "delivery_id": "dlv-ok",
+                                "channel": "telegram",
+                                "recipient_id": "owner",
+                                "payload": {
+                                    "kind": "mr_proactive",
+                                    "text": "雨停了，记得早点休息呀",
+                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-ok"},
+                                },
+                            },
+                            {
+                                "delivery_id": "dlv-403",
+                                "channel": "telegram",
+                                "recipient_id": "owner",
+                                "payload": {
+                                    "kind": "mr_proactive",
+                                    "text": "会被 403 拦截",
+                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-403"},
+                                },
+                            },
+                            {
+                                "delivery_id": "dlv-empty",
+                                "channel": "telegram",
+                                "recipient_id": "owner",
+                                "payload": {
+                                    "kind": "mr_proactive",
+                                    "text": "   ",
+                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-empty"},
+                                },
+                            },
+                        ]
+                    }
+                return {"ok": True}
+
+            def _fake_tg_send(bot_token, chat_id, text):
+                tg_calls.append((bot_token, chat_id, text))
+                if "403" in text:
+                    raise urllib.error.HTTPError(
+                        "https://api.telegram.org/sendMessage", 403, "Forbidden", {}, io.BytesIO(b"")
+                    )
+                return "888"
+
+            with tempfile.TemporaryDirectory() as d:
+                lock_path = Path(d) / "dispatcher.lock"
+                missing_env = Path(d) / "missing.env"
+                with mock.patch.object(od, "LOCK_FILE", lock_path), \
+                     mock.patch.object(od, "WB_ENV", missing_env), \
+                     mock.patch.object(od, "TG_ENV", missing_env), \
+                     mock.patch.object(od, "wb_post", side_effect=_fake_wb_post), \
+                     mock.patch.object(od, "tg_identity", return_value=("xiyue", "777001")), \
+                     mock.patch.object(od, "tg_send", side_effect=_fake_tg_send), \
+                     mock.patch.dict(os.environ, {
+                         "WORKBENCH_HOST_TOKEN": "wb-host-tok",
+                         "XIYUE_BOT_TOKEN": "xiyue-tg-tok",
+                         "WORKBOT_TELEGRAM_TOKEN": "workbot-tg-tok",
+                         "MR_HTTP_URL": mr_url,
+                         "MR_HTTP_TOKEN": "mr-secret",
+                         "WORKBENCH_WORKSPACE": "work",
+                     }, clear=False):
+                    rc = od.main()
+            self.assertEqual(rc, 0)
+            # Sent via XIYUE_BOT_TOKEN without [WorkBench] header
+            self.assertEqual(tg_calls[0], ("xiyue-tg-tok", "777001", "雨停了，记得早点休息呀"))
+            self.assertFalse(any(p == "/v1/intake/outbound_card" for p, _ in wb_calls))
+            settle_calls = [pl for p, pl in wb_calls if p == "/v1/delivery/settle"]
+            self.assertEqual(len(settle_calls), 3)
+            self.assertEqual(settle_calls[0]["status"], "sent")
+            self.assertEqual(settle_calls[0]["provider_message_id"], "tg:777001:888")
+            self.assertEqual(settle_calls[1]["status"], "failed")
+            self.assertEqual(settle_calls[2]["status"], "failed")
+            # MR callbacks: commit for dlv-ok, abort for dlv-403 & dlv-empty
+            self.assertEqual(len(received), 3)
+            self.assertEqual(received[0]["path"], "/v1/proactive/commit")
+            self.assertEqual(received[0]["body"]["delivery_receipt_id"], "wb:dlv-ok:tg:777001:888")
+            self.assertEqual(received[1]["path"], "/v1/proactive/abort")
+            self.assertEqual(received[1]["body"], {"agent_id": "xiyue", "wake_id": "wk-403", "reason": "telegram_http_403"})
+            self.assertEqual(received[2]["path"], "/v1/proactive/abort")
+            self.assertEqual(received[2]["body"], {"agent_id": "xiyue", "wake_id": "wk-empty", "reason": "empty_text"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
