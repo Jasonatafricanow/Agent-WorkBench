@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-workbench-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "SQL business-state service for a multi-agent workbench"
 requires-python = ">=3.12"
 dependencies = []
@@ -12,11 +12,17 @@ dependencies = []
 [project.optional-dependencies]
 mcp = ["mcp>=1.0"]
 
+[project.scripts]
+workdesk = "workdesk.__main__:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+workdesk = ["_resources/db/*.sql", "_resources/db/migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

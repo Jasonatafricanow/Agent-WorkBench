@@ -13,4 +13,19 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e .
       - run: python -m unittest discover -s tests -v
+      - run: python -m unittest discover -s host/coding-progress -p "test_*.py" -v
       - run: python -m compileall -q src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs
+      - name: Clean Wheel Cold-Start Gate
+        run: |
+          python -m pip install build
+          python -m build --wheel
+          WHL="$(ls dist/*.whl | head -n 1)"
+          TMP_DIR="$(mktemp -d)"
+          python -m venv "$TMP_DIR/venv"
+          "$TMP_DIR/venv/bin/pip" install --no-index "$WHL"
+          (cd "$TMP_DIR" && "$TMP_DIR/venv/bin/workdesk" --db "$TMP_DIR/wheel_gate.sqlite" migrate)
+          (cd "$TMP_DIR" && "$TMP_DIR/venv/bin/workdesk" --db "$TMP_DIR/wheel_gate.sqlite" verify)

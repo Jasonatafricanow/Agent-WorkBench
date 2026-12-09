@@ -1,0 +1,14 @@
+{
+  "name": "@agent-workbench/mind-runtime-companion",
+  "version": "0.2.0",
+  "description": "Standalone daemon host for Mind-Runtime proactive companion ticks and WorkBench delivery",
+  "type": "module",
+  "bin": {
+    "wb-mr-companion": "./daemon.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "dependencies": {}
+}

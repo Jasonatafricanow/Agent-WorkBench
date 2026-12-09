@@ -214,8 +214,8 @@ class MigrationPreStepTests(unittest.TestCase):
                 c.commit()
             self.assertEqual(schema_version(db), 8)
             applied = migrate(db)
-            self.assertEqual(applied, [9, 10, 11, 12, 13, 14, 15])
-            self.assertEqual(schema_version(db), 15)
+            self.assertEqual(applied, [9, 10, 11, 12, 13, 14, 15, 16])
+            self.assertEqual(schema_version(db), 16)
             with closing(sqlite3.connect(db)) as c, c:
                 tbl = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='credential_uses'").fetchone()
                 self.assertIsNotNone(tbl)
@@ -250,8 +250,8 @@ class MigrationPreStepTests(unittest.TestCase):
                 _wake(c, "bg-new", "leased", updated_at="2026-11-17T01:30:00Z")
                 c.commit()
             self.assertEqual(schema_version(db), 14)
-            self.assertEqual(migrate(db), [15])
-            self.assertEqual(schema_version(db), 15)
+            self.assertEqual(migrate(db), [15, 16])
+            self.assertEqual(schema_version(db), 16)
             with closing(sqlite3.connect(db)) as c:
                 self.assertEqual(c.execute("SELECT title FROM tasks WHERE id='t-keep'").fetchone(), ("Keep Me",))
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM credential_uses").fetchone(), (1,))

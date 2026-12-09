@@ -43,9 +43,29 @@ class LifeStateAdapter:
             return None
 
     def _fetch(self) -> dict:
+        import ipaddress
+        import urllib.parse
+
         request = urllib.request.Request(self.url, headers={"Authorization": f"Bearer {self.token}"})
-        with self._open(request, timeout=self.timeout) as response:
-            body = json.loads(response.read())
+        if self._open is urllib.request.urlopen and self.url:
+            host = (urllib.parse.urlsplit(self.url).hostname or "").strip().lower().rstrip(".")
+            is_local = host in ("localhost", "host.docker.internal") or host.endswith(".local")
+            if not is_local and host:
+                try:
+                    ip = ipaddress.ip_address(host)
+                    is_local = bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+                except ValueError:
+                    is_local = "." not in host
+            if is_local:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(request, timeout=self.timeout) as response:
+                    body = json.loads(response.read())
+            else:
+                with self._open(request, timeout=self.timeout) as response:
+                    body = json.loads(response.read())
+        else:
+            with self._open(request, timeout=self.timeout) as response:
+                body = json.loads(response.read())
         if not isinstance(body, dict) or body.get("contract") != CONTRACT:
             raise ValueError("unexpected contract")
         return body
