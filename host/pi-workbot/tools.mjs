@@ -40,20 +40,32 @@ export function createWorkbenchTools(sessionManager) {
     }
     body = { ...body, user_id: grant.memory_user_id };
     try {
+      const headers = {
+        Authorization: 'Bearer ' + (process.env.MRMEM_TOKEN || ''),
+        'Content-Type': 'application/json',
+      };
+      if (path === '/search') {
+        headers['X-MRMem-Search-Mode'] = 'path_a';
+        headers['X-MRMem-Policy-Profile'] = 'production_assistant';
+      }
       const response = await fetch(MEM + path, {
         method: 'POST', signal: AbortSignal.timeout(8000),
-        headers: { Authorization: 'Bearer ' + (process.env.MRMEM_TOKEN || ''), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...body, scope: MEM_SCOPE, collection: 'memory' }),
+        headers,
+        body: JSON.stringify(body),
       });
       if (response.status >= 400 && response.status < 500) {  // invalid request: queueing it would not help
         const detail = await response.text().catch(() => '');
         return { ...out({ error: 'MEMORY_REJECTED', message: `HTTP ${response.status} ${detail.slice(0, 120)}` }), isError: true };
       }
       if (!response.ok) throw Error('HTTP ' + response.status);
-      return out(await response.json());
+      const parsed = await response.json();
+      if (path === '/search' && Array.isArray(parsed?.data)) {
+        parsed.data = parsed.data.filter(item => String(item?.id || '') !== 'meta:no_recorded_evidence');
+      }
+      return out(parsed);
     } catch (error) {
       if (retry) {  // the write has a deterministic id, so the gateway can replay it safely later
-        fs.appendFileSync(RETRY_FILE, JSON.stringify({ path, identity, body: { ...body, scope: MEM_SCOPE, collection: 'memory' } }) + '\n');
+        fs.appendFileSync(RETRY_FILE, JSON.stringify({ path, identity, body }) + '\n');
         return out({ queued: true, message: 'memory service unavailable; write queued for retry' });
       }
       return out({ error: 'MEMORY_UNAVAILABLE', message: String(error.message).slice(0, 120) });
@@ -106,7 +118,7 @@ export function createWorkbenchTools(sessionManager) {
     { name: 'work_memory_search', label: '检索工作记忆',
       description: 'Search work-scoped memory for past decisions and context. Background only; current task state always comes from get_task.',
       parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 500 }) }),
-      execute: async (_id, { query }) => memory('/search', { text: query, limit: 5 }) },
+      execute: async (_id, { query }) => memory('/search', { query, top_k: 5, profile: 'elastic' }) },
     { name: 'work_memory_write', label: '收尾写工作记忆',
       description: 'At the end of a turn, write a handoff note of what was actually stated or done this turn: who said/decided/did what, and when, pointing at the source. Not your own inferences, advice or predictions, and never generalise one occurrence into "always/often/usually" (patterns are left to the memory system). Your suggestions belong in the reply; record them only once the owner agreed. Skip small talk.',
       parameters: Type.Object({ summary: Type.String({ minLength: 1, maxLength: 800 }), source_ref: Type.Optional(Type.String()) }),
@@ -114,15 +126,13 @@ export function createWorkbenchTools(sessionManager) {
         const current = turn();
         // An incognito chat (/incognito) leaves nothing in long-term memory, whatever the model decides.
         if (current.incognito) return out({ skipped: true, message: 'incognito chat: nothing from it is written to memory' });
-        // MR-Mem's source contract: the note points at the original Pi session (session_id, so the
-        // compile layer and /forget can find it) and at the exact source text (sha256 fingerprint).
         const sessionId = String(current.sessionId || 'unknown').replace(/[^\w-]/g, '-').slice(0, 80);
-        const fingerprint = crypto.createHash('sha256').update(current.sourceText || summary).digest('hex');
-        return memory('/upsert', { id: `workbot:${current.wakeEventId || 'adhoc'}:${toolCallId}`, kind: 'aml-compiled-v1', text: summary,
-          occurred_at: new Date().toISOString(),
-          sources: [{ store_id: 'workbench', source_namespace: 'workbot', session_id: sessionId,
-            record_id: source_ref || current.sourceRef || current.wakeEventId || 'unknown', fingerprint }] },
-          { retry: true });
+        const requestId = `workbot:${current.wakeEventId || 'adhoc'}:${toolCallId}`;
+        return memory('/add', {
+          request_id: requestId,
+          session_id: sessionId,
+          messages: [{ role: 'user', content: summary, timestamp: Date.now() }],
+        }, { retry: true });
       } },
   ];
 }

@@ -1,12 +1,12 @@
-"""WorkBench <-> MR-Mem semantic context bridge (Owner decision 11-17).
+"""WorkBench <-> MR-Mem semantic context bridge (standard mr-mem-aml /add + /search).
 
 - WorkBench SQL remains the sole authority for task state, deadlines, approvals, and permissions.
 - Every read (`memory.read`) and wrap-up write (`memory.write`) is strictly checked against
   `memory_context_grants` via `SqlMemoryGrantChecker` before touching MR-Mem.
-- Writes use MR-Mem's canonical `aml-compiled-v1` schema (`scope="workbench"`, `collection="memory"`,
-  `sources=[{store_id, source_namespace, session_id, record_id, fingerprint}]`).
-- When MR-Mem is unreachable or returns 5xx, writes are persisted in `memory_write_retry` and
-  replayed by `WorkbenchApp` timers after re-checking `memory_context_grants` (revoked grants never replay).
+- Writes use MR-Mem's canonical `POST /add` contract (`request_id`, `user_id`, `session_id`,
+  `messages=[{role, content, timestamp: int_ms}]`), aligned with MR-Mem v0.2 `MrMemClient`.
+- Same `idempotency_key` with a different summary raises `ConflictError` (HTTP 409), and online
+  200 writes immediately retire any matching pending row in `memory_write_retry` (`status='sent'`).
 """
 from __future__ import annotations
 
@@ -16,17 +16,100 @@ import os
 import re
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .contracts import ActorContext
-from .errors import Forbidden, InvalidOperation
+from .errors import ConflictError, Forbidden, InvalidOperation
 from .storage import read_snapshot, utc_now, write_transaction
 from .user_context import SqlMemoryGrantChecker
 
 _SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
+_EMPTY_META_ID = "meta:no_recorded_evidence"
+
+
+def _iso_to_unix_ms(iso_str: str) -> int:
+    dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
+
+
+def _summary_sha256(*, user_id: str, session_id: str, summary: str) -> str:
+    canonical = json.dumps(
+        {"user_id": user_id, "session_id": session_id, "summary": summary},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _legacy_payload_summary_sha256(row: dict[str, Any]) -> str | None:
+    try:
+        p = json.loads(row["payload_json"])
+    except (ValueError, TypeError, KeyError):
+        return None
+    if isinstance(p, dict):
+        if "messages" in p and isinstance(p["messages"], list) and p["messages"]:
+            text = str(p["messages"][0].get("content") or "")
+            sess = str(p.get("session_id") or "")
+            uid = str(p.get("user_id") or row.get("memory_user_id") or "")
+            return _summary_sha256(user_id=uid, session_id=sess, summary=text)
+        if "text" in p:
+            sources = p.get("sources") or []
+            sess = str(sources[0].get("session_id") or "") if sources and isinstance(sources[0], dict) else ""
+            uid = str(p.get("user_id") or row.get("memory_user_id") or "")
+            return _summary_sha256(user_id=uid, session_id=sess, summary=str(p["text"]))
+    return None
+
+
+def _to_add_payload(payload: dict[str, Any], *, entry_id: str, user_id: str, fallback_now: str) -> dict[str, Any]:
+    """Ensure a stored retry payload is in standard mr-mem-aml POST /add format."""
+    if "messages" in payload and "request_id" in payload:
+        return payload
+    sources = payload.get("sources") or []
+    sess = (
+        str(sources[0].get("session_id") or "adhoc")
+        if sources and isinstance(sources[0], dict)
+        else "adhoc"
+    )
+    ts_ms = _iso_to_unix_ms(str(payload.get("occurred_at") or fallback_now))
+    return {
+        "request_id": entry_id,
+        "user_id": str(payload.get("user_id") or user_id),
+        "session_id": sess,
+        "messages": [
+            {
+                "role": "user",
+                "content": str(payload.get("text") or ""),
+                "timestamp": ts_ms,
+            }
+        ],
+    }
+
+
+def _extract_search_items(data: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = data.get("data")
+    if raw is None:
+        raw = data.get("items")
+    if raw is None:
+        raw = data.get("results")
+    if raw is None:
+        raw = data.get("memories")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id") or "") == _EMPTY_META_ID:
+            continue
+        out.append(item)
+    return out
 
 
 class MemoryBridge:
@@ -65,17 +148,20 @@ class MemoryBridge:
             raise Forbidden("memory access denied") from exc
         return user_id
 
-    def _post(self, path: str, payload: dict) -> tuple[int, dict]:
+    def _post(self, path: str, payload: dict, *, extra_headers: dict[str, str] | None = None) -> tuple[int, dict]:
         if not self._url or not self._token:
             return 503, {"error": "mrmem_not_configured"}
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(
             f"{self._url}{path}",
             data=data,
-            headers={
-                "Authorization": f"Bearer {self._token}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -106,20 +192,25 @@ class MemoryBridge:
             raise InvalidOperation("limit must be an integer 1..20", field="limit")
         if mode not in ("auto", "bm25"):
             raise InvalidOperation("mode must be auto or bm25", field="mode")
-        status, data = self._post("/search", {
-            "scope": self._scope,
-            "collection": "memory",
-            "user_id": user_id,
-            "text": clean,
-            "limit": limit,
-            "mode": mode,
-        })
+        status, data = self._post(
+            "/search",
+            {
+                "user_id": user_id,
+                "query": clean,
+                "top_k": limit,
+                "profile": "elastic",
+            },
+            extra_headers={
+                "X-MRMem-Search-Mode": "path_a",
+                "X-MRMem-Policy-Profile": "production_assistant",
+            },
+        )
         if status == 200:
             return {
                 "executor_id": actor.principal_id,
                 "memory_user_id": user_id,
                 "mode": data.get("mode", mode),
-                "items": data.get("items") or [],
+                "items": _extract_search_items(data),
             }
         if 400 <= status < 500:
             raise InvalidOperation(f"memory search rejected ({status}): {data.get('error', '')}")
@@ -152,37 +243,86 @@ class MemoryBridge:
             raise InvalidOperation("idempotency_key is required (1..180 characters)", field="idempotency_key")
 
         now = self._clock()
-        digest_id = hashlib.sha256(f"{actor.workspace_id}:{actor.principal_id}:{idempotency_key.strip()}".encode("utf-8")).hexdigest()[:24]
+        digest_id = hashlib.sha256(
+            f"{actor.workspace_id}:{actor.principal_id}:{idempotency_key.strip()}".encode("utf-8")
+        ).hexdigest()[:24]
         entry_id = f"wb:{actor.workspace_id}:{actor.principal_id}:{digest_id}"
         raw_sess = (session_id or assignment_id or "adhoc").strip()
         safe_sess = re.sub(r"[^\w-]", "-", raw_sess)[:80] or "adhoc"
-        rec_id = (source_ref or task_id or assignment_id or entry_id).strip()[:200]
-        fp = hashlib.sha256(clean.encode("utf-8")).hexdigest()
-        payload = {
-            "scope": self._scope,
-            "collection": "memory",
+        current_sha = _summary_sha256(user_id=user_id, session_id=safe_sess, summary=clean)
+
+        # Check existing retry/idempotency ledger before touching MR-Mem.
+        with read_snapshot(self._db) as conn:
+            existing = conn.execute(
+                "SELECT status, payload_sha256, payload_json, memory_user_id FROM memory_write_retry WHERE id=?",
+                (entry_id,),
+            ).fetchone()
+        if existing is not None:
+            stored_sha = existing["payload_sha256"] or _legacy_payload_summary_sha256(dict(existing))
+            if stored_sha is not None and stored_sha != current_sha:
+                raise ConflictError(
+                    "idempotency_key already used with different summary",
+                    code="IDEMPOTENCY_CONFLICT",
+                )
+            if existing["status"] == "sent":
+                return {
+                    "executor_id": actor.principal_id,
+                    "id": entry_id,
+                    "memory_user_id": user_id,
+                    "queued": False,
+                    "duplicate": True,
+                }
+
+        ts_ms = _iso_to_unix_ms(now)
+        add_payload = {
+            "request_id": entry_id,
             "user_id": user_id,
-            "id": entry_id,
-            "kind": "aml-compiled-v1",
-            "text": clean,
-            "occurred_at": now,
-            "sources": [{
-                "store_id": "workbench",
-                "source_namespace": f"executor:{actor.principal_id}",
-                "session_id": safe_sess,
-                "record_id": rec_id,
-                "fingerprint": fp,
-            }],
+            "session_id": safe_sess,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": clean,
+                    "timestamp": ts_ms,
+                }
+            ],
         }
-        status, data = self._post("/upsert", payload)
-        if status == 200:
+        status, data = self._post("/add", add_payload)
+        if status == 200 and data.get("success") is not False:
+            with write_transaction(self._db) as conn:
+                conn.execute(
+                    """INSERT INTO memory_write_retry(
+                         id, workspace_id, actor_principal_id, memory_user_id,
+                         payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,'sent',1,NULL,?,?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         payload_json=excluded.payload_json,
+                         payload_sha256=excluded.payload_sha256,
+                         status='sent',
+                         last_error=NULL,
+                         updated_at=excluded.updated_at""",
+                    (
+                        entry_id,
+                        actor.workspace_id,
+                        actor.principal_id,
+                        user_id,
+                        json.dumps(add_payload, ensure_ascii=False),
+                        current_sha,
+                        now,
+                        now,
+                    ),
+                )
             return {
                 "executor_id": actor.principal_id,
                 "id": entry_id,
                 "memory_user_id": user_id,
                 "queued": False,
-                "vector_indexed": bool(data.get("vector_indexed")),
+                "blocks": int(data.get("blocks", 0)),
             }
+        if status in (409, 422):
+            raise ConflictError(
+                f"memory write conflict ({status}): {data.get('error', '')}",
+                code="IDEMPOTENCY_CONFLICT",
+            )
         if 400 <= status < 500:
             raise InvalidOperation(f"memory write rejected ({status}): {data.get('error', '')}")
 
@@ -190,13 +330,22 @@ class MemoryBridge:
             conn.execute(
                 """INSERT INTO memory_write_retry(
                      id, workspace_id, actor_principal_id, memory_user_id,
-                     payload_json, status, attempts, last_error, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,'pending',0,?,?,?)
+                     payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,'pending',0,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET
                      updated_at=excluded.updated_at,
                      last_error=excluded.last_error""",
-                (entry_id, actor.workspace_id, actor.principal_id, user_id,
-                 json.dumps(payload, ensure_ascii=False), str(data.get("error") or status)[:200], now, now),
+                (
+                    entry_id,
+                    actor.workspace_id,
+                    actor.principal_id,
+                    user_id,
+                    json.dumps(add_payload, ensure_ascii=False),
+                    current_sha,
+                    str(data.get("error") or status)[:200],
+                    now,
+                    now,
+                ),
             )
         return {
             "executor_id": actor.principal_id,
@@ -231,10 +380,16 @@ class MemoryBridge:
                 dead.append(rid)
                 continue
 
-            payload = json.loads(row["payload_json"])
-            status, data = self._post("/upsert", payload)
+            raw_payload = json.loads(row["payload_json"])
+            add_payload = _to_add_payload(
+                raw_payload,
+                entry_id=rid,
+                user_id=row["memory_user_id"],
+                fallback_now=row["created_at"] or now,
+            )
+            status, data = self._post("/add", add_payload)
             with write_transaction(self._db) as conn:
-                if status == 200:
+                if status == 200 and data.get("success") is not False:
                     conn.execute(
                         "UPDATE memory_write_retry SET status='sent', attempts=attempts+1, last_error=NULL, updated_at=? WHERE id=?",
                         (now, rid),
