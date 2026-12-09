@@ -65,6 +65,11 @@ def main(argv=None) -> int:
     s = sub.add_parser("serve")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8790)
+    disp = sub.add_parser("dispatch-outbox", help="drain delivery_outbox and flush Mind-Runtime callbacks")
+    disp.add_argument("--once", action="store_true", help="run a single claim/settle/flush cycle and exit")
+    disp.add_argument("--interval-seconds", type=float, default=5.0, help="poll interval when running continuously")
+    disp.add_argument("--workspace", default=None)
+    disp.add_argument("--url", default=None)
     a = p.parse_args(argv)
 
     if a.cmd == "migrate":
@@ -157,6 +162,14 @@ def main(argv=None) -> int:
                            mrmem_url=os.environ.get("MRMEM_URL"),
                            mrmem_token=os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN"))
         serve(app, host=a.host, port=a.port)
+    elif a.cmd == "dispatch-outbox":
+        from .outbox_dispatcher import run_dispatcher
+        return run_dispatcher(
+            once=bool(a.once),
+            interval_seconds=a.interval_seconds,
+            wb_url=a.url,
+            workspace=a.workspace,
+        )
     return 0
 
 

@@ -218,6 +218,15 @@ def _fire_rule(conn, rule, now: str) -> list[dict]:
     owner = conn.execute("SELECT owner_id FROM workspaces WHERE id=?", (ws,)).fetchone()[0]
     active = 1
     anchor = rule["anchor_day"]
+    # Pre-guard: rule already exhausted max_occurrences or past until_at before firing.
+    if (rule["max_occurrences"] is not None and count >= rule["max_occurrences"]) or (
+        rule["until_at"] is not None and at > rule["until_at"]
+    ):
+        conn.execute(
+            """UPDATE schedule_rules SET active=0, updated_at=? WHERE id=?""",
+            (now, rule["id"]),
+        )
+        return []
     # After downtime only the most recent missed occurrence becomes work; older ones are skipped.
     skipped = 0
     for _ in range(1000):
@@ -225,6 +234,16 @@ def _fire_rule(conn, rule, now: str) -> list[dict]:
         if local_to_utc(nxt_local, rule["timezone"]) > now or at > now:
             break
         local, at, skipped = nxt_local, local_to_utc(nxt_local, rule["timezone"]), skipped + 1
+    # Post-fast-forward deadline guard: never emit tasks/wakes past until_at or after downtime spanning until_at.
+    if (rule["until_at"] is not None and at > rule["until_at"]) or (
+        skipped > 0 and rule["until_at"] is not None and now > rule["until_at"]
+    ):
+        conn.execute(
+            """UPDATE schedule_rules SET next_fire_local=?, next_fire_at=?, occurrences=?, active=0, updated_at=?
+               WHERE id=?""",
+            (local, at, count, now, rule["id"]),
+        )
+        return []
     for _ in range(1):
         if at > now:
             break
