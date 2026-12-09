@@ -1,0 +1,294 @@
+# Public full-stack Docker Compose for the 7-repository companion & workbench suite.
+# Usage:
+#   cp deploy/stack.env.example deploy/stack.env
+#   # fill in random secrets in deploy/stack.env
+#   docker compose --env-file deploy/stack.env -f deploy/compose.stack.yaml up -d --build
+#
+# Optional profiles:
+#   --profile insights   adds Facetide (8766) + Atlas (8767) read-only memory views
+#   --profile health     adds Nutrition Tracker MCP (3456/3457) + Statebar MCP (8765)
+
+services:
+  mr-mem:
+    build:
+      context: ${MRMEM_BUILD_CONTEXT:-../MR-Mem}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${MRMEM_PORT:-8880}:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MR_MEM_TZ_MINUTES: ${MR_MEM_TZ_MINUTES:-480}
+      MR_MEM_SCOPE_MODE: ${MR_MEM_SCOPE_MODE:-per_user}
+      MR_MEM_POLICY_PROFILE: ${MR_MEM_POLICY_PROFILE:-production_assistant}
+      MR_MEM_LINE_PROFILE: ${MR_MEM_LINE_PROFILE:-elastic}
+      MRMEM_AML_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+      QWEN_PLAN_API_KEY: ${QWEN_PLAN_API_KEY:?Set QWEN_PLAN_API_KEY}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:?Set DASHSCOPE_API_KEY}
+    volumes:
+      - mrmem-data:/var/lib/mrmem
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  mind-runtime:
+    build:
+      context: ${MIND_RUNTIME_BUILD_CONTEXT:-../Mind-Runtime}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mr-mem:
+        condition: service_healthy
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${MIND_RUNTIME_PORT:-8881}:8881"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MR_USER_TZ: ${TZ:-Asia/Shanghai}
+      MR_HTTP_HOST: 0.0.0.0
+      MR_HTTP_PORT: "8881"
+      MR_STORAGE_ROOT: /data/mind-runtime
+      MR_USER_ID: ${MR_MEM_USER_ID:-default}
+      MR_HTTP_REQUIRE_ADMIN_TOKEN: "1"
+      MR_HTTP_TOKEN: ${MR_HTTP_TOKEN:?Set MR_HTTP_TOKEN}
+      MR_HTTP_ADMIN_TOKEN: ${MR_HTTP_ADMIN_TOKEN:?Set MR_HTTP_ADMIN_TOKEN}
+      MR_MEM_URL: http://mr-mem:8765
+      MR_MEM_TOKEN_ENV: MRMEM_AML_TOKEN
+      MRMEM_AML_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+      MR_PERSONAS_DIR: ${MR_PERSONAS_DIR:-}
+    volumes:
+      - mind-runtime-data:/data/mind-runtime
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  workbench:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mr-mem:
+        condition: service_healthy
+      mind-runtime:
+        condition: service_healthy
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${WORKBENCH_PORT:-8790}:8790"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      WORKBENCH_DB: /data/workbench.sqlite
+      WORKBENCH_HOST_TOKEN: ${WORKBENCH_HOST_TOKEN:?Set WORKBENCH_HOST_TOKEN}
+      WORKBENCH_DASHBOARD_TOKEN: ${WORKBENCH_DASHBOARD_TOKEN:?Set WORKBENCH_DASHBOARD_TOKEN}
+      WORKBENCH_DASHBOARD_WORKSPACE: ${WORKBENCH_DASHBOARD_WORKSPACE:-work}
+      WORKBENCH_DASHBOARD_PRINCIPAL: ${WORKBENCH_DASHBOARD_PRINCIPAL:-owner}
+      WORKBENCH_OWNER_TOKEN: ${WORKBENCH_OWNER_TOKEN:-}
+      WORKBENCH_COMPANION_TOKEN: ${WORKBENCH_COMPANION_TOKEN:-}
+      WORKBENCH_COMPANION_BOT_ID: ${WORKBENCH_COMPANION_BOT_ID:-companion}
+      WORKBENCH_ASSISTANT_NAME: ${WORKBENCH_ASSISTANT_NAME:-}
+      WORKBENCH_REQUESTER_TOKENS: ${WORKBENCH_REQUESTER_TOKENS:-}
+      WORKBENCH_HUB_TITLE: ${WORKBENCH_HUB_TITLE:-}
+      WORKBENCH_NAV_LINKS_JSON: ${WORKBENCH_NAV_LINKS_JSON:-}
+      MRMEM_URL: http://mr-mem:8765
+      MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+      MR_HTTP_URL: http://mind-runtime:8881
+      MR_HTTP_TOKEN: ${MR_HTTP_TOKEN:?Set MR_HTTP_TOKEN}
+    volumes:
+      - workbench-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  workbench-outbox:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      workbench:
+        condition: service_healthy
+      mind-runtime:
+        condition: service_healthy
+    command: ["dispatch-outbox", "--interval-seconds", "15"]
+    # Pure HTTP API worker (claims /v1/delivery/claim and flushes callbacks); no SQLite volume mount.
+    healthcheck:
+      disable: true
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      WORKBENCH_URL: http://workbench:8790
+      WORKBENCH_HOST_TOKEN: ${WORKBENCH_HOST_TOKEN:?Set WORKBENCH_HOST_TOKEN}
+      WORKBENCH_WORKSPACE: ${WORKBENCH_DASHBOARD_WORKSPACE:-work}
+      MR_HTTP_URL: http://mind-runtime:8881
+      MR_HTTP_TOKEN: ${MR_HTTP_TOKEN:?Set MR_HTTP_TOKEN}
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN:-}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  wb-mr-companion:
+    build:
+      context: ..
+      dockerfile: Dockerfile.companion
+    restart: unless-stopped
+    init: true
+    depends_on:
+      workbench:
+        condition: service_healthy
+      mind-runtime:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MR_HTTP_URL: http://mind-runtime:8881
+      MR_HTTP_TOKEN: ${MR_HTTP_TOKEN:?Set MR_HTTP_TOKEN}
+      MR_AGENT_ID: ${MR_AGENT_ID:-assistant}
+      WORKBENCH_URL: http://workbench:8790
+      WORKBENCH_HOST_TOKEN: ${WORKBENCH_HOST_TOKEN:?Set WORKBENCH_HOST_TOKEN}
+      WORKBENCH_WORKSPACE: ${WORKBENCH_DASHBOARD_WORKSPACE:-work}
+      WORKBENCH_OWNER_PRINCIPAL_ID: ${WORKBENCH_DASHBOARD_PRINCIPAL:-owner}
+      MR_PULSE_INTERVAL_MS: ${MR_PULSE_INTERVAL_MS:-60000}
+      MR_COMPANION_LLM_BASE_URL: ${MR_COMPANION_LLM_BASE_URL:-}
+      MR_COMPANION_LLM_API_KEY: ${MR_COMPANION_LLM_API_KEY:-}
+      MR_COMPANION_LLM_MODEL: ${MR_COMPANION_LLM_MODEL:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  facetide:
+    profiles: ["insights"]
+    build:
+      context: ${FACETIDE_BUILD_CONTEXT:-../facetide-mcp}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mr-mem:
+        condition: service_healthy
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${FACETIDE_PORT:-8766}:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      FACETIDE_DB_PATH: /var/lib/facetide/facetide.sqlite3
+      FACETIDE_MRMEM_URL: http://mr-mem:8765
+      FACETIDE_MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+      FACETIDE_MRMEM_USER_ID: ${MR_MEM_USER_ID:-default}
+      FACETIDE_MRMEM_POLICY_PROFILE: ${MR_MEM_POLICY_PROFILE:-production_assistant}
+    volumes:
+      - facetide-data:/var/lib/facetide
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  atlas:
+    profiles: ["insights"]
+    build:
+      context: ${ATLAS_BUILD_CONTEXT:-../Atlas}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mr-mem:
+        condition: service_healthy
+    command:
+      - "--backend"
+      - "mrmem"
+      - "--mrmem-url"
+      - "http://mr-mem:8765"
+      - "--user-id"
+      - "${MR_MEM_USER_ID:-default}"
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${ATLAS_PORT:-8767}:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ATLAS_MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+    volumes:
+      - atlas-data:/var/lib/atlas
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  nutrition-mcp:
+    profiles: ["health"]
+    build:
+      context: ${NUTRITION_BUILD_CONTEXT:-../Nutrition-Tracker-MCP}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${NUTRITION_PORT:-3456}:3456"
+      - "${STACK_BIND_HOST:-127.0.0.1}:${NUTRITION_MCP_PORT:-3457}:3457"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HOST: 0.0.0.0
+      PORT: "3456"
+      DB_PATH: /data/nutrition.db
+      NUTRITION_TIME_ZONE: ${TZ:-Asia/Shanghai}
+      HEALTH_WEBHOOK_TOKEN: ${HEALTH_WEBHOOK_TOKEN:?Set HEALTH_WEBHOOK_TOKEN}
+      NUTRITION_HUB_TITLE: ${NUTRITION_HUB_TITLE:-}
+      NUTRITION_NAV_LINKS_JSON: ${NUTRITION_NAV_LINKS_JSON:-}
+      NUTRITION_EVERYDAY_PACKS: ${NUTRITION_EVERYDAY_PACKS:-}
+      MCP_HTTP_ENABLED: ${MCP_HTTP_ENABLED:-0}
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: "3457"
+      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:-}
+    volumes:
+      - nutrition-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  statebar:
+    profiles: ["health"]
+    build:
+      context: ${STATEBAR_BUILD_CONTEXT:-../Statebar-mcp}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      nutrition-mcp:
+        condition: service_healthy
+    ports:
+      - "${STACK_BIND_HOST:-127.0.0.1}:${STATEBAR_PORT:-8765}:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DSH_USER_STATE_DB: /var/lib/statebar/user_state.db
+      DSH_USER_STATE_SERVE_HOST: 0.0.0.0
+      DSH_USER_STATE_SERVE_PORT: "8765"
+      DSH_USER_STATE_SERVE_TOKEN: ${STATEBAR_SERVE_TOKEN:?Set STATEBAR_SERVE_TOKEN}
+      STATEBAR_HEALTH_WEBHOOK_URL: http://nutrition-mcp:3456/api/health-webhook
+      STATEBAR_HEALTH_WEBHOOK_TOKEN: ${HEALTH_WEBHOOK_TOKEN:?Set HEALTH_WEBHOOK_TOKEN}
+      STATEBAR_HEALTH_SUBJECT: ${STATEBAR_HEALTH_SUBJECT:-default}
+    volumes:
+      - statebar-data:/var/lib/statebar
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  mrmem-data:
+  mind-runtime-data:
+  workbench-data:
+  facetide-data:
+  atlas-data:
+  statebar-data:
+  nutrition-data:
