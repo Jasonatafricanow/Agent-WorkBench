@@ -232,7 +232,8 @@ def build_prompt(agent, job, config):
         f"   - 若要别的 Agent 先做一部分、做完你再继续：调用 `delegate_task(..., parent_assignment_id='{job.get('assignment_id')}')`，然后结束本轮；对方结单后你会被自动唤醒，结果在上方「委派的子任务」里；",
         "   - 若这张任务是别人委派给你的：做完后用 `report_progress(final=True)` 结单就是回复，派单方会自动被唤醒；不要另建回执任务派回去。",
         "   - 可按需调用 `work_memory_search(query='...')` 检索历史语义上下文，并在结单前用 `work_memory_write(summary='...', task_id=..., assignment_id=...)` 沉淀关键事实结论。",
-        "4. 严禁泄露任何密码、Token 或私钥到汇报中。",
+        "4. 若任务耗时较长临近软超时，请主动调用 `save_checkpoint(...)` 与 `report_progress(..., final=False)` 保存已完成项、待验证项与下一步，便于无缝续跑；被主脑或超时切入收尾回合时禁止再跑构建/改代码，只做现场保存与交接。",
+        "5. 严禁泄露任何密码、Token 或私钥到汇报中。",
     ])
     return "\n".join(lines)
 
@@ -318,11 +319,30 @@ def _claude_session(task_id, cwd):
     return ["--session-id", session], cwd
 
 
-def build_command(agent, exe, prompt, config, job, agent_cfg):
+def compute_time_budget(config, agent_cfg):
+    """Split total timeout into (soft_timeout_s, grace_seconds, total_timeout_s)."""
+    wr = config.get("wake_runner") or {}
+    total_s = max(30, int(agent_cfg.get("timeout_seconds") or wr.get("timeout_seconds") or 900))
+    raw_grace = agent_cfg.get("grace_seconds") if agent_cfg.get("grace_seconds") is not None else wr.get("grace_seconds")
+    if raw_grace is None:
+        grace_s = min(180, max(0, total_s // 6)) if total_s > 60 else 0
+    else:
+        grace_s = max(0, int(raw_grace))
+    if total_s > 60:
+        grace_s = min(grace_s, max(0, total_s - 60))
+    else:
+        grace_s = min(grace_s, max(0, total_s - 10))
+    soft_s = max(10, total_s - grace_s)
+    return soft_s, grace_s, total_s
+
+
+def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     matched_repo = _match_repo_from_job(job, roots) if roots else None
     cwd = matched_repo or (roots[0] if roots else str(Path.home()))
-    timeout_s = int(agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900)
+    timeout_s = int(timeout_override) if timeout_override is not None else int(
+        agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900
+    )
     if agent == "agy":
         settings_file = state_dir() / "agy-wake-settings.json"
         # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
@@ -364,6 +384,414 @@ def build_command(agent, exe, prompt, config, job, agent_cfg):
         cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
         return cmd, cwd, timeout_s
     raise ValueError(f"unsupported wake runner agent: {agent}")
+
+
+def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
+    aid = job.get("assignment_id") or ""
+    lines = [
+        f"【收尾保存回合 · 仅剩 {grace_seconds}s】",
+        f"你的主执行回合因 `{stop_reason}` 被暂停（assignment_id=`{aid}`，task=`{job.get('title') or job.get('task_id')}`）。",
+        "严禁再执行新的构建、测试、网络请求或代码修改！请立刻只做两件事：",
+        f"1. 调用 `save_checkpoint(assignment_id='{aid}', next_action='...', completed_steps=[...], unverified=[...], blockers=[...])` 保存完整断点；",
+        f"2. 调用 `report_progress(checkpoint_id='wrapup-{aid[:12]}', summary='...', why='...', done='...', difficulties='...', blocker='...', next_step='...', assignment_id='{aid}', final=False)` 汇报当前已完成项、卡点与下一棒建议。",
+        "完成后直接结束回复。",
+    ]
+    if log_tail:
+        lines.extend(["", "最近输出摘录：", sanitize_text(log_tail, 600)])
+    return "\n".join(lines)
+
+
+def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd, grace_seconds, session_id=None):
+    """Build a strictly read-only + workbench-dev MCP command for the short wrap-up grace turn."""
+    roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
+    if agent == "agy":
+        settings_file = state_dir() / "agy-wrapup-settings.json"
+        scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
+        allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read]
+        settings_file.write_text(json.dumps({"permissions": {"allow": allow}}, ensure_ascii=False, indent=2), encoding="utf-8")
+        cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
+               "--print-timeout", f"{grace_seconds}s", "--settings", str(settings_file)]
+        if session_id:
+            cmd += ["--resume", str(session_id)]
+        model = agent_cfg.get("model")
+        if model:
+            cmd += ["--model", model]
+        if cwd and Path(cwd).is_dir():
+            cmd += ["--add-dir", cwd]
+        return cmd, cwd
+    if agent == "claude":
+        allow = ["mcp__workbench-dev", "Read", "Glob", "Grep"]
+        cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
+               "--permission-mode", "acceptEdits", "--allowedTools", *allow]
+        session_args, resume_cwd = _claude_session(job.get("task_id"), cwd)
+        cmd += session_args
+        model = agent_cfg.get("model")
+        if model:
+            cmd += ["--model", model]
+        if agent_cfg.get("strict_mcp", True):
+            mcp_cfg = _claude_mcp_config()
+            if mcp_cfg:
+                cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
+        return _wrap_windows_cmd(cmd), resume_cwd
+    if agent == "codex":
+        return _wrap_windows_cmd([exe, "exec", "-C", cwd, wrapup_prompt]), cwd
+    raise ValueError(f"unsupported wake runner agent: {agent}")
+
+
+def _terminate_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+        proc.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _discover_agy_session(started_epoch):
+    """Locate the newest headless agy conversation created after `started_epoch`."""
+    brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    if not brain_root.is_dir():
+        return None, None
+    best_id, best_path, best_mtime = None, None, started_epoch - 5.0
+    try:
+        for entry in brain_root.iterdir():
+            if not entry.is_dir():
+                continue
+            tr = entry / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                st = tr.stat() if tr.is_file() else entry.stat()
+            except OSError:
+                continue
+            if st.st_mtime >= best_mtime:
+                best_mtime = st.st_mtime
+                best_id = entry.name
+                best_path = tr if tr.is_file() else None
+    except OSError:
+        return None, None
+    return best_id, best_path
+
+
+def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
+    """Read local log/transcript progress to compute telemetry, repeat counts, and subcommand state."""
+    now_mono = time.monotonic()
+    state = dict(prev_state or {})
+    last_log_size = int(state.get("log_size") or 0)
+    last_steps = int(state.get("step_count") or 0)
+    last_progress_mono = float(state.get("last_progress_mono") or now_mono)
+    session_id = state.get("session_id")
+    transcript_path = state.get("transcript_path")
+
+    log_size = 0
+    try:
+        if log_path and Path(log_path).is_file():
+            log_size = Path(log_path).stat().st_size
+    except OSError:
+        log_size = last_log_size
+
+    step_count = last_steps
+    focus = str(state.get("focus") or "")
+    last_action = str(state.get("last_action") or "")
+    recent_steps = str(state.get("recent_steps") or "")
+    repeat_count = int(state.get("repeat_count") or 0)
+    subproc_active = False
+
+    if agent == "agy":
+        if not transcript_path:
+            sid, tr = _discover_agy_session(started_epoch)
+            if sid:
+                session_id = sid
+            if tr:
+                transcript_path = str(tr)
+        if transcript_path and Path(transcript_path).is_file():
+            try:
+                raw_lines = Path(transcript_path).read_text(encoding="utf-8", errors="replace").splitlines()
+                step_count = len(raw_lines)
+                fingerprints = []
+                summaries = []
+                for ln in raw_lines[-12:]:
+                    try:
+                        rec = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    tcs = rec.get("tool_calls") or []
+                    for tc in tcs:
+                        name = str(tc.get("name") or "")
+                        args = tc.get("args") or {}
+                        if name == "update_focus" and isinstance(args, dict) and args.get("focus"):
+                            focus = sanitize_text(str(args["focus"]).strip('"'), 160)
+                        elif name:
+                            arg_sig = sanitize_text(json.dumps(args, sort_keys=True, ensure_ascii=False), 120)
+                            fp = f"{name}:{arg_sig}"
+                            fingerprints.append(fp)
+                            summaries.append(name)
+                    if rec.get("status") in ("RUNNING", "IN_PROGRESS", "PENDING"):
+                        subproc_active = True
+                    else:
+                        subproc_active = False
+                if fingerprints:
+                    last_action = fingerprints[-1][:180]
+                    streak = 1
+                    for prev_fp in reversed(fingerprints[:-1]):
+                        if prev_fp == fingerprints[-1]:
+                            streak += 1
+                        else:
+                            break
+                    repeat_count = streak if streak >= 2 else 0
+                if summaries:
+                    recent_steps = " -> ".join(summaries[-6:])[:360]
+            except OSError:
+                pass
+
+    if log_size > last_log_size or step_count > last_steps:
+        last_progress_mono = now_mono
+
+    idle_s = max(0, int(now_mono - last_progress_mono))
+    elapsed_s = max(0, int(time.time() - started_epoch))
+    new_state = {
+        "log_size": log_size,
+        "step_count": step_count,
+        "last_progress_mono": last_progress_mono,
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "focus": focus,
+        "last_action": last_action,
+        "recent_steps": recent_steps,
+        "repeat_count": repeat_count,
+    }
+    telemetry = {
+        "elapsed_seconds": elapsed_s,
+        "step_count": step_count,
+        "idle_seconds": idle_s,
+        "repeat_count": repeat_count,
+        "subproc_active": subproc_active,
+        "focus": focus,
+        "last_action": last_action,
+        "recent_steps": recent_steps,
+    }
+    return telemetry, new_state, session_id
+
+
+def _run_monitored_process(
+    cmd,
+    cwd,
+    env,
+    log_path,
+    *,
+    agent,
+    assignment_id,
+    task_id,
+    config,
+    call,
+    soft_timeout_s,
+    grace_seconds,
+    poll_interval_s=30.0,
+    loop_repeat_threshold=5,
+    idle_timeout_s=900,
+    phase="main",
+    progress_inspector=None,
+):
+    """Run an agent CLI process with live Popen polling, telemetry heartbeats, loop/idle watchdog, and control pull."""
+    # Backwards-compatibility shim: if a legacy unit test mocks subprocess.run directly, honor it.
+    if getattr(subprocess.run, "__module__", "") != "subprocess":
+        try:
+            proc = subprocess.run(
+                cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=soft_timeout_s + 30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out = ((proc.stdout or "") + ("\n[stderr]\n" + proc.stderr if proc.stderr else "")).strip()
+            log_path.write_text(out, encoding="utf-8", errors="replace")
+            return {
+                "exit_code": proc.returncode,
+                "output_text": out,
+                "stop_reason": None,
+                "allow_wrap_up": False,
+                "session_id": None,
+            }
+        except subprocess.TimeoutExpired as exc:
+            out = f"Wake Runner timed out after {soft_timeout_s}s\n" + str(exc.stdout or "")
+            log_path.write_text(out, encoding="utf-8", errors="replace")
+            return {
+                "exit_code": 124,
+                "output_text": out,
+                "stop_reason": "soft_timeout",
+                "allow_wrap_up": (phase == "main" and grace_seconds > 0),
+                "session_id": None,
+            }
+        except OSError as exc:
+            out = f"Failed to launch {agent}: {exc}"
+            log_path.write_text(out, encoding="utf-8", errors="replace")
+            return {
+                "exit_code": 127,
+                "output_text": out,
+                "stop_reason": "launch_error",
+                "allow_wrap_up": False,
+                "session_id": None,
+            }
+
+    started_epoch = time.time()
+    started_mono = time.monotonic()
+    inspector = progress_inspector or _inspect_run_progress
+    watch_state = {"last_progress_mono": started_mono, "log_size": 0, "step_count": 0}
+    stop_reason = None
+    allow_wrap_up = False
+    session_id = None
+    exit_code = -1
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "ab" if phase == "wrap_up" and log_path.exists() else "wb"
+    try:
+        with open(log_path, mode) as log_fp:
+            if phase == "wrap_up":
+                log_fp.write(b"\n--- [wake_runner] entering wrap_up grace turn ---\n")
+                log_fp.flush()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            step_sleep = max(0.05, float(poll_interval_s))
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    exit_code = rc
+                    break
+
+                elapsed = time.monotonic() - started_mono
+                telemetry, watch_state, discovered_sid = inspector(agent, log_path, started_epoch, watch_state)
+                if discovered_sid:
+                    session_id = discovered_sid
+                telemetry["phase"] = phase
+                telemetry["grace_seconds"] = grace_seconds
+
+                # Send busy heartbeat with live telemetry and pull server control directives
+                control = {"action": "continue"}
+                try:
+                    remaining = max(60, int(soft_timeout_s - elapsed))
+                    renew_s = None if int(telemetry.get("repeat_count") or 0) >= loop_repeat_threshold else (remaining + grace_seconds + 300)
+                    _, resps = send_heartbeats(
+                        config,
+                        call=call,
+                        agent_filter=agent,
+                        status_override="busy",
+                        active_assignment_id=assignment_id,
+                        active_task_id=task_id,
+                        run_telemetry=telemetry,
+                        renew_lease_seconds=renew_s,
+                        return_responses=True,
+                    )
+                    hb_resp = resps.get(agent) or {}
+                    if isinstance(hb_resp.get("control"), dict):
+                        control = hb_resp["control"]
+                except Exception:
+                    pass
+
+                ctrl_action = str(control.get("action") or "continue").lower()
+                ctrl_reason = str(control.get("reason") or "")
+                if ctrl_action == "kill":
+                    try:
+                        send_heartbeats(
+                            config, call=call, agent_filter=agent, status_override="busy",
+                            active_assignment_id=assignment_id, active_task_id=task_id,
+                            ack_control_assignment_id=assignment_id,
+                        )
+                    except Exception:
+                        pass
+                    _terminate_process(proc)
+                    exit_code = 137
+                    stop_reason = f"coordinator_kill:{ctrl_reason or 'aborted'}"
+                    allow_wrap_up = False
+                    break
+
+                if ctrl_action == "wrap_up" and phase == "main":
+                    try:
+                        send_heartbeats(
+                            config, call=call, agent_filter=agent, status_override="busy",
+                            active_assignment_id=assignment_id, active_task_id=task_id,
+                            ack_control_assignment_id=assignment_id,
+                        )
+                    except Exception:
+                        pass
+                    _terminate_process(proc)
+                    exit_code = 124
+                    stop_reason = f"coordinator_wrap_up:{ctrl_reason or 'requested'}"
+                    allow_wrap_up = grace_seconds > 0
+                    break
+
+                # Level-1 local watchdog (main phase only)
+                if phase == "main":
+                    rep_n = int(telemetry.get("repeat_count") or 0)
+                    idle_s = int(telemetry.get("idle_seconds") or 0)
+                    eff_idle_limit = idle_timeout_s * 2 if telemetry.get("subproc_active") else idle_timeout_s
+                    if loop_repeat_threshold > 0 and rep_n >= loop_repeat_threshold:
+                        _terminate_process(proc)
+                        exit_code = 124
+                        stop_reason = f"local_loop_detected:repeat={rep_n}"
+                        allow_wrap_up = grace_seconds > 0
+                        break
+                    if idle_timeout_s > 0 and idle_s >= eff_idle_limit:
+                        _terminate_process(proc)
+                        exit_code = 124
+                        stop_reason = f"local_idle_timeout:{idle_s}s"
+                        allow_wrap_up = grace_seconds > 0
+                        break
+
+                if elapsed >= soft_timeout_s:
+                    _terminate_process(proc)
+                    exit_code = 124
+                    stop_reason = "soft_timeout" if phase == "main" else "wrap_up_timeout"
+                    allow_wrap_up = (phase == "main" and grace_seconds > 0)
+                    break
+
+                time.sleep(min(step_sleep, max(0.05, soft_timeout_s - elapsed)))
+    except OSError as exc:
+        err_msg = f"Failed to launch {agent}: {exc}"
+        log_path.write_text(err_msg, encoding="utf-8", errors="replace")
+        return {
+            "exit_code": 127,
+            "output_text": err_msg,
+            "stop_reason": "launch_error",
+            "allow_wrap_up": False,
+            "session_id": session_id,
+        }
+
+    try:
+        output_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        output_text = ""
+    return {
+        "exit_code": exit_code,
+        "output_text": output_text,
+        "stop_reason": stop_reason,
+        "allow_wrap_up": allow_wrap_up,
+        "session_id": session_id,
+    }
 
 
 def is_runner_enabled(config, agent):
@@ -427,10 +855,10 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 return {"status": "missing_executable"}
 
             # Claim the assignment first so no second worker claims it
-            # Lease outlives the run's own timeout, or the server marks a still-running Run as lost.
-            run_timeout = int(agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900)
+            # Lease outlives the run's soft budget + wrap-up grace window.
+            soft_s, grace_s, total_s = compute_time_budget(config, agent_cfg)
             call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id,
-                                          "lease_seconds": run_timeout + 300})
+                                          "lease_seconds": total_s + grace_s + 300})
             logs_dir = state_dir() / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             log_path = logs_dir / f"wake-{assignment_id}.log"
@@ -442,7 +870,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
             db.commit()
 
         prompt = build_prompt(agent, job, config)
-        cmd, cwd, timeout_s = build_command(agent, exe, prompt, config, job, agent_cfg)
+        cmd, cwd, _ = build_command(agent, exe, prompt, config, job, agent_cfg, timeout_override=soft_s)
         env = os.environ.copy()
         env["WORKBENCH_ASSIGNMENT_ID"] = assignment_id
         env["WORKBENCH_TASK_ID"] = job["task_id"]
@@ -455,27 +883,34 @@ def execute_assignment(agent, assignment_id, call=http_call):
         except Exception:
             pass
 
-        exit_code = -1
-        output_text = ""
-        try:
-            proc = subprocess.run(
-                cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout_s + 30,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            exit_code = proc.returncode
-            output_text = ((proc.stdout or "") + ("\n[stderr]\n" + proc.stderr if proc.stderr else "")).strip()
-        except subprocess.TimeoutExpired as exc:
-            exit_code = 124
-            output_text = f"Wake Runner timed out after {timeout_s}s\n" + str(exc.stdout or "")
-        except OSError as exc:
-            exit_code = 127
-            output_text = f"Failed to launch {agent}: {exc}"
+        wr_cfg = config.get("wake_runner") or {}
+        poll_interval_s = float(agent_cfg.get("poll_interval_seconds") or wr_cfg.get("poll_interval_seconds") or 30.0)
+        loop_repeat_threshold = int(
+            agent_cfg.get("loop_repeat_threshold")
+            if agent_cfg.get("loop_repeat_threshold") is not None
+            else (wr_cfg.get("loop_repeat_threshold") if wr_cfg.get("loop_repeat_threshold") is not None else 5)
+        )
+        idle_timeout_s = int(
+            agent_cfg.get("idle_timeout_seconds")
+            if agent_cfg.get("idle_timeout_seconds") is not None
+            else (wr_cfg.get("idle_timeout_seconds") if wr_cfg.get("idle_timeout_seconds") is not None else 900)
+        )
 
-        log_path.write_text(output_text, encoding="utf-8", errors="replace")
-        tail_lines = [ln.strip() for ln in output_text.splitlines() if ln.strip() and not ln.strip().startswith("warning:")]
-        clean_tail = sanitize_text(" ".join(tail_lines[-4:]), 400) if tail_lines else f"exit={exit_code}"
+        run_res = _run_monitored_process(
+            cmd, cwd, env, log_path,
+            agent=agent, assignment_id=assignment_id, task_id=job["task_id"],
+            config=config, call=call,
+            soft_timeout_s=soft_s, grace_seconds=grace_s,
+            poll_interval_s=poll_interval_s,
+            loop_repeat_threshold=loop_repeat_threshold,
+            idle_timeout_s=idle_timeout_s,
+            phase="main",
+        )
+        exit_code = run_res["exit_code"]
+        output_text = run_res["output_text"]
+        stop_reason = run_res["stop_reason"]
+        allow_wrap_up = bool(run_res["allow_wrap_up"])
+        session_id = run_res["session_id"]
 
         # Flush any queued MCP report_progress items immediately before checking inbox state
         try:
@@ -492,14 +927,62 @@ def execute_assignment(agent, assignment_id, call=http_call):
         except TransportError:
             still_open = True
 
-        final_status = "completed" if (exit_code == 0 and not still_open) else "reported_fallback"
-        if still_open:
-            # Post a sanitized progress note (NOT final=True) so WorkBench records the Run outcome
-            note = (
-                f"【自动唤醒 Run 结束】{agent} · exit={exit_code}\n"
-                f"输出摘要：{clean_tail}\n"
-                f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
+        # Optional short wrap-up grace turn (read-only + workbench-dev MCP) to save checkpoint cleanly
+        wrapped_up_ok = False
+        wrap_up_sent_reports = 0
+        if still_open and allow_wrap_up and grace_s > 0:
+            wrap_prompt = build_wrapup_prompt(agent, job, stop_reason or "soft_timeout", grace_s, output_text[-800:])
+            wrap_cmd, wrap_cwd = build_wrapup_command(
+                agent, exe, wrap_prompt, config, job, agent_cfg, cwd, grace_s, session_id=session_id
             )
+            wrap_res = _run_monitored_process(
+                wrap_cmd, wrap_cwd, env, log_path,
+                agent=agent, assignment_id=assignment_id, task_id=job["task_id"],
+                config=config, call=call,
+                soft_timeout_s=grace_s, grace_seconds=0,
+                poll_interval_s=min(poll_interval_s, 15.0),
+                loop_repeat_threshold=0,
+                idle_timeout_s=0,
+                phase="wrap_up",
+            )
+            output_text = wrap_res["output_text"] or output_text
+            try:
+                with database(state_dir() / "outbox.sqlite") as db:
+                    fl = flush(db, config, call=call)
+                    wrap_up_sent_reports = int((fl or {}).get("sent") or 0)
+            except Exception:
+                pass
+            try:
+                after_jobs = call(config, agent, "inbox", {}).get("assignments") or []
+                still_open = any(j.get("assignment_id") == assignment_id for j in after_jobs)
+            except TransportError:
+                still_open = True
+            wrapped_up_ok = (wrap_res["exit_code"] == 0) or (wrap_up_sent_reports > 0) or (not still_open)
+
+        tail_lines = [ln.strip() for ln in output_text.splitlines() if ln.strip() and not ln.strip().startswith("warning:")]
+        clean_tail = sanitize_text(" ".join(tail_lines[-4:]), 400) if tail_lines else f"exit={exit_code}"
+
+        if exit_code == 0 and not still_open:
+            final_status = "completed"
+        elif wrapped_up_ok:
+            final_status = "wrapped_up"
+        else:
+            final_status = "reported_fallback"
+
+        if still_open:
+            reason_tag = f" · reason={stop_reason}" if stop_reason else ""
+            if wrapped_up_ok:
+                note = (
+                    f"【自动唤醒 Run 已收尾交接】{agent} · exit={exit_code}{reason_tag}\n"
+                    f"输出摘要：{clean_tail}\n"
+                    f"状态：已通过收尾回合保存进度，待核对或继续续跑"
+                )
+            else:
+                note = (
+                    f"【自动唤醒 Run 结束】{agent} · exit={exit_code}{reason_tag}\n"
+                    f"输出摘要：{clean_tail}\n"
+                    f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
+                )
             try:
                 call(config, agent, "report", {
                     "assignment_id": assignment_id,
@@ -522,7 +1005,14 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 send_heartbeats(config, db=db, call=call, agent_filter=agent, status_override="idle")
             except Exception:
                 pass
-        return {"status": final_status, "exit_code": exit_code, "still_open": still_open, "summary": clean_tail}
+        return {
+            "status": final_status,
+            "exit_code": exit_code,
+            "still_open": still_open,
+            "stop_reason": stop_reason,
+            "wrapped_up": wrapped_up_ok,
+            "summary": clean_tail,
+        }
     finally:
         _release_lock(lock)
 

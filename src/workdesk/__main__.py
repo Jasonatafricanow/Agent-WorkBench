@@ -70,6 +70,11 @@ def main(argv=None) -> int:
     disp.add_argument("--interval-seconds", type=float, default=5.0, help="poll interval when running continuously")
     disp.add_argument("--workspace", default=None)
     disp.add_argument("--url", default=None)
+    pat = sub.add_parser("patrol", help="patrol active executor runs and intervene on loops/stalls")
+    pat.add_argument("--workspace", default=None)
+    pat.add_argument("--dry-run", action="store_true")
+    pat.add_argument("--idle-seconds", type=int, default=900)
+    pat.add_argument("--repeat-threshold", type=int, default=5)
     a = p.parse_args(argv)
 
     if a.cmd == "migrate":
@@ -170,6 +175,23 @@ def main(argv=None) -> int:
             wb_url=a.url,
             workspace=a.workspace,
         )
+    elif a.cmd == "patrol":
+        from .patrol import patrol_all_workspaces, patrol_workspace
+        if a.workspace:
+            res = patrol_workspace(
+                a.db, a.workspace, now=utc_now(),
+                idle_threshold_s=a.idle_seconds,
+                repeat_threshold=a.repeat_threshold,
+                auto_intervene=not a.dry_run,
+            )
+        else:
+            res = patrol_all_workspaces(
+                a.db, now=utc_now(),
+                idle_threshold_s=a.idle_seconds,
+                repeat_threshold=a.repeat_threshold,
+                auto_intervene=not a.dry_run,
+            )
+        print(json.dumps(res, ensure_ascii=False, indent=1))
     return 0
 
 

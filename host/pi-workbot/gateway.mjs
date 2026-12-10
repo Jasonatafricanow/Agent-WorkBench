@@ -34,7 +34,7 @@ const RECIPIENT_CHATS = JSON.parse(env.WORKBOT_RECIPIENT_CHATS || '{}'); // prin
 const OWNER_PRINCIPAL = env.WORKBOT_OWNER_PRINCIPAL || 'owner';
 const POLL_MS = Number(env.WORKBOT_POLL_SECONDS || 20) * 1000;
 const TOOL_NAMES = ['list_tasks', 'get_task', 'change_tasks', 'whats_new', 'work_memory_search', 'work_memory_write',
-  'send_external_message', ...Object.keys(JSON.parse(env.WORKBOT_GUARDED_TOOLS || '{}'))];
+  'send_external_message', 'list_active_runs', 'control_agent_run', ...Object.keys(JSON.parse(env.WORKBOT_GUARDED_TOOLS || '{}'))];
 const CLI = env.WORKBOT_TRANSPORT === 'cli';
 if ((!CLI && !env.WORKBOT_TELEGRAM_TOKEN) || !env.WORKBENCH_HOST_TOKEN || !env.WORKBENCH_WORKSPACE) {
   throw Error('WORKBOT_TELEGRAM_TOKEN, WORKBENCH_HOST_TOKEN and WORKBENCH_WORKSPACE are required');

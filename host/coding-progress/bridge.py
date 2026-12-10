@@ -284,13 +284,15 @@ def poll_peer_inbox(config, db=None, call=http_call):
 
 
 def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
-                    active_assignment_id=None, active_task_id=None):
-    """Report liveness, wake_runner readiness, busy/idle state, and local git repos to WorkBench."""
+                    active_assignment_id=None, active_task_id=None, run_telemetry=None,
+                    renew_lease_seconds=None, ack_control_assignment_id=None, return_responses=False):
+    """Report liveness, wake_runner readiness, busy/idle state, run telemetry, and local git repos to WorkBench."""
     import socket
     hostname = config.get("label") or socket.gethostname()
     repos = discover_repos(config.get("roots") or [])
     wr = config.get("wake_runner") or {}
     sent = 0
+    responses = {}
     targets = [agent_filter] if agent_filter else list(principals(config).keys())
     for agent in targets:
         if agent not in principals(config):
@@ -332,12 +334,19 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
                 **({"recent_run": recent_run} if recent_run else {}),
             },
         }
+        if isinstance(run_telemetry, dict) and run_telemetry:
+            payload["run_telemetry"] = run_telemetry
+        if renew_lease_seconds is not None:
+            payload["renew_lease_seconds"] = int(renew_lease_seconds)
+        if ack_control_assignment_id:
+            payload["ack_control_assignment_id"] = str(ack_control_assignment_id)
         try:
-            call(config, agent, "heartbeat", payload)
+            resp = call(config, agent, "heartbeat", payload)
+            responses[agent] = resp if isinstance(resp, dict) else {}
             sent += 1
         except TransportError:
             pass
-    return sent
+    return (sent, responses) if return_responses else sent
 
 
 def run():
