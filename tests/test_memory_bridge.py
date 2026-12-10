@@ -273,6 +273,44 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(self.mrmem_state.entries[r3["id"]]["role"], "assistant")
         self.assertEqual(self.mrmem_state.entries[r3["id"]]["speaker"], "WorkBot")
 
+    def test_legacy_vector_api_mode_uses_upsert_and_text_search(self):
+        """WORKBENCH_MRMEM_API_MODE=legacy talks to legacy mrmem-vector (/upsert + text/limit/mode /search)."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        seen = []
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8880",
+            mrmem_token="tok",
+            api_mode="legacy",
+            clock=lambda: "2026-12-10T18:00:00Z",
+        )
+
+        def fake_post(path, payload, **kwargs):
+            seen.append((path, payload, kwargs))
+            if path == "/upsert":
+                return 200, {"vector_indexed": True}
+            if path == "/search":
+                return 200, {"mode": "hybrid", "items": [{"id": "m1", "text": "legacy hit"}]}
+            return 404, {"error": "not_found"}
+
+        bridge._post = fake_post
+        actor = ActorContext("work", "agy", "editor", "test")
+        w = bridge.write(actor, summary="NAS legacy vector test", idempotency_key="legacy-k1", source_ref="nas@1")
+        self.assertFalse(w["queued"])
+        self.assertTrue(w["vector_indexed"])
+        self.assertEqual(seen[0][0], "/upsert")
+        self.assertEqual(seen[0][1]["kind"], "aml-compiled-v1")
+        self.assertEqual(seen[0][1]["text"], "NAS legacy vector test")
+
+        s = bridge.search(actor, query="legacy", limit=3, mode="auto")
+        self.assertEqual(seen[1][0], "/search")
+        self.assertEqual(seen[1][1]["text"], "legacy")
+        self.assertEqual(seen[1][1]["limit"], 3)
+        self.assertEqual(seen[1][1]["scope"], "workbench")
+        self.assertEqual(len(s["items"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
