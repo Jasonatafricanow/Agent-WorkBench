@@ -134,5 +134,19 @@ export function createWorkbenchTools(sessionManager) {
           messages: [{ role: 'assistant', speaker: 'WorkBot', content: summary, timestamp: Date.now() }],
         }, { retry: true });
       } },
+    { name: 'list_active_runs', label: '查看活跃执行',
+      description: 'Inspect currently running coding-agent executor runs, their live telemetry (elapsed, steps, idle, repeat count, focus), and health signal (healthy/slow_command/stalled/looping).',
+      parameters: Type.Object({}),
+      execute: async () => call('/v1/executor/runs', {}) },
+    { name: 'control_agent_run', label: '控制运行中任务',
+      description: 'Send a coordinator control signal to an active coding-agent Run: wrap_up (ask runner to stop main turn and save checkpoint/progress cleanly) or kill (immediate abort).',
+      parameters: Type.Object({
+        assignment_id: Type.String({ minLength: 1 }),
+        action: Type.Union([Type.Literal('wrap_up'), Type.Literal('kill')]),
+        reason: Type.Optional(Type.String({ maxLength: 400 })),
+      }),
+      execute: async (_id, { assignment_id, action, reason }) => call('/v1/executor/control', {
+        assignment_id, action, reason: reason || '',
+      }) },
   ];
 }

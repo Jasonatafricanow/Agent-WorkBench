@@ -256,6 +256,116 @@ class WakeRunnerTests(unittest.TestCase):
                 untouched = wake_runner._wrap_windows_cmd([r"C:\Program Files\claude.exe", "-p", "hi"])
                 self.assertEqual(untouched, [r"C:\Program Files\claude.exe", "-p", "hi"])
 
+    def test_compute_time_budget_and_wrapup_command_is_read_only(self):
+        import json
+        soft, grace, total = wake_runner.compute_time_budget({"wake_runner": {"timeout_seconds": 3600}}, {})
+        self.assertEqual((soft, grace, total), (3420, 180, 3600))
+        soft2, grace2, total2 = wake_runner.compute_time_budget(
+            {"wake_runner": {"timeout_seconds": 3600}}, {"grace_seconds": 300}
+        )
+        self.assertEqual((soft2, grace2, total2), (3300, 300, 3600))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / "state"
+            state.mkdir()
+            root = tmp_path / "proj"
+            root.mkdir()
+            with mock.patch.object(wake_runner, "state_dir", return_value=state):
+                cmd, cwd = wake_runner.build_wrapup_command(
+                    "agy", "C:/agy.exe", "wrap up now", {"roots": [str(root)]},
+                    {"assignment_id": "w1", "task_id": "t1"}, {}, str(root), 180, session_id="conv-123"
+                )
+            self.assertEqual(cwd, str(root))
+            self.assertIn("--resume", cmd)
+            self.assertEqual(cmd[cmd.index("--resume") + 1], "conv-123")
+            self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "180s")
+            wrap_cfg = json.loads((state / "agy-wrapup-settings.json").read_text(encoding="utf-8"))
+            allow = wrap_cfg["permissions"]["allow"]
+            self.assertIn("mcp(workbench-dev:*)", allow)
+            self.assertFalse(any(a.startswith("command(") or a.startswith("write_file(") for a in allow))
+
+            with mock.patch.object(wake_runner, "state_dir", return_value=state):
+                cl_cmd, _ = wake_runner.build_wrapup_command(
+                    "claude", "/usr/bin/claude", "wrap up now", {"roots": [str(root)]},
+                    {"assignment_id": "w1", "task_id": "t1"}, {}, str(root), 120
+                )
+            self.assertIn("mcp__workbench-dev", cl_cmd)
+            self.assertNotIn("Bash", cl_cmd)
+            self.assertNotIn("Edit", cl_cmd)
+            self.assertNotIn("Write", cl_cmd)
+
+    def test_monitored_process_handles_coordinator_wrap_up_kill_and_local_loop(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = {
+                "principals": {"agy": "dev-agy"},
+                "assignments": {"agy": "wake-stand"},
+                "wake_runner": {"enabled": True, "agents": {"agy": {"enabled": True, "exe": sys.executable}}},
+                "roots": [tmp],
+            }
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+            # 1. Coordinator wrap_up -> acknowledges control and requests wrap_up grace turn
+            acks = []
+            def call_wrap(c, a, act, payload):
+                if act == "heartbeat":
+                    if payload.get("ack_control_assignment_id"):
+                        acks.append(payload["ack_control_assignment_id"])
+                        return {"control": {"action": "continue"}}
+                    return {"control": {"action": "wrap_up", "reason": "patrol_loop"}}
+                return {"ok": True}
+
+            res_wrap = wake_runner._run_monitored_process(
+                sleep_cmd, tmp, wake_runner.os.environ.copy(), tmp_path / "wrap.log",
+                agent="agy", assignment_id="w-wrap", task_id="t-wrap",
+                config=cfg, call=call_wrap,
+                soft_timeout_s=30, grace_seconds=15, poll_interval_s=0.1,
+            )
+            self.assertEqual(res_wrap["stop_reason"], "coordinator_wrap_up:patrol_loop")
+            self.assertTrue(res_wrap["allow_wrap_up"])
+            self.assertEqual(acks, ["w-wrap"])
+
+            # 2. Coordinator kill -> acknowledges control and skips wrap_up
+            kill_acks = []
+            def call_kill(c, a, act, payload):
+                if act == "heartbeat":
+                    if payload.get("ack_control_assignment_id"):
+                        kill_acks.append(payload["ack_control_assignment_id"])
+                        return {"control": {"action": "continue"}}
+                    return {"control": {"action": "kill", "reason": "runaway"}}
+                return {"ok": True}
+
+            res_kill = wake_runner._run_monitored_process(
+                sleep_cmd, tmp, wake_runner.os.environ.copy(), tmp_path / "kill.log",
+                agent="agy", assignment_id="w-kill", task_id="t-kill",
+                config=cfg, call=call_kill,
+                soft_timeout_s=30, grace_seconds=15, poll_interval_s=0.1,
+            )
+            self.assertEqual(res_kill["stop_reason"], "coordinator_kill:runaway")
+            self.assertFalse(res_kill["allow_wrap_up"])
+            self.assertEqual(kill_acks, ["w-kill"])
+
+            # 3. Local loop watchdog -> repeat_count >= 5 triggers wrap_up without server intervention
+            def fake_inspector(agent, log_path, started_epoch, prev_state):
+                return (
+                    {"elapsed_seconds": 60, "step_count": 6, "idle_seconds": 5, "repeat_count": 5, "subproc_active": False},
+                    prev_state,
+                    "conv-loop-1",
+                )
+
+            res_loop = wake_runner._run_monitored_process(
+                sleep_cmd, tmp, wake_runner.os.environ.copy(), tmp_path / "loop.log",
+                agent="agy", assignment_id="w-loop", task_id="t-loop",
+                config=cfg, call=lambda c, a, act, p: {"control": {"action": "continue"}},
+                soft_timeout_s=30, grace_seconds=15, poll_interval_s=0.1,
+                loop_repeat_threshold=5, progress_inspector=fake_inspector,
+            )
+            self.assertEqual(res_loop["stop_reason"], "local_loop_detected:repeat=5")
+            self.assertTrue(res_loop["allow_wrap_up"])
+            self.assertEqual(res_loop["session_id"], "conv-loop-1")
+
 
 if __name__ == "__main__":
     unittest.main()

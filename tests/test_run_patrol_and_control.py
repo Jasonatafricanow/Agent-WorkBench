@@ -1,0 +1,269 @@
+"""Tests for executor run telemetry, heartbeat control delivery (wrap_up / kill), lease renewal, and coordinator patrol."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from workdesk import executors
+from workdesk.contracts import ActorContext
+from workdesk.profiles import DelegationProfileAdmin
+from workdesk.patrol import patrol_all_workspaces, patrol_workspace
+from workdesk.storage import connect, migrate, write_transaction
+from workdesk.task_service import SqliteTaskService
+
+
+class RunControlAndPatrolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "wb.sqlite")
+        migrate(self.db)
+        self.now = "2026-12-10T10:00:00Z"
+        with write_transaction(self.db) as c:
+            c.execute("INSERT INTO principals VALUES('owner','Owner','human',1,?)", (self.now,))
+            c.execute("INSERT INTO workspaces VALUES('work','Work','owner','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
+        self.tok = "A" * 40
+        executors.register(self.db, "work", "agy", "Antigravity (agy)", self.tok)
+        self.owner = ActorContext("work", "owner", "owner", "owner")
+        DelegationProfileAdmin(self.db).publish(
+            owner=self.owner,
+            work_class=executors.REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised",
+            allowed_actions=[],
+        )
+        self.agy = ActorContext("work", "agy", "editor", "executor")
+        self.svc = SqliteTaskService(self.db, clock=lambda: self.now)
+
+        res = self.svc.apply(
+            actor=self.owner,
+            idempotency_key="create-1",
+            operations=[
+                {"op": "create_task", "ref": "t1", "title": "Build and verify 7-repo stack", "state": "READY",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "test"},
+                {"op": "assign_responsibility", "task_id": "$t1", "executor_id": "agy",
+                 "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+                 "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "assign"},
+            ],
+        )
+        self.task_id = res[0]["task_id"]
+        jobs = executors.inbox(self.db, self.agy)["assignments"]
+        self.assignment_id = jobs[0]["assignment_id"]
+        self.svc.apply(
+            actor=self.agy,
+            idempotency_key="claim-1",
+            operations=[{
+                "op": "executor_receipt",
+                "assignment_id": self.assignment_id,
+                "action": "claim",
+                "lease_seconds": 600,
+                "evidence_type": "system",
+            }],
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_heartbeat_telemetry_lease_renewal_control_delivery_and_ack(self):
+        hb1 = executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "renew_lease_seconds": 1200,
+                "run_telemetry": {
+                    "elapsed_seconds": 120,
+                    "step_count": 4,
+                    "idle_seconds": 10,
+                    "repeat_count": 0,
+                    "subproc_active": False,
+                    "phase": "main",
+                    "focus": "Running unit tests",
+                },
+            },
+            now="2026-12-10T10:02:00Z",
+        )
+        self.assertEqual(hb1["control"]["action"], "continue")
+        self.assertEqual(hb1["lease_until"], "2026-12-10T10:22:00Z")
+
+        # Coordinator issues wrap_up control command
+        ctrl = executors.issue_run_control(
+            self.db,
+            "work",
+            assignment_id=self.assignment_id,
+            action="wrap_up",
+            reason="looping on docker check",
+            requested_by="owner",
+            now="2026-12-10T10:03:00Z",
+        )
+        self.assertEqual(ctrl["status"], "pending")
+        self.assertEqual(ctrl["executor_id"], "agy")
+
+        # Next heartbeat delivers the pending control command
+        hb2 = executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+            },
+            now="2026-12-10T10:03:30Z",
+        )
+        self.assertEqual(hb2["control"]["action"], "wrap_up")
+        self.assertEqual(hb2["control"]["reason"], "looping on docker check")
+
+        # Runner acknowledges control command -> subsequent heartbeats return continue
+        hb3 = executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "ack_control_assignment_id": self.assignment_id,
+            },
+            now="2026-12-10T10:03:45Z",
+        )
+        self.assertEqual(hb3["control"]["action"], "continue")
+
+    def test_patrol_protects_slow_builds_and_intervenes_on_loop_and_stalled_wrapup(self):
+        # 1. Slow command (subproc_active=True, idle=360s < 2*900s) -> healthy/slow_command, NO intervention
+        executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 400,
+                    "step_count": 3,
+                    "idle_seconds": 360,
+                    "repeat_count": 0,
+                    "subproc_active": True,
+                    "phase": "main",
+                    "focus": "Running docker compose build",
+                },
+            },
+            now="2026-12-10T10:06:00Z",
+        )
+        p_slow = patrol_workspace(self.db, "work", now="2026-12-10T10:06:05Z", llm_judge=lambda _: {"action": "continue"})
+        self.assertEqual(p_slow["checked"], 1)
+        self.assertEqual(p_slow["intervened"], [])
+
+        # 2. Mechanical loop (repeat_count=5) -> issues wrap_up + queues owner Telegram notice
+        executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 500,
+                    "step_count": 10,
+                    "idle_seconds": 20,
+                    "repeat_count": 5,
+                    "subproc_active": False,
+                    "phase": "main",
+                    "last_action": "run_command:pytest:exit=1",
+                },
+            },
+            now="2026-12-10T10:08:00Z",
+        )
+        p_loop = patrol_workspace(self.db, "work", now="2026-12-10T10:08:05Z")
+        self.assertEqual(len(p_loop["intervened"]), 1)
+        self.assertEqual(p_loop["intervened"][0]["action"], "wrap_up")
+
+        # Verify owner notice queued
+        with closing(connect(self.db)) as conn:
+            notices = conn.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"patrol:{self.assignment_id}:wrap_up",),
+            ).fetchall()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("主脑巡检", json.loads(notices[0]["payload_json"])["text"])
+
+        # 3. If wrap_up itself stalls beyond wrap_up_max_s -> escalates to kill!
+        executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "ack_control_assignment_id": self.assignment_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 950,
+                    "step_count": 10,
+                    "idle_seconds": 400,
+                    "repeat_count": 0,
+                    "subproc_active": False,
+                    "phase": "wrap_up",
+                },
+            },
+            now="2026-12-10T10:15:00Z",
+        )
+        p_esc = patrol_all_workspaces(self.db, now="2026-12-10T10:15:05Z")
+        self.assertEqual(p_esc["intervened"], 1)
+        hb_kill = executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+            },
+            now="2026-12-10T10:15:10Z",
+        )
+        self.assertEqual(hb_kill["control"]["action"], "kill")
+
+    def test_semantic_patrol_invoked_only_on_suspicious_long_run(self):
+        called = []
+
+        def fake_judge(run):
+            called.append(run["assignment_id"])
+            return {"action": "wrap_up", "reason": "oscillating edits with no net progress"}
+
+        executors.record_heartbeat(
+            self.db,
+            self.agy,
+            {
+                "status": "busy",
+                "wake_enabled": True,
+                "active_assignment_id": self.assignment_id,
+                "active_task_id": self.task_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 720,
+                    "step_count": 12,
+                    "idle_seconds": 30,
+                    "repeat_count": 3,
+                    "subproc_active": False,
+                    "phase": "main",
+                    "focus": "Re-trying edit A/B",
+                },
+            },
+            now="2026-12-10T10:12:00Z",
+        )
+        res = patrol_workspace(self.db, "work", now="2026-12-10T10:12:05Z", llm_judge=fake_judge)
+        self.assertEqual(called, [self.assignment_id])
+        self.assertEqual(len(res["intervened"]), 1)
+        self.assertEqual(res["intervened"][0]["source"], "semantic_patrol")
+        self.assertEqual(res["intervened"][0]["action"], "wrap_up")
+
+
+if __name__ == "__main__":
+    unittest.main()

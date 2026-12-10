@@ -195,6 +195,27 @@ class WorkbenchApp:
             "/v1/watches/observe": lambda: observe_watch(
                 self.db, workspace_id=ws, watch_id=body["watch_id"], observed_value=str(body["observed_value"]),
                 source_ref=body["source_ref"], now=now),
+            "/v1/executor/runs": lambda: {
+                "runs": executors.list_active_runs(
+                    self.db, ws, now=now,
+                    idle_threshold_s=int(body.get("idle_threshold_s", 900)),
+                    repeat_threshold=int(body.get("repeat_threshold", 5)),
+                )
+            },
+            "/v1/executor/control": lambda: executors.issue_run_control(
+                self.db, ws,
+                assignment_id=body["assignment_id"],
+                action=body["action"],
+                reason=str(body.get("reason") or ""),
+                requested_by=str(body.get("requested_by") or (body.get("identity") or {}).get("external_user_id") or "coordinator"),
+                now=now,
+            ),
+            "/v1/executor/patrol": lambda: __import__("workdesk.patrol", fromlist=["patrol_workspace"]).patrol_workspace(
+                self.db, ws, now=now,
+                idle_threshold_s=int(body.get("idle_threshold_s", 900)),
+                repeat_threshold=int(body.get("repeat_threshold", 5)),
+                auto_intervene=bool(body.get("auto_intervene", True)),
+            ),
         }
         if path not in routes:
             raise LookupError(path)
@@ -887,10 +908,12 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
 
     import os
     from .notices import sweep
+    from .patrol import patrol_all_workspaces
     from .promotion import review_delegations
     from .storage import backup
     from .watchers import poll_watches
     backup_dir = os.environ.get("WORKBENCH_BACKUP_DIR")
+    patrol_enabled = os.environ.get("WORKBENCH_PATROL_ENABLED", "1") != "0"
 
     def timers():
         ticks = 0
@@ -901,6 +924,8 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
                     ("memory retry", lambda: app.memory_bridge.replay_pending(limit=10))]
             if ticks % max(1, 300 // timer_seconds) == 0:       # every ~5 minutes
                 jobs.append(("watches", lambda: poll_watches(app.db, now=app.clock())))
+                if patrol_enabled:
+                    jobs.append(("patrol", lambda: patrol_all_workspaces(app.db, now=app.clock())))
             if ticks % max(1, 86400 // timer_seconds) == 1:     # once a day (and at start)
                 jobs.append(("delegation review", lambda: review_delegations(app.db, now=app.clock())))
                 if backup_dir:

@@ -3,7 +3,8 @@ import hashlib
 import json
 import re
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import uuid
 
 from .contracts import ActorContext
 from .errors import Forbidden, InvalidOperation, NotFound
@@ -150,8 +151,26 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
             caps[key] = v.strip()[:300]
         elif isinstance(v, dict):
             caps[key] = {str(sk)[:40]: (str(sv)[:200] if isinstance(sv, str) else sv)
-                         for sk, sv in list(v.items())[:10]
+                         for sk, sv in list(v.items())[:16]
                          if isinstance(sv, (str, int, float, bool)) or sv is None}
+
+    raw_tel = data.get("run_telemetry")
+    if isinstance(raw_tel, dict):
+        caps["run_telemetry"] = _sanitize_run_telemetry(raw_tel)
+    elif isinstance(caps.get("run_telemetry"), dict):
+        caps["run_telemetry"] = _sanitize_run_telemetry(caps["run_telemetry"])
+
+    ack_aid = str(data.get("ack_control_assignment_id") or "").strip()[:120] or None
+    renew_raw = data.get("renew_lease_seconds")
+    renew_seconds = None
+    if renew_raw is not None:
+        try:
+            renew_seconds = max(60, min(7200, int(renew_raw)))
+        except (TypeError, ValueError) as exc:
+            raise InvalidOperation("renew_lease_seconds must be an integer", field="renew_lease_seconds") from exc
+
+    control_cmd: dict = {"action": "continue"}
+    lease_extended_until: str | None = None
     with write_transaction(database) as conn:
         conn.execute(
             """INSERT INTO executor_heartbeats(workspace_id,principal_id,last_seen_at,status,wake_enabled,
@@ -169,12 +188,268 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
             (actor.workspace_id, actor.principal_id, stamp, status, wake_enabled,
              active_assignment, active_task, hostname,
              json.dumps(repos, ensure_ascii=False), json.dumps(caps, ensure_ascii=False)))
-    return {
+
+        if ack_aid:
+            conn.execute(
+                """UPDATE executor_run_controls
+                   SET status='acked', acked_at=?
+                   WHERE workspace_id=? AND assignment_id=? AND executor_id=? AND status='pending'""",
+                (stamp, actor.workspace_id, ack_aid, actor.principal_id))
+
+        if status == "busy" and active_assignment and renew_seconds:
+            new_until = (datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                         + timedelta(seconds=renew_seconds)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = conn.execute(
+                """UPDATE wake_events
+                   SET lease_until=?, updated_at=?
+                   WHERE workspace_id=? AND id=? AND status='leased'
+                     AND host_run_ref LIKE ?""",
+                (new_until, stamp, actor.workspace_id, active_assignment, f"executor:{actor.principal_id}:%"))
+            if cur.rowcount:
+                lease_extended_until = new_until
+
+        if active_assignment:
+            ctrl_row = conn.execute(
+                """SELECT assignment_id, action, reason, requested_by, created_at
+                   FROM executor_run_controls
+                   WHERE workspace_id=? AND assignment_id=? AND executor_id=? AND status='pending'""",
+                (actor.workspace_id, active_assignment, actor.principal_id)).fetchone()
+            if ctrl_row:
+                control_cmd = {
+                    "action": ctrl_row["action"],
+                    "assignment_id": ctrl_row["assignment_id"],
+                    "reason": ctrl_row["reason"] or "",
+                    "requested_by": ctrl_row["requested_by"],
+                    "created_at": ctrl_row["created_at"],
+                }
+
+    out = {
         "executor_id": actor.principal_id,
         "recorded_at": stamp,
         "status": status,
         "wake_enabled": bool(wake_enabled),
         "repo_count": len(repos),
+        "control": control_cmd,
+    }
+    if lease_extended_until:
+        out["lease_until"] = lease_extended_until
+    return out
+
+
+def _sanitize_run_telemetry(raw: dict) -> dict:
+    """Keep a bounded, typed snapshot of active Run telemetry for patrol and coordinator inspection."""
+    out: dict = {}
+    for int_key in ("elapsed_seconds", "step_count", "idle_seconds", "repeat_count", "grace_seconds"):
+        val = raw.get(int_key)
+        if val is not None and not isinstance(val, bool):
+            try:
+                out[int_key] = max(0, int(val))
+            except (TypeError, ValueError):
+                pass
+    if "subproc_active" in raw:
+        out["subproc_active"] = bool(raw.get("subproc_active"))
+    phase = str(raw.get("phase") or "").strip().lower()
+    if phase in ("main", "wrap_up"):
+        out["phase"] = phase
+    for str_key, limit in (("focus", 200), ("last_action", 200), ("soft_deadline_at", 40), ("recent_steps", 400)):
+        val = raw.get(str_key)
+        if isinstance(val, str) and val.strip():
+            out[str_key] = val.strip()[:limit]
+    return out
+
+
+def classify_run_health(
+    telemetry: dict | None,
+    *,
+    idle_threshold_s: int = 900,
+    repeat_threshold: int = 5,
+    wrap_up_max_s: int = 360,
+) -> tuple[str, list[str]]:
+    """Deterministic Level-1 health classification for an active executor Run.
+
+    Distinguishes normal slow subcommands (e.g. Docker build / full pytest) from true idle stalls
+    and mechanical tool/error retry loops.
+    """
+    tel = telemetry if isinstance(telemetry, dict) else {}
+    signals: list[str] = []
+    phase = str(tel.get("phase") or "main")
+    idle_s = int(tel.get("idle_seconds") or 0)
+    repeat_n = int(tel.get("repeat_count") or 0)
+    elapsed_s = int(tel.get("elapsed_seconds") or 0)
+    subproc = bool(tel.get("subproc_active"))
+
+    if phase == "wrap_up" and idle_s >= wrap_up_max_s:
+        signals.append(f"wrap_up_stalled:{idle_s}s")
+        return "stalled", signals
+
+    if repeat_n >= repeat_threshold:
+        signals.append(f"repeated_action:{repeat_n}")
+        return "looping", signals
+
+    effective_idle_limit = idle_threshold_s * 2 if subproc else idle_threshold_s
+    if idle_s >= effective_idle_limit:
+        signals.append(f"idle:{idle_s}s>={effective_idle_limit}s")
+        return "stalled", signals
+
+    if subproc and idle_s >= max(120, idle_threshold_s // 3):
+        signals.append(f"slow_command:{idle_s}s")
+        return "slow_command", signals
+
+    if elapsed_s >= 600 and int(tel.get("step_count") or 0) == 0 and idle_s >= 300:
+        signals.append(f"zero_steps_after:{elapsed_s}s")
+        return "stalled", signals
+
+    return "healthy", signals
+
+
+def list_active_runs(
+    database,
+    workspace: str,
+    *,
+    now: str | None = None,
+    idle_threshold_s: int = 900,
+    repeat_threshold: int = 5,
+) -> list[dict]:
+    """List currently active/busy executor runs with telemetry, pending controls, and health signals."""
+    ref = now or utc_now()
+    with read_snapshot(database) as conn:
+        hbs = heartbeats_map(conn, workspace, ref)
+        ctrls = {
+            r["assignment_id"]: dict(r)
+            for r in conn.execute(
+                """SELECT assignment_id, executor_id, action, reason, requested_by, status, created_at, acked_at
+                   FROM executor_run_controls
+                   WHERE workspace_id=? AND status='pending'""",
+                (workspace,)).fetchall()
+        }
+        rows = conn.execute(
+            """SELECT w.id AS assignment_id, w.task_id, w.status AS wake_status, w.lease_until,
+                      w.host_run_ref, w.updated_at AS wake_updated_at,
+                      t.title AS task_title, t.state AS task_state,
+                      r.current_executor_id AS executor_id, p.display_name
+               FROM wake_events w
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               LEFT JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id AND r.status='active'
+               LEFT JOIN principals p ON p.id=r.current_executor_id
+               WHERE w.workspace_id=? AND w.status='leased' AND w.host_run_ref LIKE 'executor:%'
+               ORDER BY w.updated_at DESC""",
+            (workspace,)).fetchall()
+        runs = []
+        seen_aids: set[str] = set()
+        for r in rows:
+            aid = r["assignment_id"]
+            seen_aids.add(aid)
+            eid = r["executor_id"] or (r["host_run_ref"].split(":")[1] if r["host_run_ref"].count(":") >= 2 else "")
+            hb = hbs.get(eid) or {}
+            caps = hb.get("capabilities") or {}
+            tel = caps.get("run_telemetry") if hb.get("active_assignment_id") == aid else None
+            health, signals = classify_run_health(
+                tel, idle_threshold_s=idle_threshold_s, repeat_threshold=repeat_threshold
+            )
+            runs.append({
+                "assignment_id": aid,
+                "task_id": r["task_id"],
+                "task_title": r["task_title"],
+                "task_state": r["task_state"],
+                "executor_id": eid,
+                "display_name": r["display_name"] or eid,
+                "online": bool(hb.get("online")),
+                "runner_status": hb.get("runner_status") or "unknown",
+                "last_seen_at": hb.get("last_seen_at"),
+                "lease_until": r["lease_until"],
+                "run_telemetry": tel,
+                "health_signal": health,
+                "signals": signals,
+                "pending_control": ctrls.get(aid),
+            })
+        return runs
+
+
+def issue_run_control(
+    database,
+    workspace: str,
+    *,
+    assignment_id: str,
+    action: str,
+    reason: str = "",
+    requested_by: str = "coordinator",
+    now: str | None = None,
+) -> dict:
+    """Queue a coordinator run-control command (`wrap_up` or `kill`) delivered on the next heartbeat."""
+    clean_action = str(action or "").strip().lower()
+    if clean_action not in ("wrap_up", "kill"):
+        raise InvalidOperation("action must be 'wrap_up' or 'kill'", field="action")
+    clean_aid = str(assignment_id or "").strip()
+    if not clean_aid:
+        raise InvalidOperation("assignment_id is required", field="assignment_id")
+    clean_reason = str(reason or "").strip()[:400]
+    clean_req = str(requested_by or "coordinator").strip()[:120] or "coordinator"
+    stamp = now or utc_now()
+
+    with write_transaction(database) as conn:
+        wake = conn.execute(
+            """SELECT w.id, w.task_id, w.status, w.host_run_ref,
+                      r.current_executor_id AS executor_id
+               FROM wake_events w
+               LEFT JOIN task_responsibilities r
+                 ON r.workspace_id=w.workspace_id AND r.task_id=w.task_id AND r.status='active'
+               WHERE w.workspace_id=? AND w.id=?""",
+            (workspace, clean_aid)).fetchone()
+        if not wake:
+            raise NotFound("assignment not found")
+        executor_id = None
+        if wake["host_run_ref"] and wake["host_run_ref"].startswith("executor:"):
+            parts = wake["host_run_ref"].split(":")
+            if len(parts) >= 2 and parts[1]:
+                executor_id = parts[1]
+        if not executor_id:
+            hb_row = conn.execute(
+                "SELECT principal_id FROM executor_heartbeats WHERE workspace_id=? AND active_assignment_id=?",
+                (workspace, clean_aid)).fetchone()
+            executor_id = hb_row["principal_id"] if hb_row else wake["executor_id"]
+        if not executor_id:
+            raise InvalidOperation("cannot determine active executor for assignment", field="assignment_id")
+
+        conn.execute(
+            """INSERT INTO executor_run_controls(
+                 workspace_id, assignment_id, executor_id, action, reason, requested_by, status, created_at, acked_at
+               ) VALUES(?,?,?,?,?,?,'pending',?,NULL)
+               ON CONFLICT(workspace_id, assignment_id) DO UPDATE SET
+                 executor_id=excluded.executor_id,
+                 action=excluded.action,
+                 reason=excluded.reason,
+                 requested_by=excluded.requested_by,
+                 status='pending',
+                 created_at=excluded.created_at,
+                 acked_at=NULL""",
+            (workspace, clean_aid, executor_id, clean_action, clean_reason, clean_req, stamp))
+
+        # Record audit event on the task
+        actor_id = clean_req
+        has_principal = conn.execute("SELECT 1 FROM principals WHERE id=?", (actor_id,)).fetchone()
+        if not has_principal:
+            actor_id = "workbench-system"
+            conn.execute(
+                "INSERT OR IGNORE INTO principals(id,display_name,kind,created_at) VALUES('workbench-system','WorkBench system','service',?)",
+                (stamp,))
+        conn.execute(
+            """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
+                 reason,evidence_type,source_ref,occurred_at,recorded_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"evt-{uuid.uuid4().hex}", workspace, wake["task_id"], actor_id, "run_control_requested",
+             "{}", json.dumps({"assignment_id": clean_aid, "executor_id": executor_id, "action": clean_action}),
+             clean_reason or f"coordinator requested {clean_action}", "system", clean_aid, stamp, stamp))
+
+    return {
+        "workspace_id": workspace,
+        "assignment_id": clean_aid,
+        "task_id": wake["task_id"],
+        "executor_id": executor_id,
+        "action": clean_action,
+        "reason": clean_reason,
+        "requested_by": clean_req,
+        "status": "pending",
+        "created_at": stamp,
     }
 
 
@@ -236,7 +511,9 @@ def roster_details(database, actor, *, now: str | None = None):
                 "last_seen_at": hb.get("last_seen_at"),
                 "runner_status": hb.get("runner_status") or "unknown",
                 "wake_enabled": bool(hb.get("wake_enabled")),
+                "active_assignment_id": hb.get("active_assignment_id"),
                 "active_task_id": hb.get("active_task_id"),
+                "active_run_telemetry": caps.get("run_telemetry"),
                 "repos": hb.get("repos") or [],
                 "recent_run": caps.get("recent_run"),
             })
