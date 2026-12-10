@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_PATTERNS = (
     "/vol1/1000",
     "xiyue-pi-runtime",
+    "/opt/xiyue-runtime",
+    "XIYUE_BOT_TOKEN",
     "127.0.0.1:7890",
     "家里的面板",
 )
@@ -42,7 +44,7 @@ def _iter_scan_files() -> list[Path]:
     for p in sorted(ROOT.glob("Dockerfile*")):
         if p.is_file():
             files.append(p)
-    for rel in ("deploy", "src", "host"):
+    for rel in ("deploy", "src", "host", "docs"):
         base = ROOT / rel
         if not base.exists():
             continue
@@ -82,12 +84,14 @@ class DeployPackagingHygieneTests(unittest.TestCase):
         self.assertIn("/healthz", root_df)
         self.assertIn('ENTRYPOINT ["workdesk"]', root_df)
         self.assertIn('CMD ["serve", "--host", "0.0.0.0", "--port", "8790"]', root_df)
+        self.assertIn("EXPOSE 8790 8791", root_df)
         self.assertIn("python -m pip install --no-cache-dir . && python -m pip check", root_df)
 
         comp_df = (ROOT / "Dockerfile.companion").read_text(encoding="utf-8")
         self.assertIn("FROM node:22-bookworm-slim", comp_df)
         self.assertIn("USER node", comp_df)
         self.assertIn("host/mind-runtime-companion/daemon.mjs", comp_df)
+        self.assertNotIn("xiyue-companion", comp_df)
 
     def test_workbench_env_example_uses_neutral_defaults(self) -> None:
         text = (ROOT / "deploy" / "workbench.env.example").read_text(encoding="utf-8")
@@ -152,6 +156,20 @@ class DeployPackagingHygieneTests(unittest.TestCase):
             self.assertIn('command: ["dispatch-outbox", "--interval-seconds", "15"]', raw)
             self.assertIn('profiles: ["insights"]', raw)
             self.assertIn('profiles: ["health"]', raw)
+
+        # All 6 external repo build contexts must use ../../<Repo> in both compose.stack.yaml and stack.env.example
+        env_example = (ROOT / "deploy" / "stack.env.example").read_text(encoding="utf-8")
+        expected_contexts = {
+            "MRMEM_BUILD_CONTEXT": "../../MR-Mem",
+            "MIND_RUNTIME_BUILD_CONTEXT": "../../Mind-Runtime",
+            "FACETIDE_BUILD_CONTEXT": "../../facetide-mcp",
+            "ATLAS_BUILD_CONTEXT": "../../Atlas",
+            "NUTRITION_BUILD_CONTEXT": "../../Nutrition-Tracker-MCP",
+            "STATEBAR_BUILD_CONTEXT": "../../Statebar-mcp",
+        }
+        for var_name, rel_path in expected_contexts.items():
+            self.assertIn(f"${{{var_name}:-{rel_path}}}", raw)
+            self.assertIn(f"{var_name}={rel_path}", env_example)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 services:
   mr-mem:
     build:
-      context: ${MRMEM_BUILD_CONTEXT:-../MR-Mem}
+      context: ${MRMEM_BUILD_CONTEXT:-../../MR-Mem}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -23,6 +23,7 @@ services:
       MR_MEM_SCOPE_MODE: ${MR_MEM_SCOPE_MODE:-per_user}
       MR_MEM_POLICY_PROFILE: ${MR_MEM_POLICY_PROFILE:-production_assistant}
       MR_MEM_LINE_PROFILE: ${MR_MEM_LINE_PROFILE:-elastic}
+      MR_MEM_DECISION: ${MR_MEM_DECISION:-off}
       MRMEM_AML_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
       QWEN_PLAN_API_KEY: ${QWEN_PLAN_API_KEY:?Set QWEN_PLAN_API_KEY}
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:?Set DASHSCOPE_API_KEY}
@@ -36,7 +37,7 @@ services:
 
   mind-runtime:
     build:
-      context: ${MIND_RUNTIME_BUILD_CONTEXT:-../Mind-Runtime}
+      context: ${MIND_RUNTIME_BUILD_CONTEXT:-../../Mind-Runtime}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -80,6 +81,7 @@ services:
         condition: service_healthy
     ports:
       - "${STACK_BIND_HOST:-127.0.0.1}:${WORKBENCH_PORT:-8790}:8790"
+      - "${STACK_BIND_HOST:-127.0.0.1}:${WORKBENCH_LAN_PORT:-8791}:8791"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       WORKBENCH_DB: /data/workbench.sqlite
@@ -92,8 +94,13 @@ services:
       WORKBENCH_COMPANION_BOT_ID: ${WORKBENCH_COMPANION_BOT_ID:-companion}
       WORKBENCH_ASSISTANT_NAME: ${WORKBENCH_ASSISTANT_NAME:-}
       WORKBENCH_REQUESTER_TOKENS: ${WORKBENCH_REQUESTER_TOKENS:-}
+      WORKBENCH_STATUS_TOKEN: ${WORKBENCH_STATUS_TOKEN:-}
+      WORKBENCH_LAN_BIND: ${WORKBENCH_LAN_BIND:-}
+      WORKBENCH_LAN_ALLOW_FORMS: ${WORKBENCH_LAN_ALLOW_FORMS:-0}
       WORKBENCH_HUB_TITLE: ${WORKBENCH_HUB_TITLE:-}
       WORKBENCH_NAV_LINKS_JSON: ${WORKBENCH_NAV_LINKS_JSON:-}
+      FACETIDE_SUMMARY_URL: ${FACETIDE_SUMMARY_URL:-http://facetide:8768/api/summary/v1}
+      FACETIDE_SUMMARY_TOKEN: ${FACETIDE_SUMMARY_TOKEN:-}
       MRMEM_URL: http://mr-mem:8765
       MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
       MR_HTTP_URL: http://mind-runtime:8881
@@ -128,7 +135,11 @@ services:
       WORKBENCH_WORKSPACE: ${WORKBENCH_DASHBOARD_WORKSPACE:-work}
       MR_HTTP_URL: http://mind-runtime:8881
       MR_HTTP_TOKEN: ${MR_HTTP_TOKEN:?Set MR_HTTP_TOKEN}
+      WORKBENCH_BOT_TOKENS_JSON: ${WORKBENCH_BOT_TOKENS_JSON:-}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      WORKBOT_TELEGRAM_TOKEN: ${WORKBOT_TELEGRAM_TOKEN:-}
+      COMPANION_BOT_TOKEN: ${COMPANION_BOT_TOKEN:-}
       TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
     logging:
       driver: json-file
@@ -160,6 +171,7 @@ services:
       MR_COMPANION_LLM_BASE_URL: ${MR_COMPANION_LLM_BASE_URL:-}
       MR_COMPANION_LLM_API_KEY: ${MR_COMPANION_LLM_API_KEY:-}
       MR_COMPANION_LLM_MODEL: ${MR_COMPANION_LLM_MODEL:-}
+      MR_COMPANION_TEMPLATE_FALLBACK: ${MR_COMPANION_TEMPLATE_FALLBACK:-0}
     logging:
       driver: json-file
       options:
@@ -169,7 +181,7 @@ services:
   facetide:
     profiles: ["insights"]
     build:
-      context: ${FACETIDE_BUILD_CONTEXT:-../facetide-mcp}
+      context: ${FACETIDE_BUILD_CONTEXT:-../../facetide-mcp}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -180,7 +192,11 @@ services:
       - "${STACK_BIND_HOST:-127.0.0.1}:${FACETIDE_PORT:-8766}:8765"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      FACETIDE_DB_PATH: /var/lib/facetide/facetide.sqlite3
+      FACETIDE_DB_PATH: ${FACETIDE_DB_PATH:-/var/lib/facetide/facetide.sqlite3}
+      FACETIDE_ALLOWED_HOSTS: ${FACETIDE_ALLOWED_HOSTS:-127.0.0.1:8766,localhost:8766}
+      FACETIDE_ALLOWED_ORIGINS: ${FACETIDE_ALLOWED_ORIGINS:-}
+      FACETIDE_SUMMARY_LISTEN: ${FACETIDE_SUMMARY_LISTEN:-0.0.0.0:8768}
+      FACETIDE_SUMMARY_TOKEN: ${FACETIDE_SUMMARY_TOKEN:-}
       FACETIDE_MRMEM_URL: http://mr-mem:8765
       FACETIDE_MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
       FACETIDE_MRMEM_USER_ID: ${MR_MEM_USER_ID:-default}
@@ -196,7 +212,7 @@ services:
   atlas:
     profiles: ["insights"]
     build:
-      context: ${ATLAS_BUILD_CONTEXT:-../Atlas}
+      context: ${ATLAS_BUILD_CONTEXT:-../../Atlas}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -215,6 +231,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       ATLAS_MRMEM_TOKEN: ${MRMEM_AML_TOKEN:?Set MRMEM_AML_TOKEN}
+      ATLAS_ALLOWED_HOSTS: ${ATLAS_ALLOWED_HOSTS:-127.0.0.1:8767,localhost:8767}
+      ATLAS_ALLOWED_ORIGINS: ${ATLAS_ALLOWED_ORIGINS:-}
     volumes:
       - atlas-data:/var/lib/atlas
     logging:
@@ -226,7 +244,7 @@ services:
   nutrition-mcp:
     profiles: ["health"]
     build:
-      context: ${NUTRITION_BUILD_CONTEXT:-../Nutrition-Tracker-MCP}
+      context: ${NUTRITION_BUILD_CONTEXT:-../../Nutrition-Tracker-MCP}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -238,6 +256,8 @@ services:
       HOST: 0.0.0.0
       PORT: "3456"
       DB_PATH: /data/nutrition.db
+      HOUSEHOLD_CONFIG: ${HOUSEHOLD_CONFIG:-}
+      HOUSEHOLD_DATA_DIR: ${HOUSEHOLD_DATA_DIR:-}
       NUTRITION_TIME_ZONE: ${TZ:-Asia/Shanghai}
       HEALTH_WEBHOOK_TOKEN: ${HEALTH_WEBHOOK_TOKEN:?Set HEALTH_WEBHOOK_TOKEN}
       NUTRITION_HUB_TITLE: ${NUTRITION_HUB_TITLE:-}
@@ -258,7 +278,7 @@ services:
   statebar:
     profiles: ["health"]
     build:
-      context: ${STATEBAR_BUILD_CONTEXT:-../Statebar-mcp}
+      context: ${STATEBAR_BUILD_CONTEXT:-../../Statebar-mcp}
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
@@ -276,6 +296,10 @@ services:
       STATEBAR_HEALTH_WEBHOOK_URL: http://nutrition-mcp:3456/api/health-webhook
       STATEBAR_HEALTH_WEBHOOK_TOKEN: ${HEALTH_WEBHOOK_TOKEN:?Set HEALTH_WEBHOOK_TOKEN}
       STATEBAR_HEALTH_SUBJECT: ${STATEBAR_HEALTH_SUBJECT:-default}
+      STATEBAR_HEALTH_MEMBER: ${STATEBAR_HEALTH_MEMBER:-}
+      STATEBAR_HEALTH_MEMBERS: ${STATEBAR_HEALTH_MEMBERS:-}
+      STATEBAR_FAMILY: ${STATEBAR_FAMILY:-}
+      STATEBAR_FAMILY_FILE: ${STATEBAR_FAMILY_FILE:-}
     volumes:
       - statebar-data:/var/lib/statebar
     logging:

@@ -14,7 +14,7 @@ import { createWorkbenchTools, retryMemoryWrites } from './tools.mjs';
 import { setTurn, clearTurn } from './turn-context.mjs';
 import { compactSpool as compactSpoolFile, extractAttachments, formatInboundText } from './intake-helpers.mjs';
 
-const RUNTIME = process.env.PI_RUNTIME || '/opt/xiyue-runtime';
+const RUNTIME = process.env.PI_RUNTIME || '/opt/pi-runtime';
 const require = createRequire(RUNTIME + '/package.json');
 const { createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader } =
   await import(pathToFileURL(path.join(RUNTIME, 'node_modules/@earendil-works/pi-coding-agent/dist/index.js')).href);

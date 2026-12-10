@@ -262,6 +262,88 @@ class WorkBenchV02ResilienceMatrixTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_wb2_outbox_dispatcher_bot_tokens_and_no_token_callbacks_only_mode(self):
+        """WB-2: neutral bot token env loading + no bot token skips /claim and flushes callbacks without exit 1."""
+        from workdesk.outbox_dispatcher import dispatch_once, load_bot_tokens, resolve_bot_token, run_dispatcher
+
+        tokens = load_bot_tokens({
+            "TG_BOT_TOKEN": "tg-main-tok",
+            "COMPANION_BOT_TOKEN": "comp-tok",
+            "WORKBENCH_BOT_TOKENS_JSON": json.dumps({"custom": "custom-tok"}),
+        })
+        self.assertEqual(tokens["default"], "tg-main-tok")
+        self.assertEqual(tokens["companion"], "comp-tok")
+        self.assertEqual(tokens["custom"], "custom-tok")
+        self.assertEqual(resolve_bot_token(tokens, "custom"), "custom-tok")
+        self.assertEqual(resolve_bot_token(tokens, "unknown", is_proactive=True), "comp-tok")
+        self.assertEqual(resolve_bot_token(tokens, "unknown", is_proactive=False), "tg-main-tok")
+
+        # TELEGRAM_BOT_TOKEN fallback also maps to default
+        tokens_tg = load_bot_tokens({"TELEGRAM_BOT_TOKEN": "telegram-fallback-tok"})
+        self.assertEqual(tokens_tg, {"default": "telegram-fallback-tok"})
+
+        # No bot token: dispatch_once skips /v1/delivery/claim and only hits /v1/delivery/callbacks/flush
+        seen_paths: list[str] = []
+
+        class _WbMock(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                seen_paths.append(self.path)
+                body = json.dumps({"ok": True, "result": {"sent": [], "still_pending": [], "dead": []}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _WbMock)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            wb_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            res = dispatch_once(
+                wb_url=wb_url,
+                wb_token="host-tok",
+                workspace="ws1",
+                bot_tokens={},
+                mr_url="http://127.0.0.1:8881",
+                mr_token="mr-tok",
+            )
+            self.assertEqual(res["claimed"], 0)
+            self.assertEqual(seen_paths, ["/v1/delivery/callbacks/flush"])
+
+            # run_dispatcher with no bot token returns 0 (does not exit 1)
+            import os
+            from unittest import mock
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "WORKBENCH_BOT_TOKENS_JSON",
+                    "TG_BOT_TOKEN",
+                    "TELEGRAM_BOT_TOKEN",
+                    "WORKBOT_TELEGRAM_TOKEN",
+                    "COMPANION_BOT_TOKEN",
+                )
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc = run_dispatcher(
+                    once=True,
+                    wb_url=wb_url,
+                    wb_token="host-tok",
+                    workspace="ws1",
+                    mr_url="http://127.0.0.1:8881",
+                    mr_token="mr-tok",
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_paths, ["/v1/delivery/callbacks/flush", "/v1/delivery/callbacks/flush"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_matrix6_workspace_scoped_delivery_outbox_dedupe_and_conflict(self):
         """P2·08: same workspace + same key + same payload -> duplicate; changed -> 409; other ws -> ok."""
         outbox = DeliveryOutbox(self.db, clock=lambda: self.now)
@@ -310,16 +392,19 @@ class WorkBenchV02ResilienceMatrixTests(unittest.TestCase):
         repo_db = repo_root / "db"
         pkg_db = repo_root / "src" / "workdesk" / "_resources" / "db"
 
+        def _norm_sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
         self.assertEqual(
-            hashlib.sha256((repo_db / "schema.sql").read_bytes()).hexdigest(),
-            hashlib.sha256((pkg_db / "schema.sql").read_bytes()).hexdigest(),
+            _norm_sha(repo_db / "schema.sql"),
+            _norm_sha(pkg_db / "schema.sql"),
         )
         repo_migs = sorted(p.name for p in (repo_db / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
         pkg_migs = sorted(p.name for p in (pkg_db / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
         self.assertEqual(repo_migs, pkg_migs)
         for name in repo_migs:
             self.assertEqual(
-                hashlib.sha256((repo_db / "migrations" / name).read_bytes()).hexdigest(),
-                hashlib.sha256((pkg_db / "migrations" / name).read_bytes()).hexdigest(),
+                _norm_sha(repo_db / "migrations" / name),
+                _norm_sha(pkg_db / "migrations" / name),
                 f"SQL drift detected in {name}",
             )

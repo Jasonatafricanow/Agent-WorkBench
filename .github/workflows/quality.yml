@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs
+      - run: node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs
       - name: Clean Wheel Cold-Start Gate
         run: |
           python -m pip install build

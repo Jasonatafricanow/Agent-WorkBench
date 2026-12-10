@@ -84,7 +84,8 @@ def _to_add_payload(payload: dict[str, Any], *, entry_id: str, user_id: str, fal
         "session_id": sess,
         "messages": [
             {
-                "role": "user",
+                "role": "assistant",
+                "speaker": "WorkBot",
                 "content": str(payload.get("text") or ""),
                 "timestamp": ts_ms,
             }
@@ -251,55 +252,55 @@ class MemoryBridge:
         safe_sess = re.sub(r"[^\w-]", "-", raw_sess)[:80] or "adhoc"
         current_sha = _summary_sha256(user_id=user_id, session_id=safe_sess, summary=clean)
 
-        # Check existing retry/idempotency ledger before touching MR-Mem.
-        with read_snapshot(self._db) as conn:
+        # Persist/anchor the initial payload_json (with first ts_ms) in memory_write_retry BEFORE sending /add,
+        # and reuse stored payload_json on retries so timestamps never drift across retries.
+        with write_transaction(self._db) as conn:
             existing = conn.execute(
-                "SELECT status, payload_sha256, payload_json, memory_user_id FROM memory_write_retry WHERE id=?",
+                "SELECT status, payload_sha256, payload_json, memory_user_id, created_at "
+                "FROM memory_write_retry WHERE id=?",
                 (entry_id,),
             ).fetchone()
-        if existing is not None:
-            stored_sha = existing["payload_sha256"] or _legacy_payload_summary_sha256(dict(existing))
-            if stored_sha is not None and stored_sha != current_sha:
-                raise ConflictError(
-                    "idempotency_key already used with different summary",
-                    code="IDEMPOTENCY_CONFLICT",
+            if existing is not None:
+                stored_sha = existing["payload_sha256"] or _legacy_payload_summary_sha256(dict(existing))
+                if stored_sha is not None and stored_sha != current_sha:
+                    raise ConflictError(
+                        "idempotency_key already used with different summary",
+                        code="IDEMPOTENCY_CONFLICT",
+                    )
+                if existing["status"] == "sent":
+                    return {
+                        "executor_id": actor.principal_id,
+                        "id": entry_id,
+                        "memory_user_id": user_id,
+                        "queued": False,
+                        "duplicate": True,
+                    }
+                add_payload = _to_add_payload(
+                    json.loads(existing["payload_json"]),
+                    entry_id=entry_id,
+                    user_id=user_id,
+                    fallback_now=existing["created_at"] or now,
                 )
-            if existing["status"] == "sent":
-                return {
-                    "executor_id": actor.principal_id,
-                    "id": entry_id,
-                    "memory_user_id": user_id,
-                    "queued": False,
-                    "duplicate": True,
+            else:
+                ts_ms = _iso_to_unix_ms(now)
+                add_payload = {
+                    "request_id": entry_id,
+                    "user_id": user_id,
+                    "session_id": safe_sess,
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "speaker": "WorkBot",
+                            "content": clean,
+                            "timestamp": ts_ms,
+                        }
+                    ],
                 }
-
-        ts_ms = _iso_to_unix_ms(now)
-        add_payload = {
-            "request_id": entry_id,
-            "user_id": user_id,
-            "session_id": safe_sess,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": clean,
-                    "timestamp": ts_ms,
-                }
-            ],
-        }
-        status, data = self._post("/add", add_payload)
-        if status == 200 and data.get("success") is not False:
-            with write_transaction(self._db) as conn:
                 conn.execute(
                     """INSERT INTO memory_write_retry(
                          id, workspace_id, actor_principal_id, memory_user_id,
                          payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at
-                       ) VALUES(?,?,?,?,?,?,'sent',1,NULL,?,?)
-                       ON CONFLICT(id) DO UPDATE SET
-                         payload_json=excluded.payload_json,
-                         payload_sha256=excluded.payload_sha256,
-                         status='sent',
-                         last_error=NULL,
-                         updated_at=excluded.updated_at""",
+                       ) VALUES(?,?,?,?,?,?,'pending',0,NULL,?,?)""",
                     (
                         entry_id,
                         actor.workspace_id,
@@ -311,6 +312,16 @@ class MemoryBridge:
                         now,
                     ),
                 )
+
+        status, data = self._post("/add", add_payload)
+        if status == 200 and data.get("success") is not False:
+            with write_transaction(self._db) as conn:
+                conn.execute(
+                    """UPDATE memory_write_retry
+                       SET status='sent', attempts=attempts+1, last_error=NULL, updated_at=?
+                       WHERE id=?""",
+                    (now, entry_id),
+                )
             return {
                 "executor_id": actor.principal_id,
                 "id": entry_id,
@@ -319,33 +330,33 @@ class MemoryBridge:
                 "blocks": int(data.get("blocks", 0)),
             }
         if status in (409, 422):
+            with write_transaction(self._db) as conn:
+                conn.execute(
+                    """UPDATE memory_write_retry
+                       SET status='dead', attempts=attempts+1, last_error=?, updated_at=?
+                       WHERE id=?""",
+                    (str(data.get("error") or status)[:200], now, entry_id),
+                )
             raise ConflictError(
                 f"memory write conflict ({status}): {data.get('error', '')}",
                 code="IDEMPOTENCY_CONFLICT",
             )
         if 400 <= status < 500:
+            with write_transaction(self._db) as conn:
+                conn.execute(
+                    """UPDATE memory_write_retry
+                       SET status='dead', attempts=attempts+1, last_error=?, updated_at=?
+                       WHERE id=?""",
+                    (str(data.get("error") or status)[:200], now, entry_id),
+                )
             raise InvalidOperation(f"memory write rejected ({status}): {data.get('error', '')}")
 
         with write_transaction(self._db) as conn:
             conn.execute(
-                """INSERT INTO memory_write_retry(
-                     id, workspace_id, actor_principal_id, memory_user_id,
-                     payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,'pending',0,?,?,?)
-                   ON CONFLICT(id) DO UPDATE SET
-                     updated_at=excluded.updated_at,
-                     last_error=excluded.last_error""",
-                (
-                    entry_id,
-                    actor.workspace_id,
-                    actor.principal_id,
-                    user_id,
-                    json.dumps(add_payload, ensure_ascii=False),
-                    current_sha,
-                    str(data.get("error") or status)[:200],
-                    now,
-                    now,
-                ),
+                """UPDATE memory_write_retry
+                   SET status='pending', last_error=?, updated_at=?
+                   WHERE id=?""",
+                (str(data.get("error") or status)[:200], now, entry_id),
             )
         return {
             "executor_id": actor.principal_id,

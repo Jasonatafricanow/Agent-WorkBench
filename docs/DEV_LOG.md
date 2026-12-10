@@ -98,7 +98,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 | Phase 4 Agent 工具与自然语言解释 | ✅ 完成 | 工具门面；四轮 CLI 真模型实测（建任务、进度、等待、催办、审批外发、崩溃恢复） |
 | Phase 5 MR-Mem 上下文与跨 Agent 同步 | 🟡 部分 | 工作记忆写入/检索已通（对 NAS 服务副本 + 向量实测）；编译层（SB/Thread）与 `memory_outbox` 消费者未接 |
 | Phase 6 时间调度与通知 | ✅ 完成 | 定时器、周期任务、日报、静默时段、重复催办、到期提醒 |
-| Phase 7 只读网页与部署 | ✅ WorkBench 本体 11-18 部署到 NAS；工作 bot 未部署 | 五视图看板；`/vol1/1000/personal-apps/workbench`，见第九节 |
+| Phase 7 只读网页与部署 | ✅ WorkBench 本体 11-18 部署到 NAS；工作 bot 未部署 | 五视图看板；`<nas-apps-root>/workbench`，见第九节 |
 | Phase 8 运维与优化 | 🟡 部分 | 备份/校验命令、unknown 对账；没有监控告警之外的运维面板 |
 
 ### 4.2 按验收规格（ACCEPTANCE.md，A01–A34）
@@ -171,7 +171,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 
 ## 九、会话管理前端（2026-11-17 提出并实现，11-18 管理页部署到 NAS）
 
-**NAS 部署（11-18）**：`/vol1/1000/personal-apps/pi-web`（`src/` 为 manage-console 分支 5036c32 的源码，`compose.yaml`，`.env` 存登录密码和 MR-Mem 令牌，`state/` 存保留标记）。镜像 `pi-web-manage:5036c32`，容器 `pi-web-manage`，局域网 `http://192.168.5.198:30141/manage`。只管理模式开启；pi-web 自己的 agent 目录独立（`agent/`），只把溪月的 `sessions/` 挂进去，所以不会往溪月的 agent 目录写设置；MR-Mem 走 `mrmem-vector_default` 网络，用只限 `xiyue-pi/memory` 的令牌。上线检查：启动前后溪月会话目录没有变化；删除预览的记忆数与库里按会话号统计一致。注意：溪月有 10 条记忆的来源会话号是 `xiyue-user`，不对应任何会话文件，删会话不会删到它们。
+**NAS 部署（11-18）**：`<nas-apps-root>/pi-web`（`src/` 为 manage-console 分支 5036c32 的源码，`compose.yaml`，`.env` 存登录密码和 MR-Mem 令牌，`state/` 存保留标记）。镜像 `pi-web-manage:5036c32`，容器 `pi-web-manage`，局域网 `http://192.168.5.198:30141/manage`。只管理模式开启；pi-web 自己的 agent 目录独立（`agent/`），只把溪月的 `sessions/` 挂进去，所以不会往溪月的 agent 目录写设置；MR-Mem 走 `mrmem-vector_default` 网络，用只限 `xiyue-pi/memory` 的令牌。上线检查：启动前后溪月会话目录没有变化；删除预览的记忆数与库里按会话号统计一致。注意：溪月有 10 条记忆的来源会话号是 `xiyue-user`，不对应任何会话文件，删会话不会删到它们。
 
 **对话里显示生图 + 挂载与调用（11-18，pi-web 04818ce，已部署）**：溪月生图/发图在会话里只留一行带路径的 JSON，原来只显示文字；现在按路径把图片显示在工具卡片下（只放行 `/xiyue/workspace` 里的位图）。管理页加"挂载与调用"：调用次数/出错/最近时间从会话记录统计（真实数据）；挂载情况只认网关写的运行时清单（`manage-export/xiyue-mounts.json`），不拿 settings 文件猜——溪月的工具按条件挂、skill 按 loadout 过滤、MCP 读环境变量，配置文件说明不了实际挂了什么。网关补丁在 pi-web `deploy/xiyue-gateway/`，11-18 03:41 部署（等溪月空闲后替换并重启 xiyue-pi；备份 `*.bak_20261118_mounts`）。首份清单：46 个工具（powershell 已挂未启用）、2 个扩展无报错、7 个 skill 挂载 / 150 个被过滤、MCP 只有 nutrition（放行 execute、query）。
 
@@ -181,7 +181,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 
 **管理页布局重构 + MR-Mem 记忆列表（11-18，pi-web e99aba2，已部署）**：用户反馈页面太长、手机上要么缩放显示不全要么字超小。根因是 pi-web 全局把 html/body 锁成一屏高并 overflow hidden，管理页没有自己的滚动容器，超出部分被裁掉。改为页面自滚动、顶栏单行固定；交互产物每页 30、会话每页 20、表格超过 15 行分页；窄屏表格改成每行一张卡片；画廊手机上三列小图。服务区新增 MR-Mem：只读打开向量库，仅读 `xiyue-pi/memory`（34 条），可搜索、分页、跳来源会话。
 
-**WorkBench 部署到 NAS（11-18）**：`/vol1/1000/personal-apps/workbench`（`src/` 为 feat/session-console 9a865d9，`data/workbench.sqlite` 新库，`workbench.env` 存三个随机令牌），容器 `workbench`，镜像 `workbench:9a865d9`，以 1000:1001 运行。主接口 8790 只绑 NAS 本机；只读看板和状态 8791 开放给局域网（http://192.168.5.198:8791/，Basic 认证，密码是 `WORKBENCH_DASHBOARD_TOKEN`）。定时器和备份（`/data/backups`）由 serve 进程自带。bootstrap：工作区 work/工作，owner/主人，agent/工作bot；高老师未加，工作 bot 未部署（缺正式 Telegram token），所以状态显示"Host离线"。pi-web 经 `workbench_default` 网络读 `/status/v1`，状态令牌已复制进 pi-web 的 `.env`。坑：NAS 默认 umask 让解包的源码只有属主可读，镜像里 root 所有、容器以 1000 运行读不到，`python -m workdesk` 报找不到 `__main__`；构建前 `chmod -R a+rX src` 解决。Facetide 生活视图未接（需要 `FACETIDE_SUMMARY_URL/TOKEN`）。
+**WorkBench 部署到 NAS（11-18）**：`<nas-apps-root>/workbench`（`src/` 为 feat/session-console 9a865d9，`data/workbench.sqlite` 新库，`workbench.env` 存三个随机令牌），容器 `workbench`，镜像 `workbench:9a865d9`，以 1000:1001 运行。主接口 8790 只绑 NAS 本机；只读看板和状态 8791 开放给局域网（http://192.168.5.198:8791/，Basic 认证，密码是 `WORKBENCH_DASHBOARD_TOKEN`）。定时器和备份（`/data/backups`）由 serve 进程自带。bootstrap：工作区 work/工作，owner/主人，agent/工作bot；高老师未加，工作 bot 未部署（缺正式 Telegram token），所以状态显示"Host离线"。pi-web 经 `workbench_default` 网络读 `/status/v1`，状态令牌已复制进 pi-web 的 `.env`。坑：NAS 默认 umask 让解包的源码只有属主可读，镜像里 root 所有、容器以 1000 运行读不到，`python -m workdesk` 报找不到 `__main__`；构建前 `chmod -R a+rX src` 解决。Facetide 生活视图未接（需要 `FACETIDE_SUMMARY_URL/TOKEN`）。
 
 **以主人为主（11-18 纠正需求后实现，WorkBench eb58530 已部署；溪月工具 06:46 上线）**：见 §2.2 结构图与 §2.3 第 9 条。WorkBench：主人口令（`WORKBENCH_OWNER_TOKEN`）登录看板出现写表单（`owner_ui.py`，POST `/owner/ops`，防伪值 + 同源检查，nonce 作幂等键）；主人本人的操作 actor source 为 `owner`，与 CLI 一样免引用消息，但结案/取消/阻塞/重开仍要写原因；看板密码仍只读。伴侣令牌（`WORKBENCH_COMPANION_TOKEN`，bot id `xiyue`）只能用四个任务工具和 `/v1/companion/message`（登记主人那一轮消息的编号并当场结掉，不留给工作 bot、不出现结果不明），不算工作 bot 在线。NAS 上已用 `XIYUE_OWNER_ID` 把 telegram/xiyue 绑定为 owner。溪月侧 `service/workbench.mjs` + 网关 v4 于 11-18 06:44 上线；第一次重启工具没挂上——网关在 import 之后才加载 `connections.env`，模块在 import 时读令牌读到空值；改为建工具时再读配置，06:46 再次重启后四个工具都在（备份 `gateway-1.5.mjs.bak_20261118_mounts_v3`、`workbench.mjs.bak_20261118_v1`）。测试：WorkBench 155 项通过（新增 7 项）；本地端到端模拟溪月两轮对话，事件引用对应轮的消息，无主人消息时结案被拒。
 

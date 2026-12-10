@@ -23,7 +23,7 @@ COPY host/coding-progress ./host/coding-progress
 RUN python -m pip install --no-cache-dir . && python -m pip check
 
 VOLUME ["/data"]
-EXPOSE 8790
+EXPOSE 8790 8791
 
 USER workbench
 

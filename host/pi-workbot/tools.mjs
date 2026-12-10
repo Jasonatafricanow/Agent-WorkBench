@@ -8,7 +8,7 @@ import { wb } from './workbench-client.mjs';
 import { getTurn } from './turn-context.mjs';
 import { RETRY_FILE, retryMemoryWrites } from './memory-retry.mjs';
 
-const require = createRequire((process.env.PI_RUNTIME || '/opt/xiyue-runtime') + '/package.json');
+const require = createRequire((process.env.PI_RUNTIME || '/opt/pi-runtime') + '/package.json');
 const { Type } = require('typebox');
 const MEM = (process.env.MRMEM_URL || 'http://127.0.0.1:8880').replace(/\/$/, '');
 const MEM_SCOPE = process.env.WORKBOT_MEMORY_SCOPE || 'workbench';
@@ -131,7 +131,7 @@ export function createWorkbenchTools(sessionManager) {
         return memory('/add', {
           request_id: requestId,
           session_id: sessionId,
-          messages: [{ role: 'user', content: summary, timestamp: Date.now() }],
+          messages: [{ role: 'assistant', speaker: 'WorkBot', content: summary, timestamp: Date.now() }],
         }, { retry: true });
       } },
   ];
