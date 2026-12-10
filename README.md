@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-183%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-310%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,7 +36,9 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v        # offline: no model calls, no network, no credentials
+python -m unittest discover -s tests -v                                                      # 278 core Python tests (offline)
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 19 local wake-runner tests
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 Node host tests
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
 WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
@@ -44,15 +46,58 @@ WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
   python -m workdesk --db demo.sqlite serve     # dashboard at http://127.0.0.1:8790 (any user, password "view")
 ```
 
+## Full-Stack Quickstart (Docker Compose)
+
+To run the full 7-repository companion & workbench suite together, place all repositories side by side in a shared parent directory (`deploy/compose.stack.yaml` resolves sibling build contexts relative to `deploy/` as `../../MR-Mem`, `../../Mind-Runtime`, `../../facetide-mcp`, `../../Atlas`, `../../Nutrition-Tracker-MCP`, and `../../Statebar-mcp`):
+
+```text
+workspace/
+├── Agent-WorkBench/
+├── MR-Mem/
+├── Mind-Runtime/
+├── facetide-mcp/
+├── Atlas/
+├── Nutrition-Tracker-MCP/
+└── Statebar-mcp/
+```
+
+Start the core stack (`mr-mem`, `mind-runtime`, `workbench`, `workbench-outbox`, `wb-mr-companion`) from `Agent-WorkBench/`:
+
+```bash
+cp deploy/stack.env.example deploy/stack.env
+# Fill in independent random tokens and API keys in deploy/stack.env
+docker compose --env-file deploy/stack.env -f deploy/compose.stack.yaml up -d --build
+```
+
+Optional Compose profiles:
+
+- `--profile insights`: adds [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) (`:8766`) and [Atlas](https://github.com/Jasonatafricanow/Atlas) (`:8767`) read-only memory views.
+- `--profile health`: adds [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP) (`:3456` / `:3457`) and [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) (`:8765`).
+
+### Core containers & key environment variables
+
+| Area | Container / Entry | Key environment variables & defaults |
+|---|---|---|
+| **Published ports** | `mr-mem`, `mind-runtime`, `workbench` | `STACK_BIND_HOST` (`127.0.0.1`), `WORKBENCH_PORT` (`8790`), `WORKBENCH_LAN_PORT` (`8791`), `MRMEM_PORT` (`8880`), `MIND_RUNTIME_PORT` (`8881`) |
+| **Navigation & branding** | `workbench` (`deploy/Dockerfile`) | `WORKBENCH_HUB_TITLE`, `WORKBENCH_NAV_LINKS_JSON`, `WORKBENCH_ASSISTANT_NAME` |
+| **MR-Mem bridge** | `workbench` | `MRMEM_URL`, `MRMEM_TOKEN`, `WORKBENCH_MRMEM_API_MODE` (default `v2` for MR-Mem v0.2 `/add` + `/search`; set to `legacy` when targeting a legacy `mrmem-vector` `/upsert` endpoint) |
+| **Telegram outbox delivery** | `workbench-outbox` (`workdesk dispatch-outbox --interval-seconds 15`) | `WORKBENCH_BOT_TOKENS_JSON`, `TG_BOT_TOKEN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_PROXY` (flushes Mind-Runtime delivery callbacks even when no Telegram bot token is configured) |
+| **Proactive companion daemon** | `wb-mr-companion` (`Dockerfile.companion`) | `MR_AGENT_ID` (`assistant`), `MR_PULSE_INTERVAL_MS` (`60000`), `MR_COMPANION_LLM_BASE_URL`, `MR_COMPANION_LLM_API_KEY`, `MR_COMPANION_LLM_MODEL`, `MR_COMPANION_TEMPLATE_FALLBACK` (`0`); supports single-shot check `node host/mind-runtime-companion/daemon.mjs --once` |
+
 ## What it owns, and what it does not
 
 WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, reminders, commitments, deliverables, who is responsible and how much autonomy the agent has. It does **not** run the agent: the Agent Host keeps sessions and tool calls, [Mind Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) keeps wake intent, and [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) keeps semantic memory. Agents reach WorkBench through a fixed tool facade with an authenticated actor context; user IDs, roles or sources inside agent arguments are never trusted. See [system component boundaries](docs/SYSTEM_COMPONENT_BOUNDARIES.md) (Chinese).
 
 ## Status
 
-Built and tested on a real SQLite file: the task state machine, delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, delivery outbox, identity and inbound intake, HTTP API and the five-view read-only dashboard (work, calendar, timeline, project pool, life). Item-by-item status is in [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md).
+Production-packaged in **v0.2.1** (`310` offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
 
-Not finished: live Telegram bot wiring, MR-Mem consuming the memory outbox, and a production deployment. Until those are connected this is not a complete production system.
+- **Core SQLite WAL workbench & HTTP API**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
+- **Delivery & companion loops**: standalone HTTP-only `workdesk dispatch-outbox` Telegram delivery & Mind-Runtime callback worker, plus `Dockerfile.companion` proactive companion pulse daemon (`daemon.mjs` with `--once` self-check and optional `MR_COMPANION_LLM_*`).
+- **Semantic memory bridge**: grant-checked MR-Mem v0.2 `/add` + `/search` bridge with durable retry and idempotency-conflict protection (plus opt-in `WORKBENCH_MRMEM_API_MODE=legacy` compatibility).
+- **Full-stack orchestration**: sibling-repo Docker Compose stack (`deploy/compose.stack.yaml` + `deploy/stack.env.example`) verified end-to-end across all 7 repositories.
+
+Item-by-item historical status is in [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md).
 
 ## Design trade-offs and known limits
 
@@ -68,6 +113,14 @@ Not finished: live Telegram bot wiring, MR-Mem consuming the memory outbox, and 
 - [Project blueprint](docs/PROJECT_BLUEPRINT.md) (Chinese): why the work is split this way, data flow, state machine, failure handling
 - [Cross-repo interface matrix](docs/CROSS_REPO_INTERFACE_MATRIX.md) (Chinese)
 - [Development log](docs/DEV_LOG.md) and the [previous README with dated progress notes](docs/README_HISTORY.zh-CN.md) (Chinese)
+
+## Companion Suite (Full-Stack Deployment)
+
+This repository is part of a modular 7-repository personal agent suite. Each component runs standalone, or together via the public Docker Compose stack in **[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench)** (`deploy/compose.stack.yaml`):
+
+- **Core stack**: **[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench)** (task SQL authority, dashboard, outbox dispatcher, companion daemon) · [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) (wake intent & proactive ledger) · [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (semantic memory & MCP)
+- **Insights profile (`--profile insights`)**: [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · [Atlas](https://github.com/Jasonatafricanow/Atlas)
+- **Health profile (`--profile health`)**: [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
 
 ## License
 
