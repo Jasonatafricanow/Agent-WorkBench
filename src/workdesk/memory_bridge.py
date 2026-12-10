@@ -121,6 +121,7 @@ class MemoryBridge:
         mrmem_url: str | None = None,
         mrmem_token: str | None = None,
         scope: str | None = None,
+        api_mode: str | None = None,
         clock: Callable[[], str] = utc_now,
         timeout_seconds: float = 8.0,
     ):
@@ -132,6 +133,8 @@ class MemoryBridge:
             else (os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN") or "")
         ).strip()
         self._scope = (scope or os.environ.get("WORKBENCH_MEMORY_SCOPE") or "workbench").strip()
+        raw_mode = (api_mode if api_mode is not None else os.environ.get("WORKBENCH_MRMEM_API_MODE", "v2")).strip().lower()
+        self._api_mode = "legacy" if raw_mode in ("legacy", "vector", "upsert") else "v2"
         self._clock = clock
         self._timeout = timeout_seconds
         self._grants = SqlMemoryGrantChecker(self._db)
@@ -193,19 +196,32 @@ class MemoryBridge:
             raise InvalidOperation("limit must be an integer 1..20", field="limit")
         if mode not in ("auto", "bm25"):
             raise InvalidOperation("mode must be auto or bm25", field="mode")
-        status, data = self._post(
-            "/search",
-            {
-                "user_id": user_id,
-                "query": clean,
-                "top_k": limit,
-                "profile": "elastic",
-            },
-            extra_headers={
-                "X-MRMem-Search-Mode": "path_a",
-                "X-MRMem-Policy-Profile": "production_assistant",
-            },
-        )
+        if self._api_mode == "legacy":
+            status, data = self._post(
+                "/search",
+                {
+                    "scope": self._scope,
+                    "collection": "memory",
+                    "user_id": user_id,
+                    "text": clean,
+                    "limit": limit,
+                    "mode": mode,
+                },
+            )
+        else:
+            status, data = self._post(
+                "/search",
+                {
+                    "user_id": user_id,
+                    "query": clean,
+                    "top_k": limit,
+                    "profile": "elastic",
+                },
+                extra_headers={
+                    "X-MRMem-Search-Mode": "path_a",
+                    "X-MRMem-Policy-Profile": "production_assistant",
+                },
+            )
         if status == 200:
             return {
                 "executor_id": actor.principal_id,
@@ -275,27 +291,50 @@ class MemoryBridge:
                         "queued": False,
                         "duplicate": True,
                     }
-                add_payload = _to_add_payload(
-                    json.loads(existing["payload_json"]),
-                    entry_id=entry_id,
-                    user_id=user_id,
-                    fallback_now=existing["created_at"] or now,
-                )
+                if self._api_mode == "legacy":
+                    add_payload = json.loads(existing["payload_json"])
+                else:
+                    add_payload = _to_add_payload(
+                        json.loads(existing["payload_json"]),
+                        entry_id=entry_id,
+                        user_id=user_id,
+                        fallback_now=existing["created_at"] or now,
+                    )
             else:
-                ts_ms = _iso_to_unix_ms(now)
-                add_payload = {
-                    "request_id": entry_id,
-                    "user_id": user_id,
-                    "session_id": safe_sess,
-                    "messages": [
-                        {
-                            "role": "assistant",
-                            "speaker": "WorkBot",
-                            "content": clean,
-                            "timestamp": ts_ms,
-                        }
-                    ],
-                }
+                if self._api_mode == "legacy":
+                    rec_id = (source_ref or task_id or assignment_id or entry_id).strip()[:200]
+                    fp = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+                    add_payload = {
+                        "scope": self._scope,
+                        "collection": "memory",
+                        "user_id": user_id,
+                        "id": entry_id,
+                        "kind": "aml-compiled-v1",
+                        "text": clean,
+                        "occurred_at": now,
+                        "sources": [{
+                            "store_id": "workbench",
+                            "source_namespace": f"executor:{actor.principal_id}",
+                            "session_id": safe_sess,
+                            "record_id": rec_id,
+                            "fingerprint": fp,
+                        }],
+                    }
+                else:
+                    ts_ms = _iso_to_unix_ms(now)
+                    add_payload = {
+                        "request_id": entry_id,
+                        "user_id": user_id,
+                        "session_id": safe_sess,
+                        "messages": [
+                            {
+                                "role": "assistant",
+                                "speaker": "WorkBot",
+                                "content": clean,
+                                "timestamp": ts_ms,
+                            }
+                        ],
+                    }
                 conn.execute(
                     """INSERT INTO memory_write_retry(
                          id, workspace_id, actor_principal_id, memory_user_id,
@@ -313,7 +352,8 @@ class MemoryBridge:
                     ),
                 )
 
-        status, data = self._post("/add", add_payload)
+        endpoint = "/upsert" if self._api_mode == "legacy" else "/add"
+        status, data = self._post(endpoint, add_payload)
         if status == 200 and data.get("success") is not False:
             with write_transaction(self._db) as conn:
                 conn.execute(
@@ -322,13 +362,17 @@ class MemoryBridge:
                        WHERE id=?""",
                     (now, entry_id),
                 )
-            return {
+            out = {
                 "executor_id": actor.principal_id,
                 "id": entry_id,
                 "memory_user_id": user_id,
                 "queued": False,
-                "blocks": int(data.get("blocks", 0)),
             }
+            if self._api_mode == "legacy":
+                out["vector_indexed"] = bool(data.get("vector_indexed"))
+            else:
+                out["blocks"] = int(data.get("blocks", 0))
+            return out
         if status in (409, 422):
             with write_transaction(self._db) as conn:
                 conn.execute(
@@ -392,13 +436,18 @@ class MemoryBridge:
                 continue
 
             raw_payload = json.loads(row["payload_json"])
-            add_payload = _to_add_payload(
-                raw_payload,
-                entry_id=rid,
-                user_id=row["memory_user_id"],
-                fallback_now=row["created_at"] or now,
-            )
-            status, data = self._post("/add", add_payload)
+            if self._api_mode == "legacy":
+                add_payload = raw_payload
+                endpoint = "/upsert"
+            else:
+                add_payload = _to_add_payload(
+                    raw_payload,
+                    entry_id=rid,
+                    user_id=row["memory_user_id"],
+                    fallback_now=row["created_at"] or now,
+                )
+                endpoint = "/add"
+            status, data = self._post(endpoint, add_payload)
             with write_transaction(self._db) as conn:
                 if status == 200 and data.get("success") is not False:
                     conn.execute(
