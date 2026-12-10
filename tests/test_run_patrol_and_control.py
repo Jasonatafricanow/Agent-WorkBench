@@ -264,6 +264,56 @@ class RunControlAndPatrolTests(unittest.TestCase):
         self.assertEqual(res["intervened"][0]["source"], "semantic_patrol")
         self.assertEqual(res["intervened"][0]["action"], "wrap_up")
 
+    def test_companion_owner_can_list_and_control_runs_while_non_owner_is_forbidden(self):
+        from workdesk.errors import Forbidden
+        from workdesk.http_api import WorkbenchApp
+        from workdesk.identity import bind_identity
+
+        now = "2026-12-10T10:00:00Z"
+        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="owner-tg-1", principal_id="owner")
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('req1','Req','human',?)", (now,))
+            conn.execute("INSERT INTO memberships(workspace_id,principal_id,role) VALUES('work','req1','requester')")
+        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="req-tg-1", principal_id="req1")
+
+        app = WorkbenchApp(
+            self.db,
+            host_token="h" * 32,
+            companion_token="c" * 32,
+            companion_bot_id="xiyue",
+            clock=lambda: now,
+        )
+        owner_ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "owner-tg-1"}
+        req_ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "req-tg-1"}
+
+        self.assertTrue(app.check_companion("Bearer " + "c" * 32, "/v1/executor/runs", {"identity": owner_ident}))
+        self.assertTrue(app.check_companion("Bearer " + "c" * 32, "/v1/executor/control", {"identity": owner_ident}))
+        self.assertFalse(app.check_companion("Bearer " + "c" * 32, "/v1/executor/control", {"identity": {"bot_id": "other"}}))
+        self.assertFalse(app.check_companion("Bearer " + "c" * 32, "/v1/executor/patrol", {"identity": owner_ident}))
+
+        runs = app.handle("/v1/executor/runs", {"workspace_id": "work", "identity": owner_ident})
+        self.assertEqual(len(runs["runs"]), 1)
+
+        ctrl = app.handle("/v1/executor/control", {
+            "workspace_id": "work",
+            "identity": owner_ident,
+            "assignment_id": self.assignment_id,
+            "action": "wrap_up",
+            "reason": "xiyue companion patrol",
+        })
+        self.assertEqual(ctrl["action"], "wrap_up")
+        self.assertEqual(ctrl["requested_by"], "companion:xiyue:owner")
+
+        with self.assertRaises(Forbidden):
+            app.handle("/v1/executor/runs", {"workspace_id": "work", "identity": req_ident})
+        with self.assertRaises(Forbidden):
+            app.handle("/v1/executor/control", {
+                "workspace_id": "work",
+                "identity": req_ident,
+                "assignment_id": self.assignment_id,
+                "action": "kill",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

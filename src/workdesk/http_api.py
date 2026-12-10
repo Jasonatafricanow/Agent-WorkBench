@@ -195,21 +195,8 @@ class WorkbenchApp:
             "/v1/watches/observe": lambda: observe_watch(
                 self.db, workspace_id=ws, watch_id=body["watch_id"], observed_value=str(body["observed_value"]),
                 source_ref=body["source_ref"], now=now),
-            "/v1/executor/runs": lambda: {
-                "runs": executors.list_active_runs(
-                    self.db, ws, now=now,
-                    idle_threshold_s=int(body.get("idle_threshold_s", 900)),
-                    repeat_threshold=int(body.get("repeat_threshold", 5)),
-                )
-            },
-            "/v1/executor/control": lambda: executors.issue_run_control(
-                self.db, ws,
-                assignment_id=body["assignment_id"],
-                action=body["action"],
-                reason=str(body.get("reason") or ""),
-                requested_by=str(body.get("requested_by") or (body.get("identity") or {}).get("external_user_id") or "coordinator"),
-                now=now,
-            ),
+            "/v1/executor/runs": lambda: self._executor_runs(body, now=now),
+            "/v1/executor/control": lambda: self._executor_control(body, now=now),
             "/v1/executor/patrol": lambda: __import__("workdesk.patrol", fromlist=["patrol_workspace"]).patrol_workspace(
                 self.db, ws, now=now,
                 idle_threshold_s=int(body.get("idle_threshold_s", 900)),
@@ -309,7 +296,41 @@ class WorkbenchApp:
     COMPANION_ROUTES = frozenset({"/v1/tools/list_tasks", "/v1/tools/get_task", "/v1/tools/change_tasks",
                                   "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval",
                                   "/v1/tools/record_credential_use", "/v1/approvals/decide",
-                                  "/v1/tools/memory_search", "/v1/tools/memory_write"})
+                                  "/v1/tools/memory_search", "/v1/tools/memory_write",
+                                  "/v1/executor/runs", "/v1/executor/control"})
+
+    def _executor_runs(self, body: dict, *, now: str) -> dict:
+        ws = body.get("workspace_id")
+        if body.get("identity"):
+            actor = self.actor(body)
+            if actor.role not in ("owner", "editor"):
+                raise Forbidden("only owner or editor may inspect active executor runs")
+        return {
+            "runs": executors.list_active_runs(
+                self.db, ws, now=now,
+                idle_threshold_s=int(body.get("idle_threshold_s", 900)),
+                repeat_threshold=int(body.get("repeat_threshold", 5)),
+            )
+        }
+
+    def _executor_control(self, body: dict, *, now: str) -> dict:
+        ws = body.get("workspace_id")
+        requested_by = str(body.get("requested_by") or "").strip()
+        if body.get("identity"):
+            actor = self.actor(body)
+            if actor.role != "owner":
+                raise Forbidden("only owner may control executor runs")
+            if not requested_by:
+                bot_id = str((body.get("identity") or {}).get("bot_id") or "companion").strip()
+                requested_by = f"companion:{bot_id}:{actor.principal_id}"
+        return executors.issue_run_control(
+            self.db, ws,
+            assignment_id=body["assignment_id"],
+            action=body["action"],
+            reason=str(body.get("reason") or ""),
+            requested_by=requested_by or "coordinator",
+            now=now,
+        )
 
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
@@ -318,7 +339,7 @@ class WorkbenchApp:
         if not hmac.compare_digest(header, f"Bearer {self.companion_token}"):
             return False
         bot = ((body.get("identity") or {}).get("bot_id")
-               if (path.startswith("/v1/tools/") or path == "/v1/approvals/decide")
+               if (path.startswith("/v1/tools/") or path in ("/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control"))
                else body.get("bot_id"))
         return bot == self.companion_bot_id
 
