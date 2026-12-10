@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-183%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-310%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,7 +36,9 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v        # 离线运行：不调模型、不联网、不需要凭据
+python -m unittest discover -s tests -v                                                      # 278 个核心 Python 离线单测
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 19 个本地唤醒执行器单测
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 个 Node Host 单测
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
 WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
@@ -44,15 +46,58 @@ WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
   python -m workdesk --db demo.sqlite serve     # 看板在 http://127.0.0.1:8790（用户名任意，密码 view）
 ```
 
+## 七仓整栈快速启动（Docker Compose）
+
+如需一键拉起完整的 7 仓个人 Agent 套件，请将七个仓库按同级目录并排检出（`deploy/compose.stack.yaml` 默认相对于 `deploy/` 引用 `../../MR-Mem`、`../../Mind-Runtime`、`../../facetide-mcp`、`../../Atlas`、`../../Nutrition-Tracker-MCP`、`../../Statebar-mcp`）：
+
+```text
+workspace/
+├── Agent-WorkBench/
+├── MR-Mem/
+├── Mind-Runtime/
+├── facetide-mcp/
+├── Atlas/
+├── Nutrition-Tracker-MCP/
+└── Statebar-mcp/
+```
+
+在 `Agent-WorkBench/` 目录下执行三步启动核心栈（`mr-mem`、`mind-runtime`、`workbench`、`workbench-outbox`、`wb-mr-companion`）：
+
+```bash
+cp deploy/stack.env.example deploy/stack.env
+# 在 deploy/stack.env 中填入各服务独立的随机令牌与模型 API Key
+docker compose --env-file deploy/stack.env -f deploy/compose.stack.yaml up -d --build
+```
+
+可选 Profile：
+
+- `--profile insights`：拉起 [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp)（`:8766`）+ [Atlas](https://github.com/Jasonatafricanow/Atlas)（`:8767`）只读记忆视图。
+- `--profile health`：拉起 [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)（`:3456` / `:3457`）+ [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp)（`:8765`）。
+
+### 核心容器与关键环境变量速查
+
+| 分类 | 容器 / 入口 | 关键环境变量与默认值 |
+|---|---|---|
+| **默认端口** | `mr-mem`、`mind-runtime`、`workbench` | `STACK_BIND_HOST`（默认 `127.0.0.1`）、`WORKBENCH_PORT`（`8790`）、`WORKBENCH_LAN_PORT`（`8791`）、`MRMEM_PORT`（`8880`）、`MIND_RUNTIME_PORT`（`8881`） |
+| **导航与品牌** | `workbench`（`deploy/Dockerfile`） | `WORKBENCH_HUB_TITLE`、`WORKBENCH_NAV_LINKS_JSON`、`WORKBENCH_ASSISTANT_NAME` |
+| **MR-Mem 兼容模式** | `workbench` | `MRMEM_URL`、`MRMEM_TOKEN`、`WORKBENCH_MRMEM_API_MODE`（默认 `v2`，走 MR-Mem v0.2 `/add` + `/search`；对接旧版 `mrmem-vector` `/upsert` 时可设为 `legacy`） |
+| **Telegram 投递** | `workbench-outbox`（`workdesk dispatch-outbox --interval-seconds 15`） | `WORKBENCH_BOT_TOKENS_JSON`、`TG_BOT_TOKEN`、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_PROXY`（未配置 Telegram Bot Token 时仍会常驻冲刷 Mind-Runtime 回调） |
+| **Companion 守护进程** | `wb-mr-companion`（`Dockerfile.companion`） | `MR_AGENT_ID`（`assistant`）、`MR_PULSE_INTERVAL_MS`（`60000`）、`MR_COMPANION_LLM_BASE_URL`、`MR_COMPANION_LLM_API_KEY`、`MR_COMPANION_LLM_MODEL`、`MR_COMPANION_TEMPLATE_FALLBACK`（`0`）；支持 `node host/mind-runtime-companion/daemon.mjs --once` 单次自检 |
+
 ## 管什么，不管什么
 
 WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物、责任人和 Agent 自主级别的唯一事实来源。它**不**运行 Agent：会话和工具调用归 Agent Host，唤醒意图归 [Mind Runtime](https://github.com/Jasonatafricanow/Mind-Runtime)，语义记忆归 [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem)。Agent 只能通过固定的工具门面、带着已认证的身份访问 WorkBench，参数里自带的用户 ID、角色和来源一律不信。详见[组件边界](docs/SYSTEM_COMPONENT_BOUNDARIES.md)。
 
 ## 当前状态
 
-已在真实 SQLite 文件上实现并测试：任务状态机、责任委托、定时器和周期任务、派发与结果对账、绑定到单次工具调用的审批、消息发件箱、身份与入站、HTTP 接口，以及五视图只读看板（工作台、日历、时间线、项目池、生活）。逐项状态见 [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md)。
+**v0.2.1** 已完成产品化打包与端到端验证（共 **310** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
 
-尚未完成：真实 Telegram 机器人接线、MR-Mem 消费记忆发件箱、生产部署。这些接通之前，不能算完整的生产系统。
+- **SQLite WAL 工作台与 HTTP API**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
+- **发件箱投递与主动伴随闭环**：独立纯 HTTP `workdesk dispatch-outbox` Telegram 投递与 Mind-Runtime 回调进程，以及 `Dockerfile.companion` 主动伴随脉冲守护进程（支持 `--once` 单次自检与 `MR_COMPANION_LLM_*`）。
+- **MR-Mem 记忆桥接**：带权限校验的 MR-Mem v0.2 `/add` + `/search` 桥接，具备持久化重试队列与幂等冲突保护（并支持 `WORKBENCH_MRMEM_API_MODE=legacy` 兼容旧版向量服务）。
+- **七仓 Docker Compose 整栈编排**：`deploy/compose.stack.yaml` + `deploy/stack.env.example` 已在真 Docker Compose 环境完成全栈验证。
+
+逐项历史状态见 [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md)。
 
 ## 设计取舍与已知限制
 
@@ -68,6 +113,14 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 - [总体蓝图](docs/PROJECT_BLUEPRINT.md)：为什么这样分工、数据流、状态机、故障处理
 - [跨仓协作协议矩阵](docs/CROSS_REPO_INTERFACE_MATRIX.md)
 - [开发日志](docs/DEV_LOG.md)，以及按日期记录进度的[旧版 README](docs/README_HISTORY.zh-CN.md)
+
+## Companion Suite (Full-Stack Deployment)
+
+This repository is part of a modular 7-repository personal agent suite. Each component runs standalone, or together via the public Docker Compose stack in **[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench)** (`deploy/compose.stack.yaml`):
+
+- **Core stack**: **[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench)** (task SQL authority, dashboard, outbox dispatcher, companion daemon) · [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) (wake intent & proactive ledger) · [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (semantic memory & MCP)
+- **Insights profile (`--profile insights`)**: [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · [Atlas](https://github.com/Jasonatafricanow/Atlas)
+- **Health profile (`--profile health`)**: [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
 
 ## 许可
 
