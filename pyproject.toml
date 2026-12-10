@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-workbench-core"
-version = "0.2.0"
+version = "0.2.1"
 description = "SQL business-state service for a multi-agent workbench"
 requires-python = ">=3.12"
 dependencies = []

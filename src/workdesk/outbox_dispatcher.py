@@ -277,8 +277,9 @@ def load_bot_tokens(env: dict[str, str] | None = None) -> dict[str, str]:
                     tokens[k.strip()] = v.strip()
     for bot_key, env_key in (
         ("default", "WORKBOT_TELEGRAM_TOKEN"),
+        ("default", "TG_BOT_TOKEN"),
+        ("default", "TELEGRAM_BOT_TOKEN"),
         ("companion", "COMPANION_BOT_TOKEN"),
-        ("xiyue", "XIYUE_BOT_TOKEN"),
     ):
         val = (src.get(env_key) or "").strip()
         if val and bot_key not in tokens:
@@ -290,8 +291,8 @@ def resolve_bot_token(tokens: dict[str, str], bot_id: str, *, is_proactive: bool
     if bot_id in tokens:
         return tokens[bot_id]
     if is_proactive:
-        return tokens.get("companion") or tokens.get("xiyue") or tokens.get("default")
-    return tokens.get("default") or tokens.get("companion") or tokens.get("xiyue")
+        return tokens.get("companion") or tokens.get("default")
+    return tokens.get("default") or tokens.get("companion")
 
 
 def _wb_post(wb_url: str, token: str, path: str, payload: dict) -> dict:
@@ -321,7 +322,11 @@ def dispatch_once(
     proxy: str = "",
     limit: int = 10,
 ) -> dict[str, Any]:
-    claimed = _wb_post(wb_url, wb_token, "/v1/delivery/claim", {"workspace_id": workspace, "limit": limit}).get("result") or []
+    claimed = (
+        _wb_post(wb_url, wb_token, "/v1/delivery/claim", {"workspace_id": workspace, "limit": limit}).get("result") or []
+        if bot_tokens
+        else []
+    )
     sent, failed, deferred = 0, 0, 0
     for item in claimed:
         did = item["delivery_id"]
@@ -424,21 +429,31 @@ def run_dispatcher(
     eff_mr_url = (mr_url if mr_url is not None else os.environ.get("MR_HTTP_URL", "")).strip()
     eff_mr_token = (mr_token if mr_token is not None else os.environ.get("MR_HTTP_TOKEN", "")).strip() or None
     eff_proxy = (proxy if proxy is not None else os.environ.get("TELEGRAM_PROXY", "")).strip()
-    if not token or not bot_tokens:
-        print("missing required WORKBENCH_HOST_TOKEN or bot tokens", file=sys.stderr)
+    if not token:
+        print("missing required WORKBENCH_HOST_TOKEN", file=sys.stderr)
         return 1
-    while True:
-        res = dispatch_once(
-            wb_url=url,
-            wb_token=token,
-            workspace=ws,
-            bot_tokens=bot_tokens,
-            mr_url=eff_mr_url,
-            mr_token=eff_mr_token,
-            proxy=eff_proxy,
+    if not bot_tokens:
+        print(
+            "no Telegram bot token configured; skipping /v1/delivery/claim and flushing callbacks only",
+            file=sys.stderr,
         )
-        if res["sent"] or res["failed"] or (res["callbacks"].get("sent")):
-            print(json.dumps(res, ensure_ascii=False))
+    while True:
+        try:
+            res = dispatch_once(
+                wb_url=url,
+                wb_token=token,
+                workspace=ws,
+                bot_tokens=bot_tokens,
+                mr_url=eff_mr_url,
+                mr_token=eff_mr_token,
+                proxy=eff_proxy,
+            )
+            if res["sent"] or res["failed"] or (res["callbacks"].get("sent")):
+                print(json.dumps(res, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            print(f"outbox dispatch tick failed: {exc}", file=sys.stderr)
+            if once:
+                return 1
         if once:
             return 0
         time.sleep(max(0.5, float(interval_seconds)))

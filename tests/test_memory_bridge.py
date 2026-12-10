@@ -50,6 +50,8 @@ def _make_mrmem_handler(state: _MockMrMemState):
                     "id": req_id,
                     "user_id": body.get("user_id"),
                     "session_id": body.get("session_id"),
+                    "role": msgs[0].get("role"),
+                    "speaker": msgs[0].get("speaker"),
                     "text": msgs[0]["content"],
                     "timestamp": msgs[0]["timestamp"],
                 }
@@ -197,6 +199,79 @@ class MemoryBridgeTests(unittest.TestCase):
 
         st_forb, _ = self._exec(self.tok_codex, "memory_search", {"query": "架构约定"})
         self.assertEqual(st_forb, 403)
+
+    def test_workbot_role_speaker_presend_anchor_and_five_second_retry_drift_regression(self):
+        """WB-4: role='assistant', speaker='WorkBot', pre-send pending row, zero 5s ts_ms drift on retry."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        clock_box = {"now": "2026-12-09T10:00:00Z"}
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url=f"http://127.0.0.1:{self.mrmem_port}",
+            mrmem_token=self.mrmem_tok,
+            clock=lambda: clock_box["now"],
+        )
+        actor = ActorContext("work", "agy", "editor", "test")
+
+        # Verify pre-send persistence: row is already in memory_write_retry(status='pending') DURING _post
+        observed_presend = []
+        orig_post = bridge._post
+
+        def _spy_post(path, payload, **kwargs):
+            if path == "/add":
+                with closing(sqlite3.connect(self.db)) as c:
+                    c.row_factory = sqlite3.Row
+                    row = c.execute(
+                        "SELECT status, payload_json FROM memory_write_retry WHERE id=?",
+                        (payload["request_id"],),
+                    ).fetchone()
+                    observed_presend.append(dict(row) if row is not None else None)
+            return orig_post(path, payload, **kwargs)
+
+        bridge._post = _spy_post
+
+        # 1. Initial attempt at t=0 fails with 503; anchors ts_ms in memory_write_retry(pending)
+        self.mrmem_state.fail_mode = True
+        r1 = bridge.write(actor, summary="锚定首次时间戳的回归记忆条目", idempotency_key="drift-k1")
+        self.assertTrue(r1["queued"])
+        self.assertEqual(len(observed_presend), 1)
+        self.assertIsNotNone(observed_presend[0])
+        self.assertEqual(observed_presend[0]["status"], "pending")
+        anchored_payload = json.loads(observed_presend[0]["payload_json"])
+        anchored_ts = anchored_payload["messages"][0]["timestamp"]
+        self.assertEqual(anchored_payload["messages"][0]["role"], "assistant")
+        self.assertEqual(anchored_payload["messages"][0]["speaker"], "WorkBot")
+
+        # 2. Advance clock by 5 seconds and recover MR-Mem; direct retry via write() must reuse anchored ts_ms
+        clock_box["now"] = "2026-12-09T10:00:05Z"
+        self.mrmem_state.fail_mode = False
+        r2 = bridge.write(actor, summary="锚定首次时间戳的回归记忆条目", idempotency_key="drift-k1")
+        self.assertFalse(r2["queued"])
+        entry = self.mrmem_state.entries[r1["id"]]
+        self.assertEqual(entry["timestamp"], anchored_ts)
+        self.assertEqual(entry["role"], "assistant")
+        self.assertEqual(entry["speaker"], "WorkBot")
+
+        # 3. Also verify replay_pending() after a 5s drift keeps the exact anchored ts_ms
+        clock_box["now"] = "2026-12-09T10:01:00Z"
+        self.mrmem_state.fail_mode = True
+        r3 = bridge.write(actor, summary="队列重放5秒漂移回归", idempotency_key="drift-k2")
+        self.assertTrue(r3["queued"])
+        with closing(sqlite3.connect(self.db)) as c:
+            row3 = c.execute(
+                "SELECT payload_json FROM memory_write_retry WHERE id=?",
+                (r3["id"],),
+            ).fetchone()
+        ts3 = json.loads(row3[0])["messages"][0]["timestamp"]
+
+        clock_box["now"] = "2026-12-09T10:01:05Z"
+        self.mrmem_state.fail_mode = False
+        rep = bridge.replay_pending()
+        self.assertEqual(rep["sent"], [r3["id"]])
+        self.assertEqual(self.mrmem_state.entries[r3["id"]]["timestamp"], ts3)
+        self.assertEqual(self.mrmem_state.entries[r3["id"]]["role"], "assistant")
+        self.assertEqual(self.mrmem_state.entries[r3["id"]]["speaker"], "WorkBot")
 
 
 if __name__ == "__main__":
