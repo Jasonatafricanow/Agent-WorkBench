@@ -166,6 +166,9 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(len(reports), 1)
             self.assertIs(reports[0]["final"], False)
             self.assertIs(reports[0]["failed"], True)
+            self.assertEqual(reports[0]["exit_code"], 1)
+            self.assertIn("boom", reports[0]["error_summary"])
+            self.assertTrue(reports[0]["idempotency_key"].startswith("wakerun-fail-"))
 
     @unittest.skipUnless(importlib.util.find_spec("mcp") is not None, "mcp package not installed")
     def test_agent_mcp_exposes_memory_tools(self):
@@ -451,6 +454,50 @@ class WakeRunnerTests(unittest.TestCase):
             with mock.patch.object(wake_runner.Path, "home", return_value=home):
                 tel2, _, _ = wake_runner._inspect_run_progress("agy", Path(tmp) / "run.log", time.time() - 10, st)
             self.assertEqual(tel2["repeat_count"], 5)
+
+    def test_extract_error_summary_prioritizes_errors_across_main_and_wrapup_and_redacts_secrets(self):
+        main_out = (
+            "step 1 ok\n"
+            "error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF\n"
+            "Authorization: Bearer sk-secret-token-1234567890abcdef\n"
+            "closing output"
+        )
+        wrap_out = "--- [wake_runner] entering wrap_up grace turn ---\nsave_checkpoint ok\ndone."
+        summary = wake_runner._extract_error_summary(main_out, wrap_out, stop_reason="local_loop_detected:repeat=9", exit_code=124)
+        self.assertIn("loadCodeAssist", summary)
+        self.assertIn("EOF", summary)
+        self.assertNotIn("sk-secret-token-1234567890abcdef", summary)
+
+    def test_missing_executable_reports_failure_once_and_dedupes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = {
+                "principals": {"agy": "dev-agy"},
+                "assignments": {"agy": "wake-stand"},
+                "wake_runner": {"enabled": True, "agents": {"agy": {"enabled": True, "exe": str(tmp_path / "nope.exe")}}},
+                "roots": [tmp],
+            }
+            calls = []
+
+            def fake_call(c, agent, action, payload):
+                calls.append((action, payload))
+                if action == "inbox":
+                    return {"assignments": [{"assignment_id": "wake-miss-1", "task_id": "t-miss", "status": "pending", "title": "缺失执行器"}]}
+                return {"ok": True}
+
+            with mock.patch.object(wake_runner, "state_dir", return_value=tmp_path), \
+                 mock.patch.object(wake_runner, "settings", return_value=cfg), \
+                 mock.patch.object(wake_runner, "detect_executable", return_value=None):
+                res1 = wake_runner.execute_assignment("agy", "wake-miss-1", call=fake_call)
+                res2 = wake_runner.execute_assignment("agy", "wake-miss-1", call=fake_call)
+            self.assertEqual(res1["status"], "missing_executable")
+            self.assertEqual(res1["exit_code"], 127)
+            self.assertEqual(res2["status"], "already_reported_fallback")
+            reports = [p for act, p in calls if act == "report"]
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["exit_code"], 127)
+            self.assertEqual(reports[0]["stop_reason"], "missing_executable")
+            self.assertIs(reports[0]["failed"], True)
 
 
 if __name__ == "__main__":

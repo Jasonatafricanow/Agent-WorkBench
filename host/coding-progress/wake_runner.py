@@ -8,6 +8,7 @@ report if the Run exits without reporting back.
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -20,6 +21,51 @@ from pathlib import Path, PureWindowsPath
 from bridge import database, digest, flush, http_call, principals, send_heartbeats, settings, state_dir, TransportError
 from device_store import store
 from sources import discover_repos, find_repo_dir, sanitize_text
+
+_ERROR_LINE_RE = re.compile(
+    r"(?i)(?:\berror\b|\bfatal\b|\bexception\b|\btraceback\b|\beof\b|\bunauthorized\b|\bforbidden\b|"
+    r"\b401\b|\b403\b|\b429\b|\b50[0234]\b|timed?\s*out|connection\s+(?:refused|reset|closed)|"
+    r"loadcodeassist|eligibility check failed|auto-denied|permission|rate\s*limit|quota|"
+    r"failed to launch|no output produced|network|ssl|tls|broken pipe|killed|aborted)"
+)
+
+
+def _extract_error_summary(main_output, wrap_output="", *, stop_reason=None, exit_code=None, max_chars=320):
+    """Extract a concise, sanitized key error summary from main + wrap-up outputs."""
+    combined_parts = []
+    if main_output:
+        combined_parts.append(str(main_output))
+    if wrap_output and str(wrap_output).strip() != str(main_output or "").strip():
+        combined_parts.append(str(wrap_output))
+    raw_lines = []
+    for part in combined_parts:
+        for ln in part.splitlines():
+            clean = ln.strip()
+            if not clean:
+                continue
+            if clean.startswith("warning:") or clean.startswith("--- [wake_runner]"):
+                continue
+            raw_lines.append(clean)
+
+    # Prioritize explicit error / network / auth / permission lines (preserve order, dedupe)
+    picked = []
+    seen = set()
+    for ln in raw_lines:
+        if _ERROR_LINE_RE.search(ln):
+            key = ln.lower()
+            if key not in seen:
+                seen.add(key)
+                picked.append(ln)
+    if picked:
+        # Keep the most recent high-signal error lines
+        summary = " | ".join(picked[-3:])
+    elif raw_lines:
+        summary = " ".join(raw_lines[-4:])
+    elif stop_reason:
+        summary = f"stop_reason={stop_reason} (exit={exit_code})"
+    else:
+        summary = f"exit={exit_code}"
+    return sanitize_text(summary, max_chars)
 
 
 def _utc_now():
@@ -895,7 +941,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
         with database(state_dir() / "outbox.sqlite") as db:
             ensure_tables(db)
             existing = db.execute("SELECT status FROM wake_runs WHERE assignment_id=?", (assignment_id,)).fetchone()
-            if existing and existing["status"] in ("running", "completed", "reported_fallback"):
+            if existing and existing["status"] in ("running", "completed", "wrapped_up", "reported_fallback"):
                 return {"status": "already_" + existing["status"]}
 
             jobs = call(config, agent, "inbox", {}).get("assignments") or []
@@ -908,7 +954,32 @@ def execute_assignment(agent, assignment_id, call=http_call):
             agent_cfg = (config.get("wake_runner", {}).get("agents") or {}).get(agent) or {}
             exe = detect_executable(agent, agent_cfg)
             if not exe:
-                return {"status": "missing_executable"}
+                err_summary = f"未找到可执行文件：{agent}"
+                started = _utc_now()
+                try:
+                    call(config, agent, "claim", {
+                        "assignment_id": assignment_id,
+                        "idempotency_key": "claim-" + assignment_id,
+                        "lease_seconds": 300,
+                    })
+                    call(config, agent, "report", {
+                        "assignment_id": assignment_id,
+                        "idempotency_key": "wakerun-fail-" + digest(assignment_id)[:24],
+                        "text": f"【自动唤醒 Run 启动失败】{agent} · exit=127 · reason=missing_executable\n输出摘要：{err_summary}\n状态：本机缺少执行器程序，请检查配置",
+                        "final": False,
+                        "failed": True,
+                        "exit_code": 127,
+                        "stop_reason": "missing_executable",
+                        "error_summary": err_summary,
+                    })
+                except TransportError:
+                    pass
+                db.execute(
+                    "INSERT OR REPLACE INTO wake_runs(assignment_id,agent,task_id,status,started_at,finished_at,exit_code,summary) VALUES(?,?,?,?,?,?,?,?)",
+                    (assignment_id, agent, job["task_id"], "reported_fallback", started, _utc_now(), 127, err_summary),
+                )
+                db.commit()
+                return {"status": "missing_executable", "exit_code": 127, "summary": err_summary}
 
             # Claim the assignment first so no second worker claims it
             # Lease outlives the run's soft budget + wrap-up grace window.
@@ -963,7 +1034,9 @@ def execute_assignment(agent, assignment_id, call=http_call):
             phase="main",
         )
         exit_code = run_res["exit_code"]
-        output_text = run_res["output_text"]
+        main_output = run_res["output_text"]
+        wrap_output = ""
+        output_text = main_output
         stop_reason = run_res["stop_reason"]
         allow_wrap_up = bool(run_res["allow_wrap_up"])
         session_id = run_res["session_id"]
@@ -987,7 +1060,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
         wrapped_up_ok = False
         wrap_up_sent_reports = 0
         if still_open and allow_wrap_up and grace_s > 0:
-            wrap_prompt = build_wrapup_prompt(agent, job, stop_reason or "soft_timeout", grace_s, output_text[-800:])
+            wrap_prompt = build_wrapup_prompt(agent, job, stop_reason or "soft_timeout", grace_s, main_output[-800:])
             wrap_cmd, wrap_cwd = build_wrapup_command(
                 agent, exe, wrap_prompt, config, job, agent_cfg, cwd, grace_s, session_id=session_id
             )
@@ -1001,7 +1074,8 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 idle_timeout_s=0,
                 phase="wrap_up",
             )
-            output_text = wrap_res["output_text"] or output_text
+            wrap_output = wrap_res["output_text"] or ""
+            output_text = wrap_output or main_output
             try:
                 with database(state_dir() / "outbox.sqlite") as db:
                     fl = flush(db, config, call=call)
@@ -1015,6 +1089,9 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 still_open = True
             wrapped_up_ok = (wrap_res["exit_code"] == 0) or (wrap_up_sent_reports > 0) or (not still_open)
 
+        error_summary = _extract_error_summary(
+            main_output, wrap_output, stop_reason=stop_reason, exit_code=exit_code, max_chars=320
+        )
         tail_lines = [ln.strip() for ln in output_text.splitlines() if ln.strip() and not ln.strip().startswith("warning:")]
         clean_tail = sanitize_text(" ".join(tail_lines[-4:]), 400) if tail_lines else f"exit={exit_code}"
 
@@ -1030,23 +1107,28 @@ def execute_assignment(agent, assignment_id, call=http_call):
             if wrapped_up_ok:
                 note = (
                     f"【自动唤醒 Run 已收尾交接】{agent} · exit={exit_code}{reason_tag}\n"
-                    f"输出摘要：{clean_tail}\n"
+                    f"输出摘要：{error_summary}\n"
                     f"状态：已通过收尾回合保存进度，待核对或继续续跑"
                 )
             else:
                 note = (
                     f"【自动唤醒 Run 结束】{agent} · exit={exit_code}{reason_tag}\n"
-                    f"输出摘要：{clean_tail}\n"
+                    f"输出摘要：{error_summary}\n"
                     f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
                 )
+            report_payload = {
+                "assignment_id": assignment_id,
+                "idempotency_key": "wakerun-fail-" + digest(assignment_id)[:24],
+                "text": note,
+                "final": False,
+                "failed": True,
+                "exit_code": int(exit_code),
+                "error_summary": error_summary,
+            }
+            if stop_reason:
+                report_payload["stop_reason"] = str(stop_reason)[:160]
             try:
-                call(config, agent, "report", {
-                    "assignment_id": assignment_id,
-                    "idempotency_key": "wakerun-" + digest(assignment_id, started)[:24],
-                    "text": note,
-                    "final": False,
-                    "failed": True,
-                })
+                call(config, agent, "report", report_payload)
             except TransportError:
                 pass
 

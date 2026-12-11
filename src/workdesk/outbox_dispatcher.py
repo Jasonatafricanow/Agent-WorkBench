@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -22,6 +23,42 @@ from .storage import utc_now
 
 TG_CHUNK = 3900
 _TG_CAPTION = 1000
+
+
+def classify_telegram_error(exc: Exception) -> tuple[str, str, int]:
+    """Classify a Telegram delivery error into (settle_action, fail_reason, retry_after_seconds).
+
+    - Permanent 400/403 -> ('failed', ...)
+    - Definite pre-delivery / retryable errors (HTTP 429/5xx, ConnectionRefused, DNS, ConnectionReset, proxy connect) -> ('retry', ...)
+    - Ambiguous read timeout after sending -> ('unknown', ...) so the lease expires to unknown without double-sending.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        if code in (400, 403):
+            return ("failed", f"telegram_http_{code}", 0)
+        if code == 429:
+            retry_after = 30
+            try:
+                hdr = exc.headers.get("Retry-After") if exc.headers else None
+                if hdr and str(hdr).strip().isdigit():
+                    retry_after = max(5, min(600, int(str(hdr).strip())))
+            except Exception:  # noqa: BLE001
+                pass
+            return ("retry", "telegram_http_429", retry_after)
+        if 500 <= code <= 599:
+            return ("retry", f"telegram_http_{code}", 30)
+        return ("unknown", f"telegram_http_{code}", 0)
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, socket.gaierror)):
+            return ("retry", f"telegram_transport_{type(reason).__name__}", 30)
+        msg = str(reason or exc).lower()
+        if any(k in msg for k in ("connection refused", "tunnel connection failed", "proxy", "name or service not known", "temporary failure in name resolution", "network is unreachable")):
+            return ("retry", "telegram_proxy_or_connect_error", 30)
+        return ("unknown", f"telegram_url_error_{type(reason).__name__ if reason else 'unknown'}", 0)
+    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, socket.gaierror)):
+        return ("retry", f"telegram_transport_{type(exc).__name__}", 30)
+    return ("unknown", f"telegram_{type(exc).__name__}", 0)
 
 
 def _split_for_telegram(text: str) -> list[str]:
@@ -383,10 +420,18 @@ def dispatch_once(
             })
             sent += 1
         except Exception as exc:  # noqa: BLE001
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403):
+            action, fail_reason, retry_after = classify_telegram_error(exc)
+            print(f"telegram delivery error for {did}: action={action} reason={fail_reason} ({exc})", file=sys.stderr)
+            if action == "failed":
                 _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
                     "workspace_id": workspace, "delivery_id": did, "status": "failed",
-                    "fail_reason": f"telegram_http_{exc.code}",
+                    "fail_reason": fail_reason,
+                })
+            elif action == "retry":
+                _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
+                    "workspace_id": workspace, "delivery_id": did, "status": "retry",
+                    "fail_reason": fail_reason,
+                    "retry_after_seconds": retry_after,
                 })
             failed += 1
 

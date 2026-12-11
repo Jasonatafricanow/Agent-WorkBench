@@ -189,22 +189,39 @@ class DeliveryOutbox:
     def settle(self, *, workspace_id: str, delivery_id: str, status: str,
                provider_message_id: str | None = None,
                delivered_at: str | None = None,
-               fail_reason: str | None = None) -> None:
+               fail_reason: str | None = None,
+               retry_after_seconds: int | None = None,
+               max_retries: int = 5) -> None:
         # "simulated": a local CLI run printed it; nothing was delivered, so it can never serve as a receipt.
-        if status not in ("sent", "failed", "unknown", "simulated", "cancelled"):
-            raise InvalidOperation("status must be sent, failed, unknown, simulated or cancelled")
+        # "retry": definite pre-delivery failure (e.g. proxy refused / HTTP 429/5xx); re-queue with backoff up to max_retries.
+        if status not in ("sent", "failed", "unknown", "simulated", "cancelled", "retry"):
+            raise InvalidOperation("status must be sent, failed, unknown, simulated, cancelled or retry")
         if status == "simulated":
             status, provider_message_id = "cancelled", "cli-simulated"
         if status == "sent" and not provider_message_id:
             raise InvalidOperation("sent needs the provider message id")
         now = self._clock()
-        effective_delivered_at = (delivered_at or now) if status == "sent" else None
         with write_transaction(self._db) as conn:
             row = conn.execute(
-                """SELECT channel, payload_json, status FROM delivery_outbox
+                """SELECT channel, payload_json, status, attempts FROM delivery_outbox
                    WHERE workspace_id=? AND id=?""",
                 (workspace_id, delivery_id),
             ).fetchone()
+            if status == "retry":
+                if row is None or row["status"] != "leased":
+                    return
+                attempts = int(row["attempts"] or 0)
+                if attempts < max(1, int(max_retries)):
+                    delay_s = max(5, min(3600, int(retry_after_seconds if retry_after_seconds is not None else 30)))
+                    conn.execute(
+                        """UPDATE delivery_outbox
+                           SET status='pending', lease_until=NULL, not_before=?, updated_at=?
+                           WHERE workspace_id=? AND id=? AND status='leased'""",
+                        (_plus(now, delay_s), now, workspace_id, delivery_id),
+                    )
+                    return
+                status = "failed"
+            effective_delivered_at = (delivered_at or now) if status == "sent" else None
             updated = conn.execute(
                 """UPDATE delivery_outbox
                    SET status=?, provider_message_id=?, delivered_at=COALESCE(?, delivered_at),
