@@ -1755,10 +1755,16 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 return "do", "开发进度", " · ".join(bits) or (it.get("summary") or "")[:140], True
             summary = (pr.get("text") if isinstance(pr, dict) else "") or it.get("summary") or it.get("reason") or ""
             return "do", "进展", summary.strip()[:200], False
-        if kind in ("responsibility_changed", "handoff"):
+        if kind == "handoff":
+            f_who = names.get(it.get("from_actor"), it.get("from_actor") or "")
+            t_who = names.get(it.get("to_actor"), it.get("to_actor") or "")
+            arrow = f"交接：{f_who} → {t_who}" if (f_who or t_who) else "交接"
+            note = arrow + (f" · {it['reason']}" if it.get("reason") else "")
+            return "warn", "交接", note.strip(), False
+        if kind == "responsibility_changed":
             who_to = short_names.get(it.get("to_actor"), _clean_display_name(names.get(it.get("to_actor"), it.get("to_actor") or "")))
             note = f"派给 {who_to}" + (f" · {it['reason']}" if it.get("reason") else "")
-            return "warn", "派单/交接", note.strip(), False
+            return "warn", "派单", note.strip(), False
         if kind.startswith("deliverable_"):
             lbl = KIND_LABELS.get(kind, "交付")
             cls = "ok" if kind == "deliverable_accepted" else ("bad" if kind == "deliverable_rejected" else "do")
@@ -1809,8 +1815,11 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
             bkey = (hhmm, entry["task_id"])
             prev = seen_burst.get(bkey)
             if prev is not None and entry["task_id"]:
-                # Prefer state-change / completion badge over generic progress badge, keep both notes
-                if entry["badge"] in ("完成", "取消", "阻塞", "进行中", "待开工") and prev["badge"] in ("进展", "新建"):
+                # Prefer completion / handoff / blocking badges over generic badges, keep both notes
+                if entry["badge"] in ("完成", "取消", "阻塞", "交接") and prev["badge"] not in ("完成", "取消", "阻塞"):
+                    prev["badge"] = entry["badge"]
+                    prev["cls"] = entry["cls"]
+                elif entry["badge"] in ("进行中", "待开工") and prev["badge"] in ("进展", "新建"):
                     prev["badge"] = entry["badge"]
                     prev["cls"] = entry["cls"]
                 if entry["note"] and entry["note"] not in prev["note"]:
