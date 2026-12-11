@@ -134,3 +134,17 @@ class MobilePwaAndApiTests(Base):
         self.assertEqual(st5, 200)
         res5 = json.loads(raw5.decode("utf-8"))
         self.assertIsNone(res5["today"]["now_slot"])
+
+        # Timeline default chronological feed renders day grouping, merges bursts, and keeps view=tasks option
+        st_tl, _, tl_bytes = self._req("GET", "/timeline", auth=self.owner_basic)
+        self.assertEqual(st_tl, 200)
+        tl_html = tl_bytes.decode("utf-8")
+        self.assertIn("tl-day-head", tl_html)
+        self.assertIn("按时间流", tl_html)
+        self.assertIn("按任务串线", tl_html)
+        self.assertIn("手机端测试焦点任务", tl_html)
+        self.assertNotIn("<script", tl_html)
+
+        st_tl2, _, tl2_bytes = self._req("GET", "/timeline?view=tasks", auth=self.owner_basic)
+        self.assertEqual(st_tl2, 200)
+        self.assertIn("按任务归档回顾", tl2_bytes.decode("utf-8"))
