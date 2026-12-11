@@ -968,7 +968,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         from .device_ui import client_kit
                         return self._send(200, client_kit(), "application/zip")
                     from .device_ui import render
-                    page = render(app.db, app.owner_actor, now, csrf, notice(q))
+                    try:
+                        dev_days = int(q.get("days") or "14")
+                    except ValueError:
+                        dev_days = 14
+                    page = render(app.db, app.owner_actor, now, csrf, notice(q),
+                                  days=dev_days, status_filter=q.get("status", "all"),
+                                  agent_filter=q.get("agent", ""))
                     return self._send(200, page.encode("utf-8"), "text/html")
                 quick, people, recent, proj_list, team, all_members, enrolled, heartbeats, merge_targets = "", [], [], [], [], [], [], {}, []
                 if owner and (route.startswith("/task/") or route in ("/", "/dashboard")):
