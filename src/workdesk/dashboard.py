@@ -39,11 +39,19 @@ nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid 
 nav a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
 .sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
 section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:16px 18px}
-section.proj-card{position:relative;padding-left:20px;overflow:hidden}
+section.proj-card{position:relative;padding-left:20px;overflow:hidden;display:flex;flex-direction:column}
 section.proj-card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-line-strong)}
 section.proj-card.active:before{background:var(--pb-accent)}
 section.proj-card.done:before{background:var(--pb-ok)}
+section.proj-card.unassigned{grid-column:1 / -1}
 section.proj-card h2{display:flex;align-items:center;gap:6px;font-size:16px;color:var(--ink);margin:0 0 6px}
+.proj-grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));align-items:start}
+.proj-fold{margin-top:8px;border-top:1px dashed var(--line);padding-top:6px}
+.proj-fold summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none}
+.proj-fold summary:hover{color:var(--ink)}
+.proj-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px}
+.proj-bar a.btn{font-size:12px;padding:4px 10px;border-radius:var(--pb-r);border:1px solid var(--line);background:var(--card);color:var(--ink);text-decoration:none}
+.proj-bar a.btn:hover{border-color:var(--accent);color:var(--accent)}
 section.line{position:relative;padding:16px 18px 16px 20px;overflow:hidden}
 section.line:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-accent)}
 .task-card{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:24px 28px;min-width:0;max-width:100%;overflow-wrap:anywhere}
@@ -2053,34 +2061,88 @@ def _line_card(line: dict, tz, names) -> str:
 
 
 # ------------------------------------------------------------------------------- Projects
+_PROJ_VISIBLE_CAP = 6
+_PROJ_STATE_ORDER = {"BLOCKED": 0, "DOING": 1, "WAITING": 2, "READY": 3, "INBOX": 4, "DONE": 5, "CANCELLED": 6}
+
+
 def render_projects(tasks, actor, database: str, now: str, *, project: str | None = None,
                     requester: str | None = None, owner: bool = False,
-                    owner_csrf: str = "", notice: str = "") -> str:
+                    owner_csrf: str = "", notice: str = "", show_done: bool = False) -> str:
     tz, names = _ctx(actor, database)
     pool = views.projects(database, actor=actor, project_id=project, requester_id=requester)["projects"]
+
+    def _task_row(t):
+        return (
+            f"<tr><td><a href='{e(url_for('/task/' + t['id']))}'>{e(t['title'])}</a></td>"
+            f"<td>{STATE_LABELS.get(t['state'], t['state'])}</td>"
+            f"<td>{e(_clean_display_name(names.get(t.get('executor_id'), t.get('executor_id') or '')))}</td>"
+            f"<td class=num>{e(t.get('official_due_local') or _local(t['official_due_at'], tz, '%m-%d'))}</td></tr>"
+        )
+
+    def _tbl(task_rows):
+        rows_html = "".join(_task_row(t) for t in task_rows)
+        return (f"<div class=table-scroll><table class=proj-tbl>"
+                f"<tr><th>任务</th><th>状态</th><th>执行人</th><th class=num>官方期限</th></tr>"
+                f"{rows_html}</table></div>")
 
     def card(p):
         done, total = p["progress"]["done"], p["progress"]["total"]
         pct = int(100 * done / total) if total else 0
         counts = " · ".join(f"{STATE_LABELS.get(k, k)} {v}" for k, v in sorted(p["counts"].items()))
         due = _local(p["next_official_due"], tz, "%m-%d") if p["next_official_due"] else "—"
-        rows = "".join(
-            f"<tr><td><a href='{e(url_for('/task/' + t['id']))}'>{e(t['title'])}</a></td><td>{STATE_LABELS.get(t['state'], t['state'])}</td>"
-            f"<td>{e(_clean_display_name(names.get(t.get('executor_id'), t.get('executor_id') or '')))}</td>"
-            f"<td class=num>{e(t.get('official_due_local') or _local(t['official_due_at'], tz, '%m-%d'))}</td></tr>"
-            for t in p["tasks"])
-        table = (f"<div class=table-scroll><table class=proj-tbl><tr><th>任务</th><th>状态</th><th>执行人</th><th class=num>官方期限</th></tr>{rows}</table></div>"
-                 if rows else '<p class="empty">没有任务</p>')
+
+        all_tasks = list(p["tasks"])
+        open_tasks = sorted(
+            [t for t in all_tasks if t.get("state") not in ("DONE", "CANCELLED")],
+            key=lambda t: (_PROJ_STATE_ORDER.get(t.get("state", ""), 9), t.get("official_due_at") or "9999", t.get("title") or ""),
+        )
+        closed_tasks = [t for t in all_tasks if t.get("state") in ("DONE", "CANCELLED")]
+
+        visible_open = open_tasks[:_PROJ_VISIBLE_CAP]
+        overflow_open = open_tasks[_PROJ_VISIBLE_CAP:]
+
+        if visible_open:
+            table = _tbl(visible_open)
+        elif closed_tasks:
+            table = '<p class="empty">当前没有未完成任务</p>'
+        else:
+            table = '<p class="empty">没有任务</p>'
+
+        more_html = ""
+        if overflow_open:
+            more_html = (f"<details class=proj-fold><summary>展开其余 {len(overflow_open)} 条未完成任务</summary>"
+                         f"{_tbl(overflow_open)}</details>")
+
+        done_html = ""
+        if closed_tasks:
+            open_attr = " open" if show_done else ""
+            done_html = (f"<details class=proj-fold{open_attr}><summary>显示已完成 / 已取消项（{len(closed_tasks)}）</summary>"
+                         f"{_tbl(closed_tasks)}</details>")
+
         blocked = f" · <span class=warn>阻塞 {p['blocked']}</span>" if p["blocked"] else ""
         goal = f"<div class=meta>目标：{e(p['goal'])}</div>" if p.get("goal") else ""
         st_lbl = PROJECT_STATE_LABELS.get(p.get("state"), p.get("state", ""))
         st_tag = f"<span class=tag>{e(st_lbl)}</span>" if p.get("id") and st_lbl else ""
         edit = project_edit_form(owner_csrf, p, back="/projects") if (owner_csrf and p.get("id")) else ""
-        card_cls = "proj-card done" if p.get("state") in ("done", "cancelled") else ("proj-card active" if p.get("id") else "proj-card")
-        return (f"<section class='{card_cls}'><h2>{st_tag}{e(p['title'])}</h2>{goal}<div class=meta>进度 {done}/{total} · 最近官方期限 {due}{blocked}</div>"
-                f"<div class=bar><i style='width:{pct}%'></i></div><div class=meta>{counts}</div>{table}{edit}</section>")
+        if p.get("state") in ("done", "cancelled"):
+            card_cls = "proj-card done"
+        elif p.get("id"):
+            card_cls = "proj-card active"
+        else:
+            card_cls = "proj-card unassigned"
+        return (f"<section class='{card_cls}'><h2>{st_tag}{e(p['title'])}</h2>{goal}"
+                f"<div class=meta>进度 {done}/{total} · 最近官方期限 {due}{blocked}</div>"
+                f"<div class=bar><i style='width:{pct}%'></i></div><div class=meta>{counts}</div>"
+                f"{table}{more_html}{done_html}{edit}</section>")
 
-    form = _filters("/projects", actor, database, {"project": project, "requester": requester}, {})
+    extra_q = {"show_done": "1"} if show_done else {}
+    form = _filters("/projects", actor, database, {"project": project, "requester": requester}, extra_q)
+    toggle_q = {k: v for k, v in (("project", project or ""), ("requester", requester or ""),
+                                  ("show_done", "" if show_done else "1")) if v}
+    toggle_href = url_for("/projects" + (f"?{urlencode(toggle_q)}" if toggle_q else ""))
+    toggle_btn = f"<a class=btn href='{e(toggle_href)}'>{'隐藏已完成任务' if show_done else '显示全部已完成项'}</a>"
+    bar = f"<div class=proj-bar>{form}{toggle_btn}</div>"
+
     create = project_create_form(owner_csrf, back="/projects") if owner_csrf else ""
     # Default: active/paused live in the main grid; done/cancelled fold away so they stop pulling attention.
     # The filter stays authoritative: if the owner has picked a specific project, show whatever matched.
@@ -2091,18 +2153,18 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
     else:
         active_pool = [p for p in pool if not _is_closed(p)]
         closed_pool = [p for p in pool if _is_closed(p)]
-    active_html = (f"<div class=grid>{''.join(card(p) for p in active_pool)}</div>"
+    active_html = (f"<div class=proj-grid>{''.join(card(p) for p in active_pool)}</div>"
                    if active_pool else '<p class="empty">没有进行中的项目</p>')
     closed_html = ""
     if closed_pool:
         closed_cards = "".join(card(p) for p in closed_pool)
         closed_html = (f"<details class='owner' style='margin-top:12px'>"
                        f"<summary>已完成/已取消的项目（{len(closed_pool)}）</summary>"
-                       f"<div class=grid style='margin-top:8px'>{closed_cards}</div></details>")
-    body = notice + create + form + active_html + closed_html
+                       f"<div class=proj-grid style='margin-top:8px'>{closed_cards}</div></details>")
+    body = notice + create + bar + active_html + closed_html
     totals = _spine_totals([("进行/活跃", len(active_pool), ""), ("已完成/取消", len(closed_pool), "")])
     return _sheet_page("项目池", "projects", body, now, tz,
-                       dek="进行/暂停的项目在上，完成/取消默认收起", owner=owner, spine_extra=totals)
+                       dek="每个项目默认只显示前 6 条未完成任务，已完成项默认折叠隐藏", owner=owner, spine_extra=totals)
 
 
 # ------------------------------------------------------------------------------ Schedules & Watches
