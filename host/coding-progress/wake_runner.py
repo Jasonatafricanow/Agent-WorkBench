@@ -466,28 +466,47 @@ def _terminate_process(proc):
         pass
 
 
-def _discover_agy_session(started_epoch):
-    """Locate the newest headless agy conversation created after `started_epoch`."""
+def _transcript_matches_assignment(tr_path, assignment_id):
+    """Return True if the transcript's opening prompt belongs to `assignment_id`."""
+    if not assignment_id:
+        return True
+    try:
+        with open(tr_path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(65536)
+        return str(assignment_id) in head
+    except OSError:
+        return False
+
+
+def _discover_agy_session(started_epoch, assignment_id=None):
+    """Locate the headless agy conversation created after `started_epoch` for `assignment_id`."""
     brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
     if not brain_root.is_dir():
         return None, None
-    best_id, best_path, best_mtime = None, None, started_epoch - 5.0
+    cutoff = started_epoch - 5.0
+    candidates = []
     try:
         for entry in brain_root.iterdir():
             if not entry.is_dir():
                 continue
             tr = entry / ".system_generated" / "logs" / "transcript.jsonl"
             try:
-                st = tr.stat() if tr.is_file() else entry.stat()
+                has_tr = tr.is_file()
+                st = tr.stat() if has_tr else entry.stat()
             except OSError:
                 continue
-            if st.st_mtime >= best_mtime:
-                best_mtime = st.st_mtime
-                best_id = entry.name
-                best_path = tr if tr.is_file() else None
+            if st.st_mtime >= cutoff:
+                candidates.append((st.st_mtime, entry.name, tr if has_tr else None))
     except OSError:
         return None, None
-    return best_id, best_path
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, sid, tr in candidates:
+        if assignment_id:
+            if tr is not None and _transcript_matches_assignment(tr, assignment_id):
+                return sid, tr
+        else:
+            return sid, tr
+    return None, None
 
 
 def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
@@ -496,7 +515,9 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
     state = dict(prev_state or {})
     last_log_size = int(state.get("log_size") or 0)
     last_steps = int(state.get("step_count") or 0)
+    last_tr_size = int(state.get("transcript_size") or 0)
     last_progress_mono = float(state.get("last_progress_mono") or now_mono)
+    assignment_id = state.get("assignment_id")
     session_id = state.get("session_id")
     transcript_path = state.get("transcript_path")
 
@@ -508,6 +529,7 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
         log_size = last_log_size
 
     step_count = last_steps
+    tr_size = last_tr_size
     focus = str(state.get("focus") or "")
     last_action = str(state.get("last_action") or "")
     recent_steps = str(state.get("recent_steps") or "")
@@ -516,16 +538,19 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
 
     if agent == "agy":
         if not transcript_path:
-            sid, tr = _discover_agy_session(started_epoch)
+            sid, tr = _discover_agy_session(started_epoch, assignment_id=assignment_id)
             if sid:
                 session_id = sid
             if tr:
                 transcript_path = str(tr)
         if transcript_path and Path(transcript_path).is_file():
             try:
-                raw_lines = Path(transcript_path).read_text(encoding="utf-8", errors="replace").splitlines()
+                tr_file = Path(transcript_path)
+                tr_size = tr_file.stat().st_size
+                raw_lines = tr_file.read_text(encoding="utf-8", errors="replace").splitlines()
                 step_count = len(raw_lines)
                 fingerprints = []
+                display_actions = []
                 summaries = []
                 for ln in raw_lines[-12:]:
                     try:
@@ -541,16 +566,17 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
                         if name == "update_focus" and isinstance(args, dict) and args.get("focus"):
                             focus = sanitize_text(str(args["focus"]).strip('"'), 160)
                         elif name:
-                            arg_sig = sanitize_text(json.dumps(args, sort_keys=True, ensure_ascii=False), 120)
-                            fp = f"{name}:{arg_sig}"
-                            fingerprints.append(fp)
+                            raw_args = json.dumps(args, sort_keys=True, ensure_ascii=False)
+                            fingerprints.append(f"{name}:{digest(raw_args)}")
+                            arg_sig = sanitize_text(raw_args, 120)
+                            display_actions.append(f"{name}:{arg_sig}")
                             summaries.append(name)
                     if rec.get("status") in ("RUNNING", "IN_PROGRESS", "PENDING"):
                         subproc_active = True
                     else:
                         subproc_active = False
                 if fingerprints:
-                    last_action = fingerprints[-1][:180]
+                    last_action = display_actions[-1][:180]
                     streak = 1
                     for prev_fp in reversed(fingerprints[:-1]):
                         if prev_fp == fingerprints[-1]:
@@ -563,14 +589,16 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
             except OSError:
                 pass
 
-    if log_size > last_log_size or step_count > last_steps:
+    if log_size > last_log_size or step_count > last_steps or tr_size > last_tr_size:
         last_progress_mono = now_mono
 
     idle_s = max(0, int(now_mono - last_progress_mono))
     elapsed_s = max(0, int(time.time() - started_epoch))
     new_state = {
+        "assignment_id": assignment_id,
         "log_size": log_size,
         "step_count": step_count,
+        "transcript_size": tr_size,
         "last_progress_mono": last_progress_mono,
         "session_id": session_id,
         "transcript_path": transcript_path,
@@ -654,7 +682,13 @@ def _run_monitored_process(
     started_epoch = time.time()
     started_mono = time.monotonic()
     inspector = progress_inspector or _inspect_run_progress
-    watch_state = {"last_progress_mono": started_mono, "log_size": 0, "step_count": 0}
+    watch_state = {
+        "assignment_id": assignment_id,
+        "last_progress_mono": started_mono,
+        "log_size": 0,
+        "step_count": 0,
+        "transcript_size": 0,
+    }
     stop_reason = None
     allow_wrap_up = False
     session_id = None
