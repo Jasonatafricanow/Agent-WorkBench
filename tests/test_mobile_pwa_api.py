@@ -148,3 +148,43 @@ class MobilePwaAndApiTests(Base):
         st_tl2, _, tl2_bytes = self._req("GET", "/timeline?view=tasks", auth=self.owner_basic)
         self.assertEqual(st_tl2, 200)
         self.assertIn("按任务归档回顾", tl2_bytes.decode("utf-8"))
+
+    def test_timeline_folds_large_multirepo_and_multiupdate_tasks(self):
+        from datetime import datetime, timezone
+        from workdesk.dashboard import _line_card, _timeline_feed_html
+        from workdesk.views import parse_progress, task_lines
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Asia/Shanghai")
+        today = datetime(2026, 12, 11, tzinfo=tz).date()
+        names = {"agy": "Antigravity (agy)", "owner": "主人"}
+        repos = ["Agent-WorkBench", "WorkBench-Android", "MR-Mem", "Mind-Runtime", "Atlas"]
+        items = []
+        for idx, repo in enumerate(repos):
+            raw = f"【{repo}】分支 main · 会话 sess{idx}\n主题：推进 {repo}\n已修改（1）：file_{idx}.py\n当前焦点：验证 {repo}"
+            at = f"2026-12-11T0{idx + 1}:10:00Z"
+            items.append({
+                "type": "task_event", "at": at, "local_date": "2026-12-11",
+                "local_hour": f"2026-12-11T{idx + 9:02d}",
+                "task_id": "task-agy-mega", "title": "Antigravity (agy) 开发进度",
+                "kind": "progress", "actor_id": "agy", "reason": "",
+                "task_state": "READY", "task_created_at": "2026-12-09T00:00:00Z",
+                "source_ref": "coding-progress",
+                "progress": parse_progress(raw), "summary": raw.splitlines()[0],
+            })
+        # Feed view: 5 repos under 1 task collapse into 1 compact card with inline repo-grouped fold
+        feed_html = _timeline_feed_html(list(reversed(items)), tz, names, "owner", today)
+        self.assertEqual(feed_html.count("class='tl-item"), 1)
+        self.assertIn("5 个项目 · 5 次", feed_html)
+        self.assertIn("<details class=tl-task-fold>", feed_html)
+        self.assertNotIn("<script", feed_html)
+
+        # Tasks view: mega-card collapses by default (<details class=line-fold> without open)
+        # and extra sub-projects (>2) inside the day digest fold cleanly too
+        line = task_lines(items, "2026-12-11T00:00:00Z")[0]
+        card_html = _line_card(line, tz, names)
+        self.assertIn("<details class=line-fold>", card_html)
+        self.assertNotIn("<details class=line-fold open>", card_html)
+        self.assertIn("5 个子项目", card_html)
+        self.assertIn("展开当日其余 3 个子项目", card_html)
+        self.assertNotIn("<script", card_html)
