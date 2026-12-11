@@ -22,10 +22,11 @@ from .insights import doing_stagnation, schedule_load, stagnation
 from .storage import connect
 from .owner_ui import (
     FORM_CSS, FREQ_LABELS, PROJECT_STATE_LABELS, REMINDER_KIND_LABELS, WATCH_KIND_LABELS,
-    adopt_soft_due_button, approval_buttons, cancel_reminder_button, commitment_buttons,
-    deliverable_review_form, demote_doing_button, human_action_form, project_create_form, project_edit_form,
-    reconcile_unknown_form, resolve_dep_button, retract_source_button, rework_task_form,
-    schedule_create_form, schedule_toggle_button, today_focus_button, watch_cancel_button, watch_create_form,
+    adopt_soft_due_button, approval_buttons, calendar_event_form, cancel_reminder_button, commitment_buttons,
+    defer_later_button, deliverable_review_form, demote_doing_button, human_action_form, project_create_form,
+    project_edit_form, reconcile_unknown_form, resolve_dep_button, restore_later_button, retract_source_button,
+    rework_task_form, schedule_create_form, schedule_toggle_button, today_focus_button, watch_cancel_button,
+    watch_create_form,
 )
 from .panel_base import PB_CSS, hub, url_for
 from .task_service import SqliteTaskService
@@ -159,10 +160,27 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .pane section.owner{margin-top:22px;border-top:1px solid var(--line);border-radius:0;border-left:0;border-right:0;border-bottom:0;padding:16px 0 0}
 .cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
 .cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center}
-.cal-cell{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:8px;min-height:92px;font-size:12px}
+.cal-cell{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:8px;min-height:92px;font-size:12px;transition:border-color .12s}
 .cal-cell.today{border-color:var(--accent);box-shadow:inset 0 2px 0 var(--accent)}
+.cal-cell.selected{border-color:var(--ink);background:var(--pb-surface-alt)}
 .cal-cell .d{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:4px}
+.cal-cell .d a{border-bottom:0}
+.cal-cell .d a:hover{color:var(--accent)}
 .cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:92px;opacity:.4}
+.cal-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px}
+.cal-nav{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.cal-nav a.btn,.cal-nav button{font:inherit;font-size:12px;padding:4px 10px;border-radius:var(--pb-r);border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;text-decoration:none}
+.cal-nav a.btn:hover,.cal-nav button:hover{border-color:var(--accent);color:var(--accent)}
+.cal-nav input[type=month],.cal-nav input[type=date]{font:inherit;font-size:12px;padding:3px 8px;border:1px solid var(--line);border-radius:var(--pb-r);background:var(--card);color:var(--ink)}
+.cal-nav .cal-title{font-weight:700;font-size:15px;padding:0 4px}
+.cal-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin:12px 0 14px}
+.cal-actions details.edit{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:10px 14px}
+.cal-actions details.edit summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink)}
+.cal-actions details.edit form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.cal-actions details.edit input,.cal-actions details.edit select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid var(--line);border-radius:var(--pb-r);background:var(--bg);color:var(--ink)}
+.cal-actions details.edit button{font:inherit;font-size:12px;padding:5px 12px;border-radius:var(--pb-r);border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
+.tag.sched,.wd-chip.sched{color:var(--accent);border-color:var(--accent);background:var(--pb-surface-alt)}
+.wd-r{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 @media (max-width:720px){.cal-grid{grid-template-columns:1fr}.cal-head,.cal-pad{display:none}}
 @media (max-width:1000px){.rail{border-right:0;max-height:none;word-break:normal}.pane{padding:16px}.slots{grid-template-columns:1fr}main{padding:12px}}
 @media (max-width:640px){.task-card{padding:14px}.task-card section.alert{padding:12px}.task-card .chip{white-space:normal;max-width:100%}.task-card .owner input[type=text],.task-card .owner select,.task-card form.inline-act input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]){flex:1 1 100%;max-width:100%}}
@@ -779,26 +797,65 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         return (f"<div class='wd-row {cls}'>"
                 f"<div class=wd-body><div class=wd-t>{title_html}</div>{m}{detail_html}</div>{r}</div>")
 
-    def next_item(t):
+    def next_item(t, *, deferred: bool = False):
         pri = ("最高", "高", "普通", "低", "最低")[min(t.get("priority", 2), 4)]
         due = (t.get("official_due_local") or _local(t.get("official_due_at"), tz, "%m-%d %H:%M")
                or _local(t.get("soft_due_at"), tz, "%m-%d %H:%M"))
-        row_cls = "do" if t.get("priority", 2) <= 1 else ""
-        meta_parts = [f"优先级 {pri}"] + ([f"截止 {e(due)}"] if due else [])
+        planned_lbl = _local(t.get("planned_start_at"), tz, "%m-%d %H:%M") if t.get("planned_start_at") else ""
+        row_cls = "" if deferred else ("do" if t.get("priority", 2) <= 1 else "")
+        meta_parts = [f"优先级 {pri}"]
+        if due:
+            meta_parts.append(f"截止 {due}")
+        elif planned_lbl:
+            meta_parts.append(f"计划 {planned_lbl}")
         last = (t.get("done_summary") or "").strip().splitlines()
         detail = f"<div class=wd-m>上次记下：{e(last[-1])}</div>" if last else ""
-        act = today_focus_button(owner_csrf, t["id"], back=back) if owner_csrf else ""
+        act = ""
+        if owner_csrf:
+            now_btn = today_focus_button(owner_csrf, t["id"], back=back)
+            if deferred:
+                rest_btn = restore_later_button(owner_csrf, t["id"], t.get("version", 1), back=back)
+                act = rest_btn + now_btn
+            else:
+                later_btn = defer_later_button(
+                    owner_csrf, t["id"], t.get("version", 1),
+                    state=t.get("state", "READY"),
+                    has_soft_due=bool(t.get("soft_due_at")),
+                    slot=t.get("slot") or "", back=back,
+                )
+                act = later_btn + now_btn
         return _row(row_cls, f"<a href='{_task_href(t['id'])}'>{e(t['title'])}</a>",
                     " · ".join(e(x) for x in meta_parts), act, detail)
 
+    def _is_deferred(t) -> bool:
+        has_due = bool(t.get("official_due_at") or t.get("soft_due_at"))
+        if t.get("priority", 2) >= 4 and not has_due:
+            return True
+        if now and t.get("planned_start_at") and t["planned_start_at"] > now and not has_due:
+            return True
+        return False
+
     next_items = ov.get("next_for_owner") or []
+    active_next = [t for t in next_items if not _is_deferred(t)]
+    deferred_next = [t for t in next_items if _is_deferred(t)]
     # Priority-sorted: p<=1 shows the accent stripe first; otherwise keep the overview's order
-    sorted_next = sorted(next_items[:8], key=lambda t: (t.get("priority", 2), t.get("soft_due_at") or "~"))
-    next_html = (f"<section class=wd-section><div class=wd-sec-head>"
-                 f"<span class=wd-n>{len(sorted_next):02d}</span><h3>接下来</h3>"
-                 f"<span class=wd-hint>按优先级与紧迫度排</span></div>"
-                 + "".join(next_item(t) for t in sorted_next) + "</section>"
-                 if sorted_next else "")
+    sorted_next = sorted(active_next[:8], key=lambda t: (t.get("priority", 2), t.get("soft_due_at") or "~"))
+    deferred_drawer = ""
+    if deferred_next:
+        deferred_drawer = (
+            f"<details class=fold-list style='margin-top:10px'>"
+            f"<summary>之后再做 / 未来排期（{len(deferred_next)} 项，已收起不干扰）</summary>"
+            + "".join(next_item(t, deferred=True) for t in deferred_next[:20])
+            + "</details>"
+        )
+    if sorted_next or deferred_drawer:
+        next_html = (f"<section class=wd-section><div class=wd-sec-head>"
+                     f"<span class='wd-n{' zero' if not sorted_next else ''}'>{len(sorted_next):02d}</span><h3>接下来</h3>"
+                     f"<span class=wd-hint>按优先级与紧迫度排 · 可点「之后做」暂移收起</span></div>"
+                     + ("".join(next_item(t) for t in sorted_next) if sorted_next else "<p class=wd-empty>当前没有急着挑的事</p>")
+                     + deferred_drawer + "</section>")
+    else:
+        next_html = ""
 
     def approval_item(a):
         auto = " <span class='wd-chip do'>⚡ 审批后自动唤醒</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
@@ -1311,35 +1368,201 @@ def render_task(tasks, actor, database: str, task_id: str, now: str, *, owner_pa
 
 # ------------------------------------------------------------------------------- Calendar
 CAL_TAGS = {"official_due": ("official", "官方 DDL"), "soft_due": ("soft", "Soft Due"), "planned": ("", "计划"),
-            "follow_up": ("follow", "跟进"), "human_action": ("", "待人处理")}
+            "follow_up": ("follow", "跟进"), "human_action": ("", "待人处理"), "schedule": ("sched", "固定日程")}
 
 
-def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = "week",
-                    project: str | None = None, requester: str | None = None, owner: bool = False) -> str:
+def _parse_month(value: str | None, fallback: date) -> date:
+    if value and len(value) == 7 and value[4] == "-":
+        try:
+            y, m = int(value[:4]), int(value[5:7])
+            if 1970 <= y <= 2100 and 1 <= m <= 12:
+                return date(y, m, 1)
+        except ValueError:
+            pass
+    return fallback.replace(day=1)
+
+
+def _parse_day(value: str | None) -> date | None:
+    if value and len(value) == 10:
+        try:
+            d = date.fromisoformat(value)
+            if 1970 <= d.year <= 2100:
+                return d
+        except ValueError:
+            pass
+    return None
+
+
+def _shift_month(first_of_month: date, delta: int) -> date:
+    idx = first_of_month.year * 12 + (first_of_month.month - 1) + delta
+    return date(idx // 12, idx % 12 + 1, 1)
+
+
+def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = "month",
+                    project: str | None = None, requester: str | None = None, owner: bool = False,
+                    month: str | None = None, selected_day: str | None = None,
+                    owner_csrf: str = "", projects: list[tuple[str, str]] = (), notice: str = "") -> str:
     tz, names = _ctx(actor, database)
     is_req = actor.role == "requester"
-    cal_sub = "只显示你发起的派单截止与待你回复项" if is_req else "官方 DDL 不会被排期建议移动；Soft Due 的调整只是建议"
-    range_kind = range_kind if range_kind in ("today", "week", "month") else "week"
-    first, after = range_window(range_kind, now, tz)
+    cal_sub = "只显示你发起的派单截止与待你回复项" if is_req else "支持按月/按日自由翻阅，直接设定未来日程与固定周期日程"
+    range_kind = range_kind if range_kind in ("today", "week", "month") else "month"
+    today = _today(now, tz)
+    picked_day = _parse_day(selected_day)
+
+    if range_kind == "month":
+        anchor_base = picked_day if (picked_day and not month) else today
+        first = _parse_month(month, anchor_base)
+        after = _shift_month(first, 1)
+        cur_month = first.strftime("%Y-%m")
+        if not picked_day or not (first <= picked_day < after):
+            picked_day = today if (first <= today < after) else first
+    elif range_kind == "today":
+        picked_day = picked_day or today
+        first = picked_day
+        after = first + timedelta(days=1)
+        cur_month = picked_day.strftime("%Y-%m")
+    else:
+        picked_day = picked_day or today
+        first = picked_day - timedelta(days=picked_day.weekday())
+        after = first + timedelta(days=7)
+        cur_month = picked_day.strftime("%Y-%m")
+
     cal = views.calendar(database, actor=actor, start=_utc(first, tz), end=_utc(after, tz),
                          project_id=project, requester_id=requester)
-    load = {"days": []} if is_req else schedule_load(database, actor=actor, now=now, days=max(1, (after - _today(now, tz)).days + 1))
+    load_days = max(1, (after - today).days + 1) if after > today else 1
+    load = {"days": []} if is_req else schedule_load(database, actor=actor, now=now, days=min(load_days, 120))
     weight = {d["date"]: d for d in load["days"]}
     by_day = {d["date"]: d["items"] for d in cal["days"]}
 
+    def _cal_url(**overrides) -> str:
+        params = {
+            "range": overrides.get("range", range_kind),
+            "month": overrides.get("month", cur_month),
+            "day": overrides.get("day", picked_day.isoformat()),
+            "project": overrides.get("project", project or ""),
+            "requester": overrides.get("requester", requester or ""),
+        }
+        qs = urlencode({k: v for k, v in params.items() if v})
+        return url_for(f"/calendar?{qs}" if qs else "/calendar")
+
     def item(i):
-        cls, label = CAL_TAGS[i["type"]]
-        target = e(url_for(f"/task/{i['task_id']}")) if i.get("task_id") else "#"
+        cls, label = CAL_TAGS.get(i["type"], ("", i["type"]))
+        if i.get("task_id"):
+            target = e(url_for(f"/task/{i['task_id']}"))
+        elif i["type"] == "schedule":
+            target = e(url_for("/schedules"))
+        else:
+            target = "#"
         date_only = i["type"] == "official_due" and len(i.get("local_date") or "") == 10 and \
             _local(i["at"], tz, "%H:%M:%S") == "23:59:59"
         when = "" if date_only else _local(i["at"], tz, "%H:%M")
         extra = f" · 给 {e(names.get(i.get('recipient_id'), ''))}" if i["type"] == "follow_up" else ""
         return f"<span class='tag {cls}'>{label}</span><a href='{target}'>{e(i['title'])}</a><span class=meta> {when}{extra}</span>"
 
-    head = _pills("/calendar", range_kind, (("today", "今天"), ("week", "本周"), ("month", "本月")), {"project": project, "requester": requester})
-    form = _filters("/calendar", actor, database, {"project": project, "requester": requester}, {"range": range_kind})
+    def _cal_item_line(i):
+        cls, label = CAL_TAGS.get(i["type"], ("", i["type"]))
+        if i.get("task_id"):
+            target = e(url_for(f"/task/{i['task_id']}"))
+        elif i["type"] == "schedule":
+            target = e(url_for("/schedules"))
+        else:
+            target = "#"
+        date_only = i["type"] == "official_due" and len(i.get("local_date") or "") == 10 and \
+            _local(i["at"], tz, "%H:%M:%S") == "23:59:59"
+        when = "" if date_only else _local(i["at"], tz, "%H:%M")
+        extra = f" · 给 {e(names.get(i.get('recipient_id'), ''))}" if i["type"] == "follow_up" else ""
+        return (f"<div class=wd-m><span class='wd-chip {cls}'>{e(label)}</span>"
+                f"<a href='{target}'>{e(i['title'])}</a>"
+                + (f" <span class=sep>·</span> {e(when)}" if when else "")
+                + f"{e(extra)}</div>")
+
+    base_q = {"project": project, "requester": requester, "month": cur_month, "day": picked_day.isoformat()}
+    head = _pills("/calendar", range_kind, (("month", "月历"), ("week", "周视图"), ("today", "单日")), base_q)
+    form = _filters("/calendar", actor, database, {"project": project, "requester": requester},
+                    {"range": range_kind, "month": cur_month, "day": picked_day.isoformat()})
+
+    # Interactive month / date selector bar
+    hidden_filters = "".join(
+        f"<input type=hidden name={k} value='{e(v)}'>"
+        for k, v in (("range", range_kind), ("project", project or ""), ("requester", requester or "")) if v
+    )
     if range_kind == "month":
-        today = _today(now, tz)
+        prev_m = _shift_month(first, -1).strftime("%Y-%m")
+        next_m = _shift_month(first, 1).strftime("%Y-%m")
+        nav_bar = (
+            f"<div class=cal-bar><div class=cal-nav>"
+            f"<a class=btn href='{e(_cal_url(range='month', month=prev_m, day=prev_m + '-01'))}'>◀ 上个月</a>"
+            f"<span class=cal-title>{first.year} 年 {first.month} 月</span>"
+            f"<a class=btn href='{e(_cal_url(range='month', month=next_m, day=next_m + '-01'))}'>下个月 ▶</a>"
+            f"<a class=btn href='{e(_cal_url(range='month', month=today.strftime('%Y-%m'), day=today.isoformat()))}'>回到今天</a>"
+            f"</div><form method=get action='{e(url_for('/calendar'))}' class=cal-nav>"
+            f"{hidden_filters}"
+            f"<label class=meta>选月份 <input type=month name=month value='{e(cur_month)}'></label>"
+            f"<button type=submit>切换</button></form></div>"
+        )
+    else:
+        step = 7 if range_kind == "week" else 1
+        prev_d = (picked_day - timedelta(days=step)).isoformat()
+        next_d = (picked_day + timedelta(days=step)).isoformat()
+        title_txt = (f"{first.isoformat()} ~ {(after - timedelta(days=1)).isoformat()}"
+                     if range_kind == "week"
+                     else f"{picked_day.isoformat()} 周{'一二三四五六日'[picked_day.weekday()]}")
+        nav_bar = (
+            f"<div class=cal-bar><div class=cal-nav>"
+            f"<a class=btn href='{e(_cal_url(day=prev_d, month=prev_d[:7]))}'>◀ {'上一周' if step == 7 else '前一天'}</a>"
+            f"<span class=cal-title>{e(title_txt)}</span>"
+            f"<a class=btn href='{e(_cal_url(day=next_d, month=next_d[:7]))}'>{'下一周' if step == 7 else '后一天'} ▶</a>"
+            f"<a class=btn href='{e(_cal_url(day=today.isoformat(), month=today.strftime('%Y-%m')))}'>回到今天</a>"
+            f"</div><form method=get action='{e(url_for('/calendar'))}' class=cal-nav>"
+            f"{hidden_filters}"
+            f"<label class=meta>选日期 <input type=date name=day value='{e(picked_day.isoformat())}'></label>"
+            f"<button type=submit>跳转</button></form></div>"
+        )
+
+    # Owner quick creation drawers (future event + fixed recurring schedule) pre-filled with picked_day
+    cal_back = _cal_url()
+    if cal_back.startswith(url_for("")):
+        cal_back = cal_back[len(url_for("")):] or "/calendar"
+    notice_html = f"<div class=notice>{notice}</div>" if notice else ""
+    owner_actions = ""
+    if owner and owner_csrf and not is_req:
+        day_label = picked_day.isoformat()
+        owner_actions = (
+            "<div class=cal-actions>"
+            f"<details class=edit><summary>＋ 在 {e(day_label)} 设定未来日程</summary>"
+            f"{calendar_event_form(owner_csrf, projects=projects, default_date=day_label, back=cal_back)}"
+            "</details>"
+            f"<details class=edit><summary>＋ 设定固定日程（每日 / 每周 / 每月）</summary>"
+            f"{schedule_create_form(owner_csrf, projects=projects, back=cal_back, default_start_date=day_label, compact=True)}"
+            "</details></div>"
+        )
+
+    # Compact active fixed schedules drawer for owner convenience
+    fixed_drawer = ""
+    if not is_req and owner:
+        sv = views.schedules(database, actor=actor, project_id=project)
+        scheds = sv.get("schedules") or []
+        if scheds:
+            freq_zh = {"daily": "天", "weekly": "周", "monthly": "月"}
+            s_rows = []
+            for s in scheds[:20]:
+                iv = s["interval_n"]
+                unit = freq_zh.get(s["frequency"], s["frequency"])
+                cad = f"每{' ' + str(iv) + ' ' if iv > 1 else ''}{unit} · {s['local_time']}"
+                st = "<span class='wd-chip ok'>启用</span>" if s["active"] else "<span class=wd-chip>已停用</span>"
+                btn = schedule_toggle_button(owner_csrf, s["id"], bool(s["active"]), back=cal_back) if owner_csrf else ""
+                s_rows.append(
+                    f"<div class=wd-row><div class=wd-body><div class=wd-t>{e(s['title'])} {st}</div>"
+                    f"<div class=wd-m>{e(cad)} · 下次 {e(s['next_fire_local'].replace('T', ' '))}</div></div>"
+                    f"<div class=wd-r>{btn}</div></div>"
+                )
+            fixed_drawer = (
+                f"<details class=fold-list style='margin-top:14px'>"
+                f"<summary>固定日程规则（{len(scheds)} 条 · 点此查看或启停）</summary>"
+                + "".join(s_rows) + "</details>"
+            )
+
+    if range_kind == "month":
         headers = "".join(f"<div class=cal-head>周{w}</div>" for w in "一二三四五六日")
         pads_before = "<div class=cal-pad></div>" * first.weekday()
         cells, day = [], first
@@ -1348,19 +1571,39 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
             info = weight.get(key)
             badge = (f"<span class='{'warn' if info['overloaded'] else 'meta'}'>负荷 {info['load']}</span>" if info else "")
             items_html = _list(by_day.get(key, []), item, empty="") if by_day.get(key) else ""
-            cells.append(f"<div class='cal-cell{' today' if day == today else ''}'><div class=d><span>{day.day} 日"
-                         f"{' · 今天' if day == today else ''}</span>{badge}</div>{items_html}</div>")
+            cls_bits = ["cal-cell"]
+            if day == today:
+                cls_bits.append("today")
+            if day == picked_day:
+                cls_bits.append("selected")
+            day_href = e(_cal_url(range="month", month=cur_month, day=key))
+            cells.append(
+                f"<div class='{' '.join(cls_bits)}'><div class=d>"
+                f"<a href='{day_href}' title='选择 {e(key)}'>{day.day} 日{' · 今天' if day == today else ''}</a>"
+                f"{badge}</div>{items_html}</div>"
+            )
             day += timedelta(days=1)
         last_wd = (after - timedelta(days=1)).weekday()
         pads_after = "<div class=cal-pad></div>" * (6 - last_wd)
         grid = f"<div class=cal-grid>{headers}{pads_before}{''.join(cells)}{pads_after}</div>"
+
+        # Selected day focused agenda card right below the monthly grid
+        picked_key = picked_day.isoformat()
+        picked_items = by_day.get(picked_key, [])
+        picked_body = "".join(_cal_item_line(i) for i in picked_items) or "<div class=wd-m>这一天还没有安排，可在上方直接添加未来日程或固定日程。</div>"
+        picked_card = (
+            f"<section class=wd-section style='margin-top:14px'><div class=wd-sec-head>"
+            f"<span class='wd-n{' zero' if not picked_items else ''}'>{len(picked_items):02d}</span>"
+            f"<h3>{e(picked_key)} 周{'一二三四五六日'[picked_day.weekday()]} 安排</h3>"
+            f"<span class=wd-hint>点击上方日历任意日期可切换</span></div>"
+            f"<div class='wd-row {'do' if picked_day == today else ''}'><div class=wd-body>{picked_body}</div></div></section>"
+        )
+
         active_days = sum(1 for d in by_day.values() if d)
         total_items = sum(len(d) for d in by_day.values())
-        totals = _spine_totals([("本月有安排", f"{active_days} 天", ""), ("事项总数", total_items, "")])
-        return _sheet_page("日历", "calendar", head + form + grid, now, tz,
-                           dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
-
-    today = _today(now, tz)
+        totals = _spine_totals([(f"{first.month} 月有安排", f"{active_days} 天", ""), ("事项总数", total_items, "")])
+        return _sheet_page("日历", "calendar", notice_html + head + nav_bar + form + owner_actions + grid + picked_card + fixed_drawer,
+                           now, tz, dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
 
     def _day_row(day, items_html, info):
         is_today = day == today
@@ -1370,20 +1613,11 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         load_meta = (f"<span class='wd-chip warn'>工作量 {info['load']}</span>" if info and info.get("overloaded")
                      else (f"<span class=wd-chip>工作量 {info['load']}</span>" if info and info.get("load") else ""))
         today_tag = " <span class='wd-chip do'>今天</span>" if is_today else ""
-        key_html = f"<b>{e(day.isoformat())}</b> 周{'一二三四五六日'[day.weekday()]}{today_tag} {load_meta}"
-        body_html = items_html or "<div class=wd-m>今天没有安排</div>"
+        day_href = e(_cal_url(day=day.isoformat(), month=day.strftime("%Y-%m")))
+        key_html = f"<a href='{day_href}'><b>{e(day.isoformat())}</b> 周{'一二三四五六日'[day.weekday()]}</a>{today_tag} {load_meta}"
+        body_html = items_html or "<div class=wd-m>这一天没有安排</div>"
         return (f"<div class='wd-row {row_cls}'>"
                 f"<div class=wd-body><div class=wd-t>{key_html}</div>{body_html}</div></div>")
-
-    def _cal_item_line(i):
-        cls, label = CAL_TAGS[i["type"]]
-        target = e(url_for(f"/task/{i['task_id']}")) if i.get("task_id") else "#"
-        date_only = i["type"] == "official_due" and len(i.get("local_date") or "") == 10 and \
-            _local(i["at"], tz, "%H:%M:%S") == "23:59:59"
-        when = "" if date_only else _local(i["at"], tz, "%H:%M")
-        extra = f" · 给 {e(names.get(i.get('recipient_id'), ''))}" if i["type"] == "follow_up" else ""
-        return (f"<div class=wd-m><span class='wd-chip {cls}'>{e(label)}</span>"
-                f"<a href='{target}'>{e(i['title'])}</a> <span class=sep>·</span> {when}{e(extra)}</div>")
 
     rows_html = []
     day = first
@@ -1394,15 +1628,15 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         day += timedelta(days=1)
     active_days = sum(1 for d in by_day.values() if d)
     total_items = sum(len(d) for d in by_day.values())
-    range_zh = {"today": "今天", "week": "本周", "month": "本月"}[range_kind]
+    range_zh = {"today": "单日", "week": "周视图", "month": "月历"}[range_kind]
     totals = _spine_totals([(f"{range_zh}有安排", f"{active_days} 天", ""), ("事项总数", total_items, "")])
     content = (f"<section class=wd-section><div class=wd-sec-head>"
                f"<span class=wd-n>{active_days:02d}</span><h3>{range_zh}</h3>"
                f"<span class=wd-hint>{total_items} 条日程</span></div>"
                + "".join(rows_html) + "</section>"
                if rows_html else '<p class=wd-empty>这段时间没有期限和提醒</p>')
-    return _sheet_page("日历", "calendar", head + form + content, now, tz,
-                       dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
+    return _sheet_page("日历", "calendar", notice_html + head + nav_bar + form + owner_actions + content + fixed_drawer,
+                       now, tz, dek=cal_sub, owner=owner, requester=is_req, spine_extra=totals)
 
 
 # ------------------------------------------------------------------------------- Timeline
