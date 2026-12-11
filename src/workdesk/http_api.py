@@ -22,6 +22,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .approvals import ApprovalService
 from .contracts import ActorContext
@@ -37,6 +38,50 @@ from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
 from .storage import utc_now
 from .task_service import SqliteTaskService
+
+
+def _origin_hostname(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" in text:
+        host = urlparse(text).hostname
+    else:
+        host = urlparse("//" + text).hostname
+    return host.lower() if host else None
+
+
+def _is_allowed_origin(headers, origin: str | None) -> bool:
+    """Same-host Origin check that tolerates multi-hop X-Forwarded-Host, RFC 7239 Forwarded, and WORKBENCH_ALLOWED_ORIGINS."""
+    if not origin or origin == "null":
+        return True
+    origin_host = _origin_hostname(origin)
+    if not origin_host:
+        return False
+    allowed: set[str] = set()
+    for hdr_name in ("Host", "X-Forwarded-Host"):
+        raw = headers.get(hdr_name)
+        if not raw:
+            continue
+        for part in raw.split(","):
+            h = _origin_hostname(part)
+            if h:
+                allowed.add(h)
+    fwd = headers.get("Forwarded")
+    if fwd:
+        for item in fwd.split(","):
+            for seg in item.split(";"):
+                k, sep, v = seg.strip().partition("=")
+                if sep and k.strip().lower() == "host":
+                    h = _origin_hostname(v.strip().strip('"'))
+                    if h:
+                        allowed.add(h)
+    extra_env = os.environ.get("WORKBENCH_ALLOWED_ORIGINS", "")
+    for part in extra_env.split(","):
+        h = _origin_hostname(part)
+        if h:
+            allowed.add(h)
+    return origin_host in allowed
 
 
 class WorkbenchApp:
@@ -301,16 +346,32 @@ class WorkbenchApp:
 
     def _executor_runs(self, body: dict, *, now: str) -> dict:
         ws = body.get("workspace_id")
+        roster_actor = ActorContext(ws, "host", "owner", "host")
         if body.get("identity"):
             actor = self.actor(body)
             if actor.role not in ("owner", "editor"):
                 raise Forbidden("only owner or editor may inspect active executor runs")
+            roster_actor = actor
+        roster = executors.roster_details(self.db, roster_actor, now=now)
+        exec_list = [
+            {
+                "executor_id": a["principal_id"],
+                "display_name": a["display_name"],
+                "device_label": a["device_label"],
+                "online": a["online"],
+                "wake_enabled": a["wake_enabled"],
+                "runner_status": a["runner_status"],
+                "repos": [r.get("name") for r in (a.get("repos") or []) if isinstance(r, dict) and r.get("name")],
+            }
+            for a in (roster.get("agents") or [])
+        ]
         return {
             "runs": executors.list_active_runs(
                 self.db, ws, now=now,
                 idle_threshold_s=int(body.get("idle_threshold_s", 900)),
                 repeat_threshold=int(body.get("repeat_threshold", 5)),
-            )
+            ),
+            "executors": exec_list,
         }
 
     def _executor_control(self, body: dict, *, now: str) -> dict:
@@ -703,10 +764,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if app.check_dashboard(self.headers.get("Authorization")) != "owner":
                 return self._send(401 if not app.owner_actor else 403, {"code": "UNAUTHORIZED"})
             origin = self.headers.get("Origin")
-            # Same host, any port: the fnOS gateway forwards Host without the :8001 the browser's Origin carries.
+            # Same host, any port (including multi-hop X-Forwarded-Host / Forwarded / WORKBENCH_ALLOWED_ORIGINS).
             # The csrf value below is what proves the form came from this page.
-            hosts = {urlparse("//" + h).hostname for h in (self.headers.get("Host"), self.headers.get("X-Forwarded-Host")) if h}
-            if origin and origin != "null" and urlparse(origin).hostname not in hosts:
+            if not _is_allowed_origin(self.headers, origin):
                 return self._send(403, {"code": "CROSS_ORIGIN"})
             length = int(self.headers.get("Content-Length") or 0)
             if length > 500_000:
@@ -738,8 +798,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 return self._send(401 if not who else 403, {"code": "UNAUTHORIZED"})
             req_pid = who.split(":", 1)[1]
             origin = self.headers.get("Origin")
-            hosts = {urlparse("//" + h).hostname for h in (self.headers.get("Host"), self.headers.get("X-Forwarded-Host")) if h}
-            if origin and origin != "null" and urlparse(origin).hostname not in hosts:
+            if not _is_allowed_origin(self.headers, origin):
                 return self._send(403, {"code": "CROSS_ORIGIN"})
             length = int(self.headers.get("Content-Length") or 0)
             if length > 20_000:
