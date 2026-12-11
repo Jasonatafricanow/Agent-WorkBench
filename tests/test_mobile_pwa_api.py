@@ -188,3 +188,40 @@ class MobilePwaAndApiTests(Base):
         self.assertIn("5 个子项目", card_html)
         self.assertIn("展开当日其余 3 个子项目", card_html)
         self.assertNotIn("<script", card_html)
+
+    def test_devices_command_center_renders_svg_charts_and_error_diagnostics(self):
+        # Create a task + wake_events (completed + failed) and verify /devices renders SVG charts & diagnostics
+        st, _, raw = self._req("POST", "/api/mobile/quick_add", {"title": "Agent 图表测试单"}, auth=self.owner_bearer)
+        self.assertEqual(st, 200)
+        tid = json.loads(raw.decode("utf-8"))["task_id"]
+        from contextlib import closing
+        from workdesk.storage import connect
+        with closing(connect(self.db)) as conn:
+            ws = self.app.owner_actor.workspace_id
+            conn.execute(
+                """INSERT INTO wake_events(id, workspace_id, task_id, origin, origin_event_id, kind, source_ref,
+                                           status, attempts, host_run_ref, created_at, updated_at)
+                   VALUES ('wk-ok-1', ?, ?, 'task_event', 'ev-1', 'responsibility_changed', 'test:1',
+                           'completed', 1, 'executor:agy:1', '2026-12-11T05:00:00Z', '2026-12-11T05:03:00Z')""",
+                (ws, tid),
+            )
+            conn.execute(
+                """INSERT INTO wake_events(id, workspace_id, task_id, origin, origin_event_id, kind, source_ref,
+                                           status, attempts, host_run_ref, created_at, updated_at)
+                   VALUES ('wk-err-1', ?, ?, 'task_event', 'ev-2', 'agent_handoff', 'test:2',
+                           'failed', 2, 'executor:agy:2', '2026-12-11T06:00:00Z', '2026-12-11T06:05:00Z')""",
+                (ws, tid),
+            )
+            conn.commit()
+        st_d, _, dev_bytes = self._req("GET", "/devices?days=14&status=all", auth=self.owner_basic)
+        self.assertEqual(st_d, 200)
+        html = dev_bytes.decode("utf-8")
+        self.assertIn("每日执行趋势", html)
+        self.assertIn("状态与触发分布", html)
+        self.assertIn("报错与异常诊断", html)
+        self.assertIn("执行历史明细", html)
+        self.assertIn("每日执行趋势柱状图", html)
+        self.assertIn("执行状态分布环形图", html)
+        self.assertIn("Agent 图表测试单", html)
+        self.assertIn("href='/timeline'", html)
+        self.assertIn("href='/devices'", html)

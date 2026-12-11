@@ -1,16 +1,44 @@
-"""Owner Agent Command Center: multi-machine heartbeats, repo awareness, wake tests, and device enrollment."""
-from contextlib import closing
-from itertools import groupby
-from io import BytesIO
-from pathlib import Path
-from zipfile import ZipFile, ZIP_DEFLATED
+"""Owner Agent Command Center: live telemetry, SVG execution charts, error diagnostics, run history, and device enrollment."""
+from __future__ import annotations
 
-from .dashboard import _age, _ctx, _local, _sheet_page, _spine_totals, e
+import json
+import math
+from collections import Counter
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
+from itertools import groupby
+from pathlib import Path
+from urllib.parse import urlencode
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from .dashboard import _age, _clean_display_name, _ctx, _local, _sheet_page, _spine_totals, _today, e
 from .devices import NAMES, inventory, legacy_clients
 from .executors import heartbeats_map, roster
 from .owner_ui import _post
 from .panel_base import url_for
 from .storage import connect
+from .views import parse_progress
+
+_WAKE_KIND_LABELS = {
+    "user_message": "收到消息",
+    "responsibility_changed": "任务派单",
+    "human_action_completed": "答复续跑",
+    "agent_handoff": "Agent 交接",
+    "approval_decided": "审批续跑",
+    "timer_fired": "定时触发",
+    "external_change": "外部监控",
+    "delegation_review_due": "委托复核",
+}
+
+_WAKE_STATUS_META = {
+    "completed": ("ok", "已完成", "var(--pb-ok)"),
+    "deferred": ("warn", "已延后/待人工", "var(--pb-warn)"),
+    "leased": ("do", "执行中/已租用", "var(--pb-accent)"),
+    "pending": ("", "排队待认领", "var(--pb-muted)"),
+    "failed": ("bad", "执行失败", "var(--pb-bad)"),
+    "unknown": ("bad", "状态未知", "var(--pb-bad)"),
+}
 
 
 def client_kit():
@@ -22,6 +50,59 @@ def client_kit():
         for name in files:
             archive.write(root / name, arcname=name)
     return out.getvalue()
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _fmt_duration(start_ts: str | None, end_ts: str | None) -> str:
+    s, t = _parse_iso(start_ts), _parse_iso(end_ts)
+    if not s or not t or t < s:
+        return "—"
+    sec = int((t - s).total_seconds())
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def _infer_executor(row: dict, known_pids: set[str]) -> str:
+    ref = str(row.get("host_run_ref") or "")
+    if ref.startswith("executor:"):
+        parts = ref.split(":")
+        if len(parts) >= 2 and parts[1]:
+            return parts[1]
+    assignee = str(row.get("assignee_id") or "")
+    if assignee and assignee in known_pids:
+        return assignee
+    for pid in known_pids:
+        if pid and pid in ref:
+            return pid
+    return assignee or "unknown"
+
+
+def _classify_error_cause(text: str, status: str) -> str:
+    low = (text or "").lower()
+    if "超时" in text or "timeout" in low or "timed out" in low:
+        return "超时未结单"
+    if "权限" in text or "permission" in low or "unauthorized" in low or "forbidden" in low:
+        return "权限/环境受限"
+    if "租约" in text or status == "leased":
+        return "租约滞留"
+    if "尚未结单" in text or "没有结单" in text or "未结单" in text:
+        return "运行结束未结单"
+    if "exit=" in low and "exit=0" not in low or "退出码" in text or "exception" in low or "traceback" in low:
+        return "异常退出"
+    if status == "failed":
+        return "执行失败"
+    return "其他异常"
 
 
 def _hb_badge(hb: dict | None, now: str, tz) -> str:
@@ -39,10 +120,10 @@ def _hb_badge(hb: dict | None, now: str, tz) -> str:
 
 def _wake_badge(hb: dict | None) -> str:
     if not hb:
-        return "<span class=chip>未知</span>"
+        return "<span class=wd-chip>未知</span>"
     if hb.get("wake_enabled"):
-        return "<span class='chip ok'>⚡ 自动唤醒已开</span>"
-    return "<span class=chip>仅手动接单</span>"
+        return "<span class='wd-chip ok'>⚡ 自动唤醒已开</span>"
+    return "<span class=wd-chip>仅手动接单</span>"
 
 
 def _recent_run_html(hb: dict | None, tz) -> str:
@@ -70,14 +151,280 @@ def _repos_html(repos: list[dict]) -> str:
     return f"<div class=meta style='margin-top:8px'>本机已感知 Git 仓库（{len(repos)}）：</div><div class=repo-pills>{''.join(pills)}</div>"
 
 
-def render(database, owner, now, csrf, notice):
-    tz, _ = _ctx(owner, database)
+def _svg_sparkbar(counts: list[int], errs: list[int]) -> str:
+    """7-day mini SVG activity sparkbar for one agent."""
+    n = len(counts)
+    mx = max(max(counts, default=0), 1)
+    w, h = 64, 18
+    bw = 6
+    gap = 3
+    bars = []
+    for i, c in enumerate(counts):
+        x = i * (bw + gap)
+        bh = max(2, int(round((c / mx) * (h - 2)))) if c else 2
+        y = h - bh
+        fill = "var(--pb-bad)" if (i < len(errs) and errs[i] > 0) else ("var(--pb-accent)" if c else "var(--pb-line)")
+        bars.append(f"<rect x='{x}' y='{y}' width='{bw}' height='{bh}' rx='1.5' fill='{fill}'><title>近第{n - i}天：{c} 次（异常 {errs[i]}）</title></rect>")
+    return f"<svg class=ag-spark width='{w}' height='{h}' viewBox='0 0 {w} {h}' aria-hidden=true>{''.join(bars)}</svg>"
+
+
+def _svg_daily_stacked_bars(day_keys: list[str], day_buckets: dict[str, dict[str, int]]) -> str:
+    """Zero-JS responsive stacked bar chart of daily Agent runs (ok / warn / bad)."""
+    w, h = 520, 176
+    pad_l, pad_r, pad_t, pad_b = 30, 10, 14, 28
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    n = max(len(day_keys), 1)
+    totals = [sum(day_buckets[d].values()) for d in day_keys]
+    ymax = max(max(totals, default=0), 4)
+    # Round ymax nicely
+    step = max(1, math.ceil(ymax / 4))
+    ymax = step * 4
+
+    parts = []
+    # Horizontal gridlines & Y labels
+    for i in range(5):
+        val = i * step
+        y = pad_t + plot_h - (val / ymax) * plot_h
+        parts.append(f"<line x1='{pad_l}' y1='{y:.1f}' x2='{w - pad_r}' y2='{y:.1f}' stroke='var(--pb-line)' stroke-dasharray='2 2'/>")
+        parts.append(f"<text x='{pad_l - 6}' y='{y + 3.5:.1f}' text-anchor='end' font-size='10' fill='var(--pb-muted)' font-family='var(--pb-mono)'>{val}</text>")
+
+    slot = plot_w / n
+    bar_w = max(6.0, min(22.0, slot * 0.62))
+    label_every = 1 if n <= 10 else (2 if n <= 18 else 4)
+
+    for idx, d in enumerate(day_keys):
+        b = day_buckets[d]
+        ok_n, warn_n, bad_n = b["ok"], b["warn"], b["bad"]
+        tot = ok_n + warn_n + bad_n
+        cx = pad_l + idx * slot + slot / 2
+        x = cx - bar_w / 2
+        y_cur = pad_t + plot_h
+        for cnt, color in ((ok_n, "var(--pb-ok)"), (warn_n, "var(--pb-warn)"), (bad_n, "var(--pb-bad)")):
+            if cnt <= 0:
+                continue
+            bh = (cnt / ymax) * plot_h
+            y_cur -= bh
+            parts.append(
+                f"<rect x='{x:.1f}' y='{y_cur:.1f}' width='{bar_w:.1f}' height='{max(bh, 1.5):.1f}' rx='1.5' fill='{color}'>"
+                f"<title>{e(d)}：共 {tot} 次（成功 {ok_n} · 延后/执行 {warn_n} · 失败/异常 {bad_n}）</title></rect>"
+            )
+        if tot == 0:
+            parts.append(f"<rect x='{x:.1f}' y='{pad_t + plot_h - 1.5:.1f}' width='{bar_w:.1f}' height='1.5' fill='var(--pb-line)'><title>{e(d)}：0 次</title></rect>")
+        if idx % label_every == 0 or idx == n - 1:
+            parts.append(f"<text x='{cx:.1f}' y='{h - 8}' text-anchor='middle' font-size='10' fill='var(--pb-muted)' font-family='var(--pb-mono)'>{e(d[5:])}</text>")
+
+    return f"<svg class=viz-svg viewBox='0 0 {w} {h}' role='img' aria-label='每日执行趋势柱状图'>{''.join(parts)}</svg>"
+
+
+def _svg_status_donut(slices: list[tuple[str, int, str]], total: int, rate_text: str) -> str:
+    """Zero-JS responsive donut chart with center success-rate KPI."""
+    size = 128
+    r = 46.0
+    cx = cy = size / 2
+    circ = 2 * math.pi * r
+    parts = [f"<circle cx='{cx}' cy='{cy}' r='{r}' fill='none' stroke='var(--pb-surface-alt)' stroke-width='14'/>"]
+    if total > 0:
+        offset = 0.0
+        for label, cnt, color in slices:
+            if cnt <= 0:
+                continue
+            seg = (cnt / total) * circ
+            parts.append(
+                f"<circle cx='{cx}' cy='{cy}' r='{r}' fill='none' stroke='{color}' stroke-width='14' "
+                f"stroke-dasharray='{seg:.2f} {circ - seg:.2f}' stroke-dashoffset='{-offset:.2f}' "
+                f"transform='rotate(-90 {cx} {cy})'><title>{e(label)}：{cnt} 次（{int(round(100 * cnt / total))}%）</title></circle>"
+            )
+            offset += seg
+    parts.append(f"<text x='{cx}' y='{cy - 2}' text-anchor='middle' font-size='18' font-weight='600' fill='var(--pb-ink)' font-family='var(--pb-num)'>{e(rate_text)}</text>")
+    parts.append(f"<text x='{cx}' y='{cy + 14}' text-anchor='middle' font-size='10' fill='var(--pb-muted)' font-family='var(--pb-mono)'>共 {total} 次</text>")
+    return f"<svg width='{size}' height='{size}' viewBox='0 0 {size} {size}' role='img' aria-label='执行状态分布环形图'>{''.join(parts)}</svg>"
+
+
+def _hbar_rows(rows: list[tuple[str, int, str]]) -> str:
+    if not rows:
+        return "<div class=meta>暂无统计数据</div>"
+    mx = max((v for _, v, _ in rows), default=1) or 1
+    out = []
+    for label, val, color in rows:
+        pct = int(round(100 * val / mx))
+        out.append(
+            f"<div class=viz-hbar-row><span class=lbl title='{e(label)}'>{e(label)}</span>"
+            f"<span class=track><b style='width:{pct}%;background:{color}'></b></span>"
+            f"<span class=val>{val}</span></div>"
+        )
+    return "".join(out)
+
+
+def _agent_health_cell(pid: str, stats_map: dict[str, dict]) -> str:
+    st = stats_map.get(pid)
+    if not st or st["total"] == 0:
+        return "<span class=meta>近窗无执行</span>"
+    finished = st["ok"] + st["err"]
+    pct = int(round(100 * st["ok"] / finished)) if finished else 100
+    bar_cls = "ag-rate-bar bad" if pct < 75 else ("ag-rate-bar warn" if pct < 92 else "ag-rate-bar")
+    spark = _svg_sparkbar(st["spark7"], st["spark7_err"])
+    err_badge = f" <span class='wd-chip bad'>异常 {st['err']}</span>" if st["err"] else ""
+    return (
+        f"<div class=ag-rate>{spark}"
+        f"<span class='{bar_cls}'><i style='width:{pct}%'></i></span>"
+        f"<span>{pct}%</span>"
+        f"<span class=meta>({st['total']}次)</span>{err_badge}</div>"
+    )
+
+
+def _collect_telemetry(conn, workspace_id: str, now: str, tz, days: int, known_pids: set[str]):
+    today = _today(now, tz)
+    now_dt = _parse_iso(now) or datetime.now(timezone.utc)
+    start_day = today - timedelta(days=days - 1)
+    start_utc = datetime(start_day.year, start_day.month, start_day.day, tzinfo=tz).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    day_keys = [(start_day + timedelta(days=i)).isoformat() for i in range(days)]
+    spark7_keys = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    spark7_idx = {d: i for i, d in enumerate(spark7_keys)}
+
+    wake_rows = [dict(r) for r in conn.execute(
+        """SELECT w.id, w.task_id, t.title AS task_title, t.assignee_id,
+                  w.kind, w.status, w.attempts, w.lease_until,
+                  w.host_run_ref, w.deferred_ref, w.created_at, w.updated_at
+             FROM wake_events w
+             LEFT JOIN tasks t ON t.workspace_id = w.workspace_id AND t.id = w.task_id
+            WHERE w.workspace_id = ? AND w.created_at >= ?
+            ORDER BY w.created_at DESC LIMIT 400""",
+        (workspace_id, start_utc),
+    ).fetchall()]
+
+    # Pull recent auto-run progress error/end logs from task_events
+    err_ev_rows = [dict(r) for r in conn.execute(
+        """SELECT e.id, e.task_id, t.title AS task_title, e.actor_id, e.occurred_at, e.after_json, e.reason
+             FROM task_events e
+             LEFT JOIN tasks t ON t.workspace_id = e.workspace_id AND t.id = e.task_id
+            WHERE e.workspace_id = ? AND e.kind = 'progress' AND e.occurred_at >= ?
+              AND (e.after_json LIKE '%自动唤醒 Run 结束%' OR e.after_json LIKE '%尚未结单%'
+                   OR e.after_json LIKE '%超时%' OR e.after_json LIKE '%失败%')
+            ORDER BY e.occurred_at DESC LIMIT 80""",
+        (workspace_id, start_utc),
+    ).fetchall()]
+
+    day_buckets = {d: {"ok": 0, "warn": 0, "bad": 0} for d in day_keys}
+    status_counts: Counter[str] = Counter()
+    kind_counts: Counter[str] = Counter()
+    agent_stats: dict[str, dict] = {}
+    errors: list[dict] = []
+    runs: list[dict] = []
+
+    def _ag(pid: str) -> dict:
+        s = agent_stats.get(pid)
+        if s is None:
+            s = {"total": 0, "ok": 0, "err": 0, "warn": 0, "spark7": [0] * 7, "spark7_err": [0] * 7}
+            agent_stats[pid] = s
+        return s
+
+    for r in wake_rows:
+        st = r["status"] or "unknown"
+        pid = _infer_executor(r, known_pids)
+        dkey = _local(r["created_at"], tz, "%Y-%m-%d")
+        # Detect stale lease (> 2 hours past lease_until or updated_at)
+        stale_lease = False
+        if st == "leased":
+            ref_dt = _parse_iso(r.get("lease_until") or r.get("updated_at"))
+            if ref_dt and (now_dt - ref_dt).total_seconds() > 7200:
+                stale_lease = True
+        is_err = st in ("failed", "unknown") or stale_lease
+        is_ok = st == "completed"
+        bucket = "bad" if is_err else ("ok" if is_ok else "warn")
+
+        if dkey in day_buckets:
+            day_buckets[dkey][bucket] += 1
+        status_counts[st] += 1
+        kind_counts[r["kind"] or "other"] += 1
+
+        ag = _ag(pid)
+        ag["total"] += 1
+        if is_ok:
+            ag["ok"] += 1
+        elif is_err:
+            ag["err"] += 1
+        else:
+            ag["warn"] += 1
+        if dkey in spark7_idx:
+            si = spark7_idx[dkey]
+            ag["spark7"][si] += 1
+            if is_err:
+                ag["spark7_err"][si] += 1
+
+        run_item = {
+            "id": r["id"], "at": r["created_at"], "updated_at": r["updated_at"],
+            "task_id": r["task_id"] or "", "task_title": r["task_title"] or r["task_id"] or "（无关联任务）",
+            "executor_id": pid, "kind": r["kind"] or "", "status": st,
+            "stale_lease": stale_lease, "is_err": is_err,
+            "attempts": r["attempts"] or 0, "run_ref": r["host_run_ref"] or "",
+            "duration": _fmt_duration(r["created_at"], r["updated_at"]),
+        }
+        runs.append(run_item)
+
+        if is_err:
+            msg = "租约超时滞留未结单" if stale_lease else f"唤醒执行状态：{st}（尝试 {r['attempts'] or 0} 次）"
+            cause = _classify_error_cause(msg, st)
+            errors.append({
+                "at": r["updated_at"] or r["created_at"], "executor_id": pid,
+                "task_id": r["task_id"] or "", "task_title": run_item["task_title"],
+                "cause": cause, "severity": "bad", "summary": msg, "detail": r["host_run_ref"] or "",
+            })
+
+    # Merge explicit auto-run error / non-closing progress notes
+    seen_err_keys: set[tuple[str, str]] = set()
+    for ev in err_ev_rows:
+        try:
+            payload = json.loads(ev.get("after_json") or "{}")
+        except ValueError:
+            payload = {}
+        raw_text = str(payload.get("summary") or payload.get("note") or ev.get("reason") or "")
+        if not raw_text:
+            continue
+        pr = parse_progress(raw_text)
+        verdict = pr.get("text") or raw_text.splitlines()[0][:140]
+        detail = pr.get("detail") or (raw_text if len(raw_text) > 140 else "")
+        # Skip clean successful ends
+        if "没有结单" not in verdict and "异常" not in verdict and "失败" not in verdict and "超时" not in verdict and "权限" not in verdict:
+            continue
+        ek = (ev.get("task_id") or "", (ev.get("occurred_at") or "")[:16])
+        if ek in seen_err_keys:
+            continue
+        seen_err_keys.add(ek)
+        cause = _classify_error_cause(verdict + " " + detail, "failed")
+        errors.append({
+            "at": ev["occurred_at"], "executor_id": ev.get("actor_id") or "agent",
+            "task_id": ev.get("task_id") or "", "task_title": ev.get("task_title") or ev.get("task_id") or "（无关联任务）",
+            "cause": cause, "severity": "bad" if ("失败" in cause or "异常" in cause or "权限" in cause) else "warn",
+            "summary": verdict[:180], "detail": detail[:500],
+        })
+
+    errors.sort(key=lambda x: x["at"] or "", reverse=True)
+    return {
+        "day_keys": day_keys, "day_buckets": day_buckets,
+        "status_counts": status_counts, "kind_counts": kind_counts,
+        "agent_stats": agent_stats, "runs": runs, "errors": errors,
+    }
+
+
+def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter: str = "all", agent_filter: str = ""):
+    days = days if days in (7, 14, 30) else 14
+    status_filter = status_filter if status_filter in ("all", "error", "active", "completed") else "all"
+    agent_filter = (agent_filter or "").strip()
+
+    tz, names = _ctx(owner, database)
     inv = inventory(database, owner)
     with closing(connect(database)) as conn:
         hbs = heartbeats_map(conn, owner.workspace_id, now)
         all_execs = roster(conn, owner.workspace_id)
+        known_pids = {pid for pid, _ in all_execs} | set(hbs.keys())
+        tel = _collect_telemetry(conn, owner.workspace_id, now, tz, days, known_pids)
+
     enrolled_pids = {r["principal_id"] for r in inv}
     legacy_execs = [(pid, name) for pid, name in all_execs if pid not in enrolled_pids]
+    exec_name_map = {pid: _clean_display_name(name) for pid, name in all_execs}
+    for pid, name in names.items():
+        exec_name_map.setdefault(pid, _clean_display_name(name))
 
     total_agents = len(all_execs)
     online_agents = sum(1 for pid, _ in all_execs if (hbs.get(pid) or {}).get("online"))
@@ -85,18 +432,147 @@ def render(database, owner, now, csrf, notice):
     busy_agents = sum(1 for pid, _ in all_execs if (hbs.get(pid) or {}).get("online") and (hbs.get(pid) or {}).get("runner_status") == "busy")
     all_repo_names = {r["name"] for hb in hbs.values() for r in (hb.get("repos") or []) if r.get("name")}
 
-    stats = (
-        "<div class=cmd-grid>"
-        f"<div class=stat-card><div class=k>在线 Agent</div><div class=v>{online_agents} / {total_agents}</div></div>"
-        f"<div class=stat-card><div class=k>自动唤醒就绪</div><div class=v>{wake_agents}</div></div>"
-        f"<div class=stat-card><div class=k>正在执行中</div><div class=v>{busy_agents}</div></div>"
-        f"<div class=stat-card><div class=k>感知 Git 仓库</div><div class=v>{len(all_repo_names)}</div></div>"
-        "</div>"
+    total_runs = len(tel["runs"])
+    ok_runs = tel["status_counts"].get("completed", 0)
+    err_runs = sum(1 for r in tel["runs"] if r["is_err"])
+    finished_runs = ok_runs + err_runs
+    success_pct = int(round(100 * ok_runs / finished_runs)) if finished_runs else (100 if total_runs else 0)
+    rate_str = f"{success_pct}%" if total_runs else "—"
+    rate_sev = "alert" if (finished_runs and success_pct < 75) else ("warn" if (finished_runs and success_pct < 92) else "")
+    err_total = len(tel["errors"])
+
+    # 1. Unified 5-cell KPI bar (.wd-summary matching Today view)
+    summary_cells = [
+        ("在线 Agent", f"{online_agents}/{total_agents}", f"自动唤醒就绪 {wake_agents} · 感知 {len(all_repo_names)} 仓库", ""),
+        ("正在执行", str(busy_agents), "实时忙碌状态", "warn" if busy_agents else ""),
+        (f"近 {days} 天执行", str(total_runs), f"已完成 {ok_runs} 次", ""),
+        ("执行成功率", rate_str, f"成功 {ok_runs} / 终结 {finished_runs}" if finished_runs else "暂无终结记录", rate_sev),
+        ("失败与异常", str(err_total), "失败 / 滞留 / 未结单", "alert" if err_total else ""),
+    ]
+    stats_html = "<div class=wd-summary>" + "".join(
+        f"<div class='wd-stat{(' ' + sev) if sev else ''}'><span class=wd-k>{e(k)}</span>"
+        f"<div class=wd-n>{e(v)}</div><div class=wd-s>{e(s)}</div></div>"
+        for k, v, s, sev in summary_cells
+    ) + "</div>"
+
+    # 2. Unified time-window & filter bar
+    def _dev_url(**over) -> str:
+        params = {
+            "days": str(over.get("days", days)),
+            "status": over.get("status", status_filter),
+            "agent": over.get("agent", agent_filter),
+        }
+        qs = urlencode({k: v for k, v in params.items() if v and not (k == "status" and v == "all")})
+        return url_for(f"/devices?{qs}" if qs else "/devices")
+
+    day_pills = "<div class=pills>" + "".join(
+        f"<a href='{e(_dev_url(days=d))}' class='{'on' if days == d else ''}'>近 {d} 天</a>"
+        for d in (7, 14, 30)
+    ) + "</div>"
+    st_pills = "<div class=pills>" + "".join(
+        f"<a href='{e(_dev_url(status=sk))}' class='{'on' if status_filter == sk else ''}'>{sl}</a>"
+        for sk, sl in (("all", "全部记录"), ("error", "仅异常/失败"), ("active", "进行/延后"), ("completed", "已完成"))
+    ) + "</div>"
+    agent_opts = "".join(
+        f"<option value='{e(pid)}'{' selected' if agent_filter == pid else ''}>{e(_clean_display_name(nm))}</option>"
+        for pid, nm in all_execs
+    )
+    filter_bar = (
+        f"<div class=tl-bar>{day_pills}{st_pills}</div>"
+        f"<form class=filters method=get action='{e(url_for('/devices'))}'>"
+        f"<input type=hidden name=days value='{days}'>"
+        f"<input type=hidden name=status value='{e(status_filter)}'>"
+        f"<label>筛选 Agent <select name=agent><option value=''>全部 Agent</option>{agent_opts}</select></label>"
+        f"<button type=submit>应用</button></form>"
     )
 
-    body = [notice, stats]
+    # 3. Visual Charts Grid (Daily Stacked Bar + Status Donut & Trigger Breakdown)
+    trend_svg = _svg_daily_stacked_bars(tel["day_keys"], tel["day_buckets"])
+    trend_card = (
+        f"<section class=viz-card><div class=viz-head><h2>每日执行趋势</h2>"
+        f"<span class=viz-sub>近 {days} 天 · 按结果堆叠</span></div>"
+        f"{trend_svg}"
+        f"<div class=viz-legend>"
+        f"<span><i style='background:var(--pb-ok)'></i>已完成 ({ok_runs})</span>"
+        f"<span><i style='background:var(--pb-warn)'></i>延后/执行中 ({total_runs - ok_runs - err_runs})</span>"
+        f"<span><i style='background:var(--pb-bad)'></i>失败/滞留 ({err_runs})</span>"
+        f"</div></section>"
+    )
 
-    # Render enrolled multi-device machines first
+    donut_slices = []
+    donut_rows = []
+    for sk in ("completed", "deferred", "leased", "pending", "failed", "unknown"):
+        cnt = tel["status_counts"].get(sk, 0)
+        if cnt <= 0:
+            continue
+        _, lbl, col = _WAKE_STATUS_META.get(sk, ("", sk, "var(--pb-muted)"))
+        donut_slices.append((lbl, cnt, col))
+        pct = int(round(100 * cnt / total_runs)) if total_runs else 0
+        donut_rows.append(
+            f"<div class=viz-stat-row><span class=k><i style='background:{col}'></i>{e(lbl)}</span>"
+            f"<span class=v>{cnt} ({pct}%)</span></div>"
+        )
+    donut_svg = _svg_status_donut(donut_slices, total_runs, rate_str)
+    kind_rows = [
+        (_WAKE_KIND_LABELS.get(k, k), v, "var(--pb-accent)")
+        for k, v in tel["kind_counts"].most_common(5)
+    ]
+    dist_card = (
+        f"<section class=viz-card><div class=viz-head><h2>状态与触发分布</h2>"
+        f"<span class=viz-sub>成功率 {e(rate_str)}</span></div>"
+        f"<div class=viz-donut-wrap>{donut_svg}<div class=viz-donut-meta>"
+        f"{''.join(donut_rows) or '<span class=meta>这段时间暂无唤醒执行记录</span>'}</div></div>"
+        f"<div class=viz-hbar-list><div class=meta style='margin-bottom:2px'>触发来源分布</div>"
+        f"{_hbar_rows(kind_rows)}</div></section>"
+    )
+    charts_html = f"<div class=viz-grid>{trend_card}{dist_card}</div>"
+
+    # 4. Error Diagnostics & Cause Breakdown
+    filtered_errors = [
+        er for er in tel["errors"]
+        if not agent_filter or er["executor_id"] == agent_filter
+    ]
+    cause_counts = Counter(er["cause"] for er in filtered_errors)
+    cause_bars = _hbar_rows([(k, v, "var(--pb-bad)") for k, v in cause_counts.most_common(6)])
+
+    def _err_row(er: dict) -> str:
+        tlink = f"<a href='{e(url_for('/task/' + er['task_id']))}'>{e(er['task_title'])}</a>" if er["task_id"] else e(er["task_title"])
+        ag_lbl = exec_name_map.get(er["executor_id"], er["executor_id"])
+        when = _local(er["at"], tz, "%m-%d %H:%M")
+        cls = "ag-err-item warn" if er["severity"] == "warn" else "ag-err-item"
+        chip_cls = "warn" if er["severity"] == "warn" else "bad"
+        det = (f"<details class=ag-fold style='margin-top:4px'><summary>查看原始详情</summary>"
+               f"<div class=meta style='white-space:pre-wrap;margin-top:4px'>{e(er['detail'])}</div></details>") if er.get("detail") else ""
+        return (
+            f"<div class='{cls}'><div class=ag-err-top>"
+            f"<span class='wd-chip {chip_cls}'>{e(er['cause'])}</span>"
+            f"<span class=wd-chip>{e(ag_lbl)}</span>{tlink}"
+            f"<span class=when>{e(when)}</span></div>"
+            f"<div class=ag-err-msg>{e(er['summary'])}</div>{det}</div>"
+        )
+
+    if filtered_errors:
+        err_top = "".join(_err_row(er) for er in filtered_errors[:5])
+        err_more = (
+            f"<details class=ag-fold style='margin-top:8px'><summary>展开其余 {len(filtered_errors) - 5} 条异常记录</summary>"
+            f"<div class=ag-err-list>{''.join(_err_row(er) for er in filtered_errors[5:30])}</div></details>"
+            if len(filtered_errors) > 5 else ""
+        )
+        err_card = (
+            f"<section class='viz-card ag-sec'><div class=viz-head><h2>报错与异常诊断</h2>"
+            f"<span class=viz-sub>近 {days} 天共 {len(filtered_errors)} 条异常</span></div>"
+            f"{cause_bars}<div class=ag-err-list>{err_top}</div>{err_more}</section>"
+        )
+    else:
+        err_card = (
+            f"<section class='viz-card ag-sec'><div class=viz-head><h2>报错与异常诊断</h2>"
+            f"<span class='wd-chip ok'>近 {days} 天零报错</span></div>"
+            f"<p class=empty style='margin:0'>所选范围内没有失败、超时或租约滞留记录。</p></section>"
+        )
+
+    # 5. Live Agent Fleet & Per-Agent Health Tables (enrolled + legacy)
+    body = [notice, stats_html, filter_bar, charts_html, err_card]
+
     for (label, identifier), group in groupby(inv, lambda row: (row["label"], row["id"])):
         rows = list(group)
         device_repos: list[dict] = []
@@ -104,10 +580,10 @@ def render(database, owner, now, csrf, notice):
             hb = hbs.get(r["principal_id"])
             if hb and hb.get("repos") and not device_repos:
                 device_repos = hb["repos"]
-        body.append(f"<section class=card style='margin-bottom:12px'><h2>{e(label)}</h2><p class=meta>{e(identifier)}</p>")
+        body.append(f"<section class='card ag-sec'><h2>{e(label)}</h2><p class=meta>{e(identifier)}</p>")
         if any(r["active"] for r in rows):
             body.append(f"<p><a download='workbench-device.json' href='{e(url_for('/devices/config'))}?device={e(identifier)}'>下载设备配置</a></p>")
-        body.append("<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>进度卡</th><th>操作</th></tr>")
+        body.append(f"<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>近 {days} 天战绩</th><th>进度卡</th><th>操作</th></tr>")
         for r in rows:
             client = r["client"]
             pid = r["principal_id"]
@@ -126,25 +602,25 @@ def render(database, owner, now, csrf, notice):
                 f"<tr><td><b>{e(NAMES.get(client, client))}</b>{_recent_run_html(hb, tz)}</td>"
                 f"<td>{_hb_badge(hb, now, tz)}</td>"
                 f"<td>{_wake_badge(hb)}</td>"
+                f"<td>{_agent_health_cell(pid, tel['agent_stats'])}</td>"
                 f"<td><a href='{e(url_for('/task/' + r['card_id']))}'>查看进度</a></td>"
                 f"<td><div class=row>{wake_test}{revoke_btn}</div></td></tr>"
             )
         body.append("</table></div>")
         body.append(_repos_html(device_repos))
         if not rows[0]["revoked_at"]:
-            body.append("<details style='margin-top:8px'><summary>停用整台设备</summary>" + _post(csrf, "/devices", "<button class=danger>确认停用这台设备的所有客户端</button>",
+            body.append("<details class=ag-fold style='margin-top:8px'><summary>停用整台设备</summary>" + _post(csrf, "/devices", "<button class=danger>确认停用这台设备的所有客户端</button>",
                         action="device_revoke", device=identifier) + "</details>")
         body.append("</section>")
 
-    # Render legacy single-machine executors (e.g., laptop agy/claude/codex) with heartbeats & wake test
     if legacy_execs:
         legacy_repos: list[dict] = []
         for pid, _ in legacy_execs:
             hb = hbs.get(pid)
             if hb and hb.get("repos") and not legacy_repos:
                 legacy_repos = hb["repos"]
-        body.append("<section class=card style='margin-bottom:12px'><h2>已有单机接入 Agent</h2>")
-        body.append("<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>操作</th></tr>")
+        body.append("<section class='card ag-sec'><h2>已有单机接入 Agent</h2>")
+        body.append(f"<div class=table-scroll><table class=dev-tbl><tr><th>Agent</th><th>在线心跳</th><th>唤醒模式</th><th>近 {days} 天战绩</th><th>操作</th></tr>")
         for pid, name in legacy_execs:
             hb = hbs.get(pid)
             wake_test = _post(csrf, "/devices", "<button class=primary>唤醒自检</button>", action="device_wake_test", executor_id=pid)
@@ -152,6 +628,7 @@ def render(database, owner, now, csrf, notice):
                 f"<tr><td><b>{e(name)}</b> <span class=meta>({e(pid)})</span>{_recent_run_html(hb, tz)}</td>"
                 f"<td>{_hb_badge(hb, now, tz)}</td>"
                 f"<td>{_wake_badge(hb)}</td>"
+                f"<td>{_agent_health_cell(pid, tel['agent_stats'])}</td>"
                 f"<td>{wake_test}</td></tr>"
             )
         body.append("</table></div>")
@@ -162,15 +639,76 @@ def render(database, owner, now, csrf, notice):
                         + e("、".join(old_names)) + " 加上设备标签，原进度卡会保留。</p>")
         body.append("</section>")
 
+    # 6. Filterable Execution History Table (top 10 open, remainder folded)
+    def _matches_run(r: dict) -> bool:
+        if agent_filter and r["executor_id"] != agent_filter:
+            return False
+        if status_filter == "error":
+            return bool(r["is_err"])
+        if status_filter == "active":
+            return r["status"] in ("leased", "pending", "deferred") and not r["is_err"]
+        if status_filter == "completed":
+            return r["status"] == "completed"
+        return True
+
+    f_runs = [r for r in tel["runs"] if _matches_run(r)]
+
+    def _run_tr(r: dict) -> str:
+        st_cls, st_lbl, _ = _WAKE_STATUS_META.get(r["status"], ("", r["status"], "var(--pb-muted)"))
+        if r["stale_lease"]:
+            st_cls, st_lbl = "bad", "租约滞留"
+        ag_lbl = exec_name_map.get(r["executor_id"], r["executor_id"])
+        k_lbl = _WAKE_KIND_LABELS.get(r["kind"], r["kind"])
+        tlink = f"<a href='{e(url_for('/task/' + r['task_id']))}'>{e(r['task_title'][:44])}</a>" if r["task_id"] else e(r["task_title"])
+        when = _local(r["at"], tz, "%m-%d %H:%M")
+        att = f"{r['attempts']} 次" if r["attempts"] else "—"
+        return (
+            f"<tr><td class=num>{e(when)}</td>"
+            f"<td>{e(ag_lbl)}</td>"
+            f"<td>{e(k_lbl)}</td>"
+            f"<td>{tlink}</td>"
+            f"<td><span class='wd-chip {st_cls}'>{e(st_lbl)}</span></td>"
+            f"<td class=num>{e(att)}</td>"
+            f"<td class=num>{e(r['duration'])}</td></tr>"
+        )
+
+    def _runs_tbl(rows_list: list[dict]) -> str:
+        return (
+            "<div class=table-scroll><table class=dev-tbl>"
+            "<tr><th>时间</th><th>Agent</th><th>触发源</th><th>关联任务</th><th>状态</th><th class=num>重试</th><th class=num>耗时</th></tr>"
+            + "".join(_run_tr(r) for r in rows_list) + "</table></div>"
+        )
+
+    if f_runs:
+        top_runs_html = _runs_tbl(f_runs[:10])
+        more_runs_html = (
+            f"<details class=ag-fold style='margin-top:8px'><summary>展开其余 {len(f_runs) - 10} 条执行历史</summary>"
+            f"{_runs_tbl(f_runs[10:60])}</details>"
+            if len(f_runs) > 10 else ""
+        )
+    else:
+        top_runs_html = "<p class=empty>当前筛选条件下没有执行记录</p>"
+        more_runs_html = ""
+    body.append(
+        f"<section class='viz-card ag-sec'><div class=viz-head><h2>执行历史明细</h2>"
+        f"<span class=viz-sub>匹配 {len(f_runs)} 条</span></div>"
+        f"{top_runs_html}{more_runs_html}</section>"
+    )
+
+    # 7. Device Enrollment Drawer (always preserves DOM bindings)
     fields = """<div class=device-form><label>注册申请 JSON<textarea id=device-request name=request required rows=4></textarea></label>
     <label>设备显示名<input name=label maxlength=64 placeholder="沿用申请中的名称"></label>
     <div id=device-clients></div><input type=hidden name=choose id=device-choose value="">
     <details><summary>迁移已有单机配置</summary><label><input type=checkbox name=adopt value=yes>
     沿用指纹相同的旧执行人和进度卡</label></details><button class=primary>注册所选客户端</button></div>"""
     form = _post(csrf, "/devices", fields, action="device_register")
-    body.append(f"<section class=card><h2>注册新设备</h2><p><a download href='{e(url_for('/devices/client.zip'))}'>下载设备接入工具 (含 Wake Runner)</a>。"
-                "在目标设备解压，运行 <code>python device.py prepare --name 笔记本 --agents codex agy</code>。"
-                "将生成的申请粘贴到下方，注册后下载该设备的配置。</p>" + form + "</section>")
+    enroll_open = " open" if not inv else ""
+    body.append(
+        f"<section class=card><details class=ag-fold{enroll_open}><summary><b style='font-size:15px;color:var(--pb-ink)'>注册新设备 / 下载接入工具</b></summary>"
+        f"<p style='margin-top:8px'><a download href='{e(url_for('/devices/client.zip'))}'>下载设备接入工具 (含 Wake Runner)</a>。"
+        "在目标设备解压，运行 <code>python device.py prepare --name 笔记本 --agents codex agy</code>。"
+        "将生成的申请粘贴到下方，注册后下载该设备的配置。</p>" + form + "</details></section>"
+    )
 
     body.append("""<script>
     const field=document.getElementById('device-request'), clients=document.getElementById('device-clients'),
@@ -192,7 +730,8 @@ def render(database, owner, now, csrf, notice):
         ("在线 Agent", f"{online_agents}/{total_agents}", ""),
         ("自动唤醒", wake_agents, ""),
         ("执行中", busy_agents, "warn" if busy_agents else ""),
-        ("感知仓库", len(all_repo_names), ""),
+        ("成功率", rate_str, "alert" if rate_sev == "alert" else ""),
+        ("异常数", err_total, "alert" if err_total else ""),
     ])
     return _sheet_page("Agent 指挥中心", "devices", "".join(body), now, tz,
-                       dek="多机在线心跳 · 仓库感知 · 唤醒自检与设备注册", owner=True, spine_extra=totals)
+                       dek="实时心跳 · 执行趋势可视化 · 报错归因诊断与设备管理", owner=True, spine_extra=totals)
