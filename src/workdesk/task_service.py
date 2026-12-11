@@ -1496,6 +1496,148 @@ class _Batch:
                     "audit_event_id": audit_id}
         return {"task_id": task["id"], "merged_count": 0, "event_ids": []}
 
+    def op_merge_tasks(self, op: dict, evidence: str) -> dict:
+        """Merge a duplicate/overlapping source task into a target task atomically.
+        Carries over source context into target's progress history, relocates open child
+        records (deliverables, commitments, scheduled reminders, open dependencies without
+        self-loops, active watches, pending approvals/human actions, checkpoints, message links),
+        revokes active agent dispatch on source, and cancels source with a clear pointer."""
+        self.owner_only("merge tasks", op)
+        self.strong(op, evidence, "merging tasks")
+        source = self.task(op)
+        target_id = self.ref(op.get("target_task_id"))
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise InvalidOperation("target_task_id is required", field="target_task_id")
+        target = self.s._visible_task(self.c, self.actor, self.role, target_id)
+        if source["id"] == target["id"]:
+            raise InvalidOperation("cannot merge a task into itself", field="target_task_id")
+        if source["state"] == "CANCELLED":
+            raise InvalidOperation("source task is already cancelled", field="task_id")
+        if target["state"] == "CANCELLED":
+            raise InvalidOperation("cannot merge into a cancelled task", field="target_task_id")
+        if target["id"] not in self.touched:
+            self.touched[target["id"]] = target["version"]
+
+        reason = _text(op.get("reason"), "reason") or f"合并至任务：{target['title']}"
+        moved: dict[str, int] = {}
+
+        # Move deliverables, commitments, checkpoints
+        moved["deliverables"] = self.c.execute(
+            "UPDATE deliverables SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
+            (target["id"], self.now, self.ws, source["id"])).rowcount
+        moved["commitments"] = self.c.execute(
+            "UPDATE commitments SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
+            (target["id"], self.now, self.ws, source["id"])).rowcount
+        moved["checkpoints"] = self.c.execute(
+            "UPDATE work_checkpoints SET task_id=? WHERE workspace_id=? AND task_id=?",
+            (target["id"], self.ws, source["id"])).rowcount
+
+        # Move still-live operational records (leave historical sent/closed rows on source)
+        moved["reminders"] = self.c.execute(
+            """UPDATE reminders SET task_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='scheduled'""",
+            (target["id"], self.now, self.ws, source["id"])).rowcount
+        moved["watches"] = self.c.execute(
+            """UPDATE external_watches SET task_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='watching'""",
+            (target["id"], self.now, self.ws, source["id"])).rowcount
+        moved["human_actions"] = self.c.execute(
+            """UPDATE human_action_requests SET task_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status IN ('pending','in_progress')""",
+            (target["id"], self.now, self.ws, source["id"])).rowcount
+        moved["approvals"] = self.c.execute(
+            """UPDATE approval_requests SET task_id=?
+               WHERE workspace_id=? AND task_id=? AND status='pending'""",
+            (target["id"], self.ws, source["id"])).rowcount
+
+        # Dependencies: cancel direct source<->target links to prevent self-loops, move remaining open ones
+        self.c.execute(
+            """UPDATE dependencies SET status='cancelled', resolved_at=?
+               WHERE workspace_id=? AND status='open'
+                 AND ((task_id=? AND related_task_id=?) OR (task_id=? AND related_task_id=?))""",
+            (self.now, self.ws, source["id"], target["id"], target["id"], source["id"]))
+        dep_out = self.c.execute(
+            """UPDATE dependencies SET task_id=?
+               WHERE workspace_id=? AND task_id=? AND status='open'""",
+            (target["id"], self.ws, source["id"])).rowcount
+        dep_in = self.c.execute(
+            """UPDATE dependencies SET related_task_id=?
+               WHERE workspace_id=? AND related_task_id=? AND status='open'""",
+            (target["id"], self.ws, source["id"])).rowcount
+        moved["dependencies"] = dep_out + dep_in
+
+        # Copy message links without hitting PRIMARY KEY collisions
+        msg_rows = self.c.execute(
+            "SELECT inbox_id, relation FROM message_links WHERE workspace_id=? AND task_id=?",
+            (self.ws, source["id"])).fetchall()
+        moved_links = 0
+        for mr in msg_rows:
+            moved_links += self.c.execute(
+                """INSERT OR IGNORE INTO message_links(workspace_id,inbox_id,task_id,relation)
+                   VALUES(?,?,?,?)""",
+                (self.ws, mr["inbox_id"], target["id"], mr["relation"])).rowcount
+        moved["message_links"] = moved_links
+
+        # Stop any active focus / dispatch / delegation on the source task
+        self.c.execute("DELETE FROM task_focus WHERE workspace_id=? AND task_id=?", (self.ws, source["id"]))
+        self._supersede_dispatch(source["id"])
+        self.c.execute(
+            """UPDATE task_responsibilities SET status='revoked', updated_by_principal_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status IN ('active','paused')""",
+            (self.actor.principal_id, self.now, self.ws, source["id"]))
+
+        # Append a clean structured merge note to target's summary + progress event
+        note_lines = [f"【合并自任务】{source['title']}（{source['id']}，原状态 {source['state']}）"]
+        if (source["goal"] or "").strip():
+            note_lines.append(f"原目标：{(source['goal'] or '').strip()}")
+        if (source["next_action"] or "").strip():
+            note_lines.append(f"原下一步：{(source['next_action'] or '').strip()}")
+        if (source["done_summary"] or "").strip():
+            note_lines.append(f"原进展摘要：\n{(source['done_summary'] or '').strip()}")
+        if reason:
+            note_lines.append(f"合并说明：{reason}")
+        moved_summary = "、".join(f"{k}:{v}" for k, v in moved.items() if v)
+        if moved_summary:
+            note_lines.append(f"已迁移关联记录：{moved_summary}")
+        merge_note = "\n".join(note_lines)
+
+        prev_target = (target["done_summary"] or "").strip()
+        combined_target = (prev_target + "\n\n" + merge_note).strip() if prev_target else merge_note
+        if len(combined_target) > MAX_TEXT:
+            combined_target = combined_target[-MAX_TEXT:]
+        self.c.execute(
+            "UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
+            (combined_target, self.ws, target["id"]))
+        target_evt = self.event(
+            target["id"], "progress", dict(op, reason=reason), evidence,
+            before={"done_summary": prev_target[-400:]},
+            after={"progress": merge_note, "done_summary": combined_target,
+                   "merged_from_task_id": source["id"], "moved": moved})
+
+        # Cancel source task with a pointer to the target task
+        src_note = f"已合并至任务「{target['title']}」（{target['id']}）：{reason}"
+        prev_src = (source["done_summary"] or "").strip()
+        combined_src = (prev_src + "\n\n" + src_note).strip() if prev_src else src_note
+        if len(combined_src) > MAX_TEXT:
+            combined_src = combined_src[-MAX_TEXT:]
+        self.c.execute(
+            "UPDATE tasks SET state='CANCELLED', completed_at=?, done_summary=? WHERE workspace_id=? AND id=?",
+            (self.now, combined_src, self.ws, source["id"]))
+        source_evt = self.event(
+            source["id"], "state_changed", dict(op, reason=reason), evidence,
+            before={"state": source["state"]},
+            after={"state": "CANCELLED", "merged_into_task_id": target["id"], "moved": moved})
+
+        return {
+            "task_id": source["id"],
+            "source_task_id": source["id"],
+            "target_task_id": target["id"],
+            "source_state": "CANCELLED",
+            "moved": moved,
+            "target_event_id": target_evt,
+            "source_event_id": source_evt,
+        }
+
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:
         from .executors import assignment
         if self.actor.source != "executor":
