@@ -513,12 +513,32 @@ def _sheet_page(title: str, active: str, body: str, now: str, tz: ZoneInfo, *,
             f"<div class=wd-mast-sub>{e(local_sub)}</div></div>"
             f"</header>")
     cols_cls = "wd-cols has-sel" if has_sel else "wd-cols"
+    mob_nav = ""
+    if not requester:
+        mob_items = (("work", "/", "✦", "今日"), ("calendar", "/calendar", "▦", "日历"),
+                     ("projects", "/projects", "▤", "项目"), ("schedules", "/schedules", "↻", "周期"))
+        mob_links = "".join(
+            f"<a href='{e(url_for(href))}'{' aria-current=page' if key == active else ''}>"
+            f"<span class=mi>{ico}</span><span>{lbl}</span></a>"
+            for key, href, ico, lbl in mob_items
+        )
+        mob_nav = f"<nav class=wb-mob-nav aria-label=移动端导航>{mob_links}</nav>"
+    pwa_head = (
+        f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+        f"<meta name=theme-color content='#F8F7F3'>"
+        f"<meta name=mobile-web-app-capable content='yes'>"
+        f"<meta name=apple-mobile-web-app-capable content='yes'>"
+        f"<meta name=apple-mobile-web-app-title content='WorkBench'>"
+        f"<link rel=manifest href='{e(url_for('/manifest.webmanifest'))}'>"
+        f"<link rel=icon type='image/svg+xml' href='{e(url_for('/icon.svg'))}'>"
+        f"<link rel=apple-touch-icon href='{e(url_for('/icon-192.png'))}'>"
+    )
     return (f"<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{e(title)}</title>"
+            f"{pwa_head}<title>{e(title)}</title>"
             f"<style>{PB_CSS}{CSS}{FORM_CSS if (owner or requester) else ''}</style></head><body>{bar}"
             f"<div class=wd-sheet><div class='{cols_cls}'>{spine}"
             f"<main class=wd-flow>{mast}{body}</main>"
-            f"</div></div></body></html>")
+            f"</div></div>{mob_nav}</body></html>")
 
 
 def _pills(base: str, current: str, options, extra: dict) -> str:
@@ -798,6 +818,19 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         f"<div class='wd-stat{(' ' + sev) if sev else ''}'><span class=wd-k>{e(k)}</span>"
         f"<div class=wd-n>{n}</div><div class=wd-s>{e(s)}</div></div>"
         for k, n, s, sev in summary_cells) + "</div>"
+    mob_quick = ""
+    if owner_csrf:
+        import uuid as _uuid
+        mob_quick = (
+            f"<form method=post action='{e(url_for('/owner/ops'))}' class=mob-quick-add>"
+            f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+            f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+            f"<input type=hidden name=back value='{e(back)}'>"
+            f"<input type=hidden name=action value=create>"
+            f"<input type=hidden name=state value=READY>"
+            f"<input type=text name=title placeholder='快速记一条待办…' required maxlength=200>"
+            f"<button type=submit>记下</button></form>"
+        )
 
     def _row(cls: str, title_html: str, meta_html: str = "", action_html: str = "", detail_html: str = "") -> str:
         r = f"<div class=wd-r>{action_html}</div>" if action_html else ""
@@ -1033,7 +1066,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                     f"<span class='wd-n{' zero' if not recent_n else ''}'>{recent_n:02d}</span>"
                     f"<h3>最近三天的变化</h3></div>{changes_body}</section>")
 
-    return f"{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}"
+    return f"{mob_quick}{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}"
 
 
 # The xiyue-* prefixes are fixed source ids written by the household assistant's gateway; the label uses
