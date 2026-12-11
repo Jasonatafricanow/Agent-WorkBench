@@ -935,7 +935,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         page = render_calendar(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "month"),
                                                month=q.get("month"), selected_day=q.get("day"))
                     elif route == "/timeline":
-                        page = render_timeline(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"))
+                        page = render_timeline(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"),
+                                               view_mode=q.get("view", "feed"))
                     elif route.startswith("/task/"):
                         page = render_requester_dashboard(app.tasks, req_actor, app.db, now,
                                                           selected=route[len("/task/"):], csrf=req_csrf, notice=notice(q))
@@ -1021,7 +1022,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                            notice=notice(q) if owner else "", **narrow)
                 elif route == "/timeline":
                     page = render_timeline(app.tasks, actor, app.db, now, range_kind=q.get("range", "week"),
-                                           owner=owner, kind=q.get("kind"), **narrow)
+                                           owner=owner, kind=q.get("kind"), view_mode=q.get("view", "feed"), **narrow)
                 elif route == "/projects":
                     page = render_projects(app.tasks, actor, app.db, now, owner=owner,
                                            owner_csrf=csrf, notice=notice(q) if owner else "",

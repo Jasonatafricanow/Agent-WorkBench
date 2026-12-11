@@ -166,6 +166,29 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .pane section.owner h2{font-size:13px;color:var(--muted)}
 .pane details.edit summary{cursor:pointer;font-size:13px;color:var(--muted);margin:10px 0 4px}
 .pane section.owner{margin-top:22px;border-top:1px solid var(--line);border-radius:0;border-left:0;border-right:0;border-bottom:0;padding:16px 0 0}
+.tl-day-head{display:flex;align-items:baseline;gap:10px;padding:12px 0 6px;margin-top:8px;border-bottom:1px solid var(--pb-line)}
+.tl-day-head:first-child{margin-top:0}
+.tl-day-head .tl-date{font:600 15px/1.2 var(--pb-num);color:var(--pb-ink)}
+.tl-day-head .tl-dow{font-size:12px;color:var(--pb-muted)}
+.tl-day-head .tl-cnt{margin-left:auto;font:11px/1 var(--pb-mono);color:var(--pb-muted)}
+.tl-feed{display:flex;flex-direction:column;gap:6px;margin:8px 0 12px}
+.tl-item{display:grid;grid-template-columns:46px minmax(0,1fr);gap:10px;align-items:start;
+  padding:9px 12px 9px 14px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r);position:relative}
+.tl-item:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-line-strong);border-radius:var(--pb-r) 0 0 var(--pb-r)}
+.tl-item.ok:before{background:var(--pb-ok)}
+.tl-item.do:before{background:var(--pb-accent)}
+.tl-item.warn:before{background:var(--pb-warn)}
+.tl-item.bad:before{background:var(--pb-mark)}
+.tl-time{font:500 11.5px/1.5 var(--pb-mono);color:var(--pb-muted);font-variant-numeric:tabular-nums}
+.tl-main{min-width:0}
+.tl-head{font-size:13.5px;line-height:1.4;color:var(--pb-ink);font-weight:500;overflow-wrap:anywhere}
+.tl-head a{color:inherit;text-decoration:none}
+.tl-head a:hover{color:var(--pb-accent)}
+.tl-note{font-size:12.5px;color:var(--pb-ink-2);margin-top:3px;line-height:1.45;overflow-wrap:anywhere}
+.tl-sub{font:11.5px/1.4 var(--pb-mono);color:var(--pb-muted);margin-top:3px}
+.tl-noise{margin:2px 0 10px}
+.tl-noise summary{cursor:pointer;font-size:12px;color:var(--pb-muted);padding:4px 2px}
+.tl-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
 .cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center}
 .cal-cell{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:8px;min-height:92px;font-size:12px;transition:border-color .12s}
@@ -1681,25 +1704,191 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
 
 
 # ------------------------------------------------------------------------------- Timeline
+_TL_NOISE_KINDS = frozenset({"focus_set", "focus_cleared", "patched", "event_redacted", "event_revised"})
+
+
+def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: str | None, today: date) -> str:
+    """Clean chronological day-by-day timeline feed: newest day -> newest HH:MM, merging same-minute
+    same-task bursts (e.g. append_progress + transition DONE) and folding noisy micro-edits."""
+    if not items:
+        return '<p class=wd-empty>这段时间没有记录</p>'
+    short_names = _story_names(names, owner_id)
+
+    def _classify(it: dict) -> tuple[str, str, str, bool]:
+        """Return (stripe_cls, badge_label, summary_line, is_noise)."""
+        if it.get("type") == "agent_run":
+            st = it.get("status") or ""
+            lbl = RUN_KIND_LABELS.get(it.get("kind") or "", "自动执行")
+            st_zh = RUN_STATUS_LABELS.get(st, st)
+            cls = "ok" if st == "completed" else ("bad" if st == "failed" else "warn")
+            # Completed background runs are noisy unless failed/unknown
+            return cls, lbl, st_zh, (st == "completed")
+
+        kind = it.get("kind") or ""
+        if kind in _TL_NOISE_KINDS:
+            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "").strip(), True
+
+        if kind == "state_changed":
+            to_st = it.get("to_state") or ""
+            zh = STATE_LABELS.get(to_st, to_st or "状态")
+            cls = "ok" if to_st == "DONE" else ("bad" if to_st == "BLOCKED" else ("warn" if to_st == "WAITING" else "do"))
+            return cls, zh, (it.get("reason") or "").strip(), False
+        if kind == "created":
+            return "do", "新建", (it.get("reason") or "").strip(), False
+        if kind == "progress":
+            handin = it.get("handin") or {}
+            if handin:
+                summary = handin.get("done") or handin.get("did") or ""
+                return "do", "交单汇报", summary[:180], False
+            pr = it.get("progress")
+            if isinstance(pr, dict) and pr.get("kind") == "session_report":
+                facts = dict((a, v) for a, v in (pr.get("facts") or []))
+                bits = []
+                if pr.get("topic"):
+                    bits.append(pr["topic"][:60])
+                if facts.get("完成步骤"):
+                    bits.append("完成：" + "；".join(facts["完成步骤"][-2:])[:80])
+                elif facts.get("当前焦点"):
+                    bits.append(facts["当前焦点"][-1][:80])
+                elif facts.get("已修改"):
+                    bits.append(f"修改 {len(facts['已修改'])} 个文件")
+                return "do", "开发进度", " · ".join(bits) or (it.get("summary") or "")[:140], True
+            summary = (pr.get("text") if isinstance(pr, dict) else "") or it.get("summary") or it.get("reason") or ""
+            return "do", "进展", summary.strip()[:200], False
+        if kind in ("responsibility_changed", "handoff"):
+            who_to = short_names.get(it.get("to_actor"), _clean_display_name(names.get(it.get("to_actor"), it.get("to_actor") or "")))
+            note = f"派给 {who_to}" + (f" · {it['reason']}" if it.get("reason") else "")
+            return "warn", "派单/交接", note.strip(), False
+        if kind.startswith("deliverable_"):
+            lbl = KIND_LABELS.get(kind, "交付")
+            cls = "ok" if kind == "deliverable_accepted" else ("bad" if kind == "deliverable_rejected" else "do")
+            note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
+            return cls, lbl, note[:160], False
+        if kind in ("dependency_added", "dependency_resolved"):
+            cls = "ok" if kind == "dependency_resolved" else "warn"
+            note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
+            return cls, KIND_LABELS.get(kind, kind), note[:160], False
+        if kind in ("approval_requested", "approval_decided", "human_action_requested", "human_action_responded"):
+            return "warn", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:160], False
+        if kind in ("reminder_set", "reminder_cancelled"):
+            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:140], True
+        return "", KIND_LABELS.get(kind, kind), (it.get("reason") or it.get("summary") or "")[:160], False
+
+    # Group by local_date preserving newest-first order
+    by_day: dict[str, list[dict]] = {}
+    for it in items:
+        dkey = it.get("local_date") or _local(it.get("at"), tz, "%Y-%m-%d")
+        by_day.setdefault(dkey, []).append(it)
+
+    chunks: list[str] = []
+    for dkey in sorted(by_day.keys(), reverse=True):
+        day_items = by_day[dkey]
+        try:
+            d_obj = date.fromisoformat(dkey)
+            dow = "周" + "一二三四五六日"[d_obj.weekday()]
+            rel = " · 今天" if d_obj == today else (" · 昨天" if d_obj == today - timedelta(days=1) else "")
+        except ValueError:
+            dow, rel = "", ""
+
+        # Merge same-minute same-task main entries (e.g. progress + DONE transition in one batch)
+        main_entries: list[dict] = []
+        noise_entries: list[dict] = []
+        seen_burst: dict[tuple[str, str], dict] = {}
+        for it in day_items:
+            cls, badge, note, is_noise = _classify(it)
+            hhmm = _local(it.get("at"), tz, "%H:%M")
+            actor_raw = it.get("actor_id") or "agent-run"
+            actor = short_names.get(actor_raw) or _clean_display_name(names.get(actor_raw, SYSTEM_NAMES.get(actor_raw, actor_raw)))
+            entry = {
+                "hhmm": hhmm, "task_id": it.get("task_id") or "", "title": it.get("title") or "",
+                "cls": cls, "badge": badge, "note": note, "actor": actor,
+            }
+            if is_noise:
+                noise_entries.append(entry)
+                continue
+            bkey = (hhmm, entry["task_id"])
+            prev = seen_burst.get(bkey)
+            if prev is not None and entry["task_id"]:
+                # Prefer state-change / completion badge over generic progress badge, keep both notes
+                if entry["badge"] in ("完成", "取消", "阻塞", "进行中", "待开工") and prev["badge"] in ("进展", "新建"):
+                    prev["badge"] = entry["badge"]
+                    prev["cls"] = entry["cls"]
+                if entry["note"] and entry["note"] not in prev["note"]:
+                    prev["note"] = (prev["note"] + " · " + entry["note"]).strip(" ·")[:240]
+            else:
+                seen_burst[bkey] = entry
+                main_entries.append(entry)
+
+        def _render_entry(en: dict) -> str:
+            tlink = f"<a href='{e(url_for('/task/' + en['task_id']))}'>{e(en['title'])}</a>" if en["task_id"] else e(en["title"])
+            chip_cls = f" {en['cls']}" if en["cls"] else ""
+            note_html = f"<div class=tl-note>{e(en['note'])}</div>" if en["note"] else ""
+            return (
+                f"<div class='tl-item{chip_cls}'>"
+                f"<div class=tl-time>{e(en['hhmm'])}</div>"
+                f"<div class=tl-main>"
+                f"<div class=tl-head><span class='wd-chip{chip_cls}'>{e(en['badge'])}</span>{tlink}</div>"
+                f"{note_html}"
+                f"<div class=tl-sub>{e(en['actor'])}</div>"
+                f"</div></div>"
+            )
+
+        main_html = "".join(_render_entry(x) for x in main_entries)
+        noise_html = ""
+        if noise_entries:
+            n_rows = "".join(_render_entry(x) for x in noise_entries[:30])
+            noise_html = (
+                f"<details class=tl-noise>"
+                f"<summary>后台心跳与微调记录（{len(noise_entries)} 条，已折叠）</summary>"
+                f"<div class=tl-feed>{n_rows}</div></details>"
+            )
+        if not main_entries and not noise_entries:
+            continue
+        day_body = f"<div class=tl-feed>{main_html}</div>" if main_html else ""
+        chunks.append(
+            f"<div class=tl-day-head>"
+            f"<span class=tl-date>{e(dkey)}</span><span class=tl-dow>{e(dow + rel)}</span>"
+            f"<span class=tl-cnt>{len(main_entries)} 条动态</span></div>"
+            f"{day_body}{noise_html}"
+        )
+    return "".join(chunks) or '<p class=wd-empty>这段时间没有记录</p>'
+
+
 def render_timeline(tasks, actor, database: str, now: str, *, range_kind: str = "week",
                     project: str | None = None, requester: str | None = None,
-                    kind: str | None = None, owner: bool = False) -> str:
+                    kind: str | None = None, view_mode: str = "feed", owner: bool = False) -> str:
     tz, names = _ctx(actor, database)
     range_kind = range_kind if range_kind in ("today", "week", "month") else "week"
+    view_mode = view_mode if view_mode in ("feed", "tasks") else "feed"
     kind_group = kind if kind in {k for k, _ in TIMELINE_KIND_FILTERS if k} else None
     first, after = range_window(range_kind, now, tz)
     tl = views.timeline(database, actor=actor, start=_utc(first, tz), end=_utc(after, tz),
                         project_id=project, requester_id=requester, kind_group=kind_group)
-    sections = "".join(_line_card(dict(line, owner_id=actor.principal_id), tz, names) for line in tl["lines"])
+    today = _today(now, tz)
     head = _pills("/timeline", range_kind, (("today", "今天"), ("week", "本周"), ("month", "本月")),
-                  {"project": project, "requester": requester, "kind": kind_group or ""})
+                  {"project": project, "requester": requester, "kind": kind_group or "", "view": view_mode})
+    mode_q = {k: v for k, v in (("range", range_kind), ("project", project or ""),
+                                ("requester", requester or ""), ("kind", kind_group or "")) if v}
+    mode_links = []
+    for mv, ml in (("feed", "按时间流"), ("tasks", "按任务串线")):
+        href = url_for("/timeline?" + urlencode({**mode_q, "view": mv}))
+        mode_links.append(f"<a href='{e(href)}' class='{'on' if view_mode == mv else ''}'>{ml}</a>")
+    mode_bar = f"<div class=pills>{''.join(mode_links)}</div>"
+    top_bar = f"<div class=tl-bar>{head}{mode_bar}</div>"
     form = _filters("/timeline", actor, database,
                     {"project": project, "requester": requester, "kind": kind_group or ""},
-                    {"range": range_kind}, kind_options=TIMELINE_KIND_FILTERS)
-    body = head + form + (f"<div class=lines>{sections}</div>" if sections else '<p class=wd-empty>这段时间没有记录</p>')
+                    {"range": range_kind, "view": view_mode}, kind_options=TIMELINE_KIND_FILTERS)
+    if view_mode == "tasks":
+        sections = "".join(_line_card(dict(line, owner_id=actor.principal_id), tz, names) for line in tl["lines"])
+        content = f"<div class=lines>{sections}</div>" if sections else '<p class=wd-empty>这段时间没有记录</p>'
+        dek = "按任务归档回顾每件事的来龙去脉"
+    else:
+        content = _timeline_feed_html(tl["items"], tz, names, actor.principal_id, today)
+        dek = "按日期与时间先后展示关键动态，自动合并同批操作并折叠后台微调"
+    body = top_bar + form + content
     is_req = actor.role == "requester"
-    totals = _spine_totals([("涉及任务", len(tl["lines"]), ""), ("时段", {"today": "今天", "week": "本周", "month": "本月"}[range_kind], "")])
-    return _sheet_page("时间线", "timeline", body, now, tz, dek="一个任务一条线",
+    totals = _spine_totals([("动态数", len(tl["items"]), ""), ("涉及任务", len(tl["lines"]), "")])
+    return _sheet_page("时间线", "timeline", body, now, tz, dek=dek,
                        owner=owner, requester=is_req, spine_extra=totals)
 
 
