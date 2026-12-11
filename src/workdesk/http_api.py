@@ -581,6 +581,229 @@ class WorkbenchApp:
         self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{form.get('nonce', '')}", operations=ops)
         return message
 
+    def check_owner_api(self, auth: str | None) -> bool:
+        """Accept either Bearer <owner_token> or Basic owner auth for mobile/widget JSON endpoints."""
+        if not self.owner_token or not self.owner_actor or not auth:
+            return False
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), self.owner_token):
+            return True
+        return self.check_dashboard(auth) == "owner"
+
+    def mobile_today(self) -> dict[str, Any]:
+        """Compact JSON snapshot for Android app & Home Screen Widget (NOW, Next, Deferred, counts)."""
+        from contextlib import closing
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        from .insights import doing_stagnation
+        from .storage import connect
+        now = self.clock()
+        ov = self.tasks.overview(actor=self.owner_actor, limit=100)
+        ws = self.owner_actor.workspace_id
+        with closing(connect(self.db)) as conn:
+            tz_row = conn.execute("SELECT timezone FROM workspaces WHERE id=?", (ws,)).fetchone()
+            tz_name = tz_row["timezone"] if tz_row else "Asia/Shanghai"
+        stale = doing_stagnation(self.db, actor=self.owner_actor, now=now)
+        tz = ZoneInfo(tz_name)
+
+        def _fmt_due(t: dict | None) -> str:
+            if not t:
+                return ""
+            if t.get("official_due_local"):
+                return str(t["official_due_local"])
+            raw = t.get("official_due_at") or t.get("soft_due_at") or t.get("planned_start_at")
+            if not raw:
+                return ""
+            ts = raw[:-1] + "+00:00" if str(raw).endswith("Z") else str(raw)
+            try:
+                return datetime.fromisoformat(ts).astimezone(tz).strftime("%m-%d %H:%M")
+            except ValueError:
+                return str(raw)[:16]
+
+        def _card(t: dict | None) -> dict | None:
+            if not t:
+                return None
+            last_lines = (t.get("done_summary") or "").strip().splitlines()
+            return {
+                "id": t["id"],
+                "title": t["title"],
+                "state": t["state"],
+                "priority": int(t.get("priority", 2)),
+                "version": int(t.get("version", 1)),
+                "slot": t.get("slot") or "",
+                "due_label": _fmt_due(t),
+                "has_soft_due": bool(t.get("soft_due_at")),
+                "has_official_due": bool(t.get("official_due_at")),
+                "next_action": (t.get("next_action") or "").strip()[:200],
+                "last_note": last_lines[-1][:160] if last_lines else "",
+            }
+
+        def _is_deferred(t: dict) -> bool:
+            has_due = bool(t.get("official_due_at") or t.get("soft_due_at"))
+            if int(t.get("priority", 2)) >= 4 and not has_due:
+                return True
+            if t.get("planned_start_at") and t["planned_start_at"] > now and not has_due:
+                return True
+            return False
+
+        raw_next = ov.get("next_for_owner") or []
+        active_next = sorted(
+            [t for t in raw_next if not _is_deferred(t)],
+            key=lambda t: (int(t.get("priority", 2)), t.get("soft_due_at") or "~"),
+        )
+        deferred_next = [t for t in raw_next if _is_deferred(t)]
+        focus = ov.get("focus") or {}
+        return {
+            "ok": True,
+            "now": now,
+            "timezone": tz_name,
+            "now_slot": _card(focus.get("NOW")),
+            "next_slots": {"NEXT1": _card(focus.get("NEXT1")), "NEXT2": _card(focus.get("NEXT2"))},
+            "counts": {
+                "doing": len(ov.get("doing") or []),
+                "needs_me": len(ov.get("my_approvals") or []) + len(ov.get("my_human_actions") or []),
+                "stale": len(stale),
+                "due_this_week": len(ov.get("due_this_week") or []),
+                "active_next": len(active_next),
+                "deferred": len(deferred_next),
+            },
+            "next_items": [_card(t) for t in active_next[:20]],
+            "deferred_items": [_card(t) for t in deferred_next[:20]],
+        }
+
+    def mobile_quick_add(self, body: dict) -> dict[str, Any]:
+        import uuid as _uuid
+        title = str(body.get("title") or "").strip()
+        if not title:
+            raise InvalidOperation("title is required", field="title")
+        state = str(body.get("state") or "READY").strip().upper()
+        if state not in ("INBOX", "READY", "DOING"):
+            state = "READY"
+        priority = int(body.get("priority", 2))
+        priority = max(0, min(4, priority))
+        focus_now = bool(body.get("focus_now"))
+        key = str(body.get("idempotency_key") or f"mobile-add:{_uuid.uuid4().hex[:16]}")
+        base = {"evidence_type": "explicit_user", "source_ref": f"owner-mobile:{key}"}
+        ops: list[dict[str, Any]] = [{
+            "op": "create_task", "ref": "m", "title": title[:300], "state": state,
+            "priority": priority, "next_action": str(body.get("next_action") or "").strip()[:400],
+            **base, "reason": "主人在手机端快速记入",
+        }]
+        if focus_now:
+            ops.append({"op": "set_focus", "slot": "NOW", "task_id": "$m", **base, "reason": "手机端记入并设为 NOW"})
+        res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops)
+        return {"ok": True, "task_id": res[0]["task_id"], "today": self.mobile_today()}
+
+    def mobile_action(self, body: dict) -> dict[str, Any]:
+        import uuid as _uuid
+        from contextlib import closing
+        from .storage import connect
+        action = str(body.get("action") or "").strip()
+        tid = str(body.get("task_id") or "").strip()
+        reason = str(body.get("reason") or "").strip()[:300]
+        key = str(body.get("idempotency_key") or f"mobile-act:{_uuid.uuid4().hex[:16]}")
+        base = {"evidence_type": "explicit_user", "source_ref": f"owner-mobile:{key}"}
+        ws = self.owner_actor.workspace_id
+        if action == "clear_now":
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=key,
+                             operations=[{"op": "set_focus", "slot": "NOW", "task_id": None, **base,
+                                          "reason": reason or "手机端清空 NOW"}])
+            return {"ok": True, "action": action, "today": self.mobile_today()}
+        if not tid:
+            raise InvalidOperation("task_id is required", field="task_id")
+        with closing(connect(self.db)) as conn:
+            row = conn.execute("SELECT id, state, version, soft_due_at FROM tasks WHERE workspace_id=? AND id=?",
+                               (ws, tid)).fetchone()
+            if row is None:
+                raise NotFound("task not found")
+            slot_row = conn.execute("SELECT slot FROM task_focus WHERE workspace_id=? AND task_id=?",
+                                    (ws, tid)).fetchone()
+        ver = int(row["version"])
+        slot = slot_row["slot"] if slot_row else ""
+        ops: list[dict[str, Any]]
+        if action == "set_now":
+            ops = [{"op": "set_focus", "slot": "NOW", "task_id": tid, **base, "reason": reason or "手机端设为 NOW"}]
+        elif action == "defer_later":
+            why = reason or "手机端标记为之后做"
+            fields: dict[str, Any] = {"priority": 4}
+            patch_op: dict[str, Any] = {"op": "patch_task", "task_id": tid, "expected_version": ver,
+                                        "fields": fields, **base, "reason": why}
+            if row["soft_due_at"]:
+                fields["soft_due_at"] = None
+                patch_op["delay_kind"] = "reprioritized"
+            ops = [patch_op]
+            if slot in ("NOW", "NEXT1", "NEXT2"):
+                ops.append({"op": "set_focus", "slot": slot, "task_id": None, **base, "reason": why})
+            if row["state"] == "DOING":
+                ops.append({"op": "transition", "task_id": tid, "to": "READY", **base, "reason": why})
+        elif action == "restore_later":
+            ops = [{"op": "patch_task", "task_id": tid, "expected_version": ver,
+                    "fields": {"priority": 2}, **base, "reason": reason or "手机端恢复待办"}]
+        elif action == "done":
+            ops = [{"op": "transition", "task_id": tid, "expected_version": ver, "to": "DONE",
+                    **base, "reason": reason or "手机端一键完成"}]
+        else:
+            raise InvalidOperation(f"unsupported mobile action: {action}", field="action")
+        self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops)
+        return {"ok": True, "action": action, "task_id": tid, "today": self.mobile_today()}
+
+
+_PWA_ICON_CACHE: dict[int, bytes] = {}
+_PWA_ICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    b'<rect width="512" height="512" rx="108" fill="#1F3A6B"/>'
+    b'<rect x="74" y="92" width="364" height="328" rx="34" fill="#F8F7F3"/>'
+    b'<rect x="74" y="92" width="28" height="328" rx="14" fill="#B1452E"/>'
+    b'<rect x="138" y="152" width="246" height="34" rx="12" fill="#1F3A6B"/>'
+    b'<rect x="138" y="218" width="196" height="26" rx="10" fill="#8A857A"/>'
+    b'<rect x="138" y="274" width="224" height="26" rx="10" fill="#B9B1A0"/>'
+    b'<circle cx="356" cy="348" r="34" fill="#B1452E"/>'
+    b'</svg>'
+)
+
+
+def _pwa_icon_png(size: int) -> bytes:
+    """Pure-Python crisp WorkBench PNG icon (navy badge + warm paper card + vermilion accent)."""
+    if size in _PWA_ICON_CACHE:
+        return _PWA_ICON_CACHE[size]
+    import struct, zlib
+    bg = (0x1F, 0x3A, 0x6B)
+    paper = (0xF8, 0xF7, 0xF3)
+    mark = (0xB1, 0x45, 0x2E)
+    ink = (0x1F, 0x3A, 0x6B)
+    muted = (0x8A, 0x85, 0x7A)
+    rows = []
+    for y in range(size):
+        fy = y / size
+        row = bytearray([0])
+        for x in range(size):
+            fx = x / size
+            in_card = 0.14 <= fx <= 0.86 and 0.18 <= fy <= 0.82
+            if not in_card:
+                rgb = bg
+            elif fx <= 0.21:
+                rgb = mark
+            elif 0.28 <= fx <= 0.76 and 0.29 <= fy <= 0.36:
+                rgb = ink
+            elif 0.28 <= fx <= 0.66 and 0.43 <= fy <= 0.48:
+                rgb = muted
+            elif 0.28 <= fx <= 0.72 and 0.54 <= fy <= 0.59:
+                rgb = muted
+            elif (fx - 0.70) ** 2 + (fy - 0.69) ** 2 <= 0.065 ** 2:
+                rgb = mark
+            else:
+                rgb = paper
+            row.extend(rgb)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, 6)) + _chunk(b"IEND", b"")
+    _PWA_ICON_CACHE[size] = png
+    return png
+
 
 def _event_dict(event):
     if event is None:
@@ -647,6 +870,48 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 return self._send(200, {"ok": True})
             if route == "/status/v1":
                 return _status_reply(self, app)
+            if route == "/manifest.webmanifest":
+                manifest = {
+                    "name": "WorkBench 工作台",
+                    "short_name": "工作台",
+                    "description": "个人待办、今日焦点、日历与 Agent 工作台",
+                    "start_url": url_for("/"),
+                    "scope": url_for("/"),
+                    "display": "standalone",
+                    "orientation": "portrait-primary",
+                    "background_color": "#F8F7F3",
+                    "theme_color": "#1F3A6B",
+                    "icons": [
+                        {"src": url_for("/icon-192.png"), "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                        {"src": url_for("/icon-512.png"), "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+                        {"src": url_for("/icon.svg"), "sizes": "any", "type": "image/svg+xml"},
+                    ],
+                }
+                return self._send(200, manifest, "application/manifest+json")
+            if route == "/icon.svg":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(_PWA_ICON_SVG)))
+                self.end_headers()
+                self.wfile.write(_PWA_ICON_SVG)
+                return
+            if route in ("/icon-192.png", "/icon-512.png"):
+                png = _pwa_icon_png(192 if route == "/icon-192.png" else 512)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+                return
+            if route == "/api/mobile/today":
+                if not app.check_owner_api(self.headers.get("Authorization")):
+                    return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
+                try:
+                    return self._send(200, app.mobile_today())
+                except WorkbenchError as exc:
+                    return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
             if route not in ("/", "/dashboard", *pages) and not route.startswith("/task/"):
                 return self._send(404, {"code": "NOT_FOUND"})
             who = app.check_dashboard(self.headers.get("Authorization"))
@@ -861,6 +1126,24 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 return self._owner_post()
             if route == "/requester/ops":
                 return self._requester_post()
+            if route in ("/api/mobile/quick_add", "/api/mobile/action"):
+                if not app.check_owner_api(self.headers.get("Authorization")):
+                    return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 64_000:
+                    return self._send(413, {"ok": False, "code": "TOO_LARGE"})
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if not isinstance(body, dict):
+                        raise InvalidOperation("JSON body must be an object")
+                    res = (app.mobile_quick_add(body) if route == "/api/mobile/quick_add"
+                           else app.mobile_action(body))
+                    return self._send(200, res)
+                except WorkbenchError as exc:
+                    status = 404 if exc.code == "NOT_FOUND" else 409 if exc.code == "VERSION_CONFLICT" else 400
+                    return self._send(status, {"ok": False, "code": exc.code, "message": str(exc)})
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"ok": False, "code": "INVALID_JSON", "message": str(exc)[:200]})
             if not host_api:
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             auth = self.headers.get("Authorization")
