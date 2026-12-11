@@ -214,7 +214,8 @@ class WorkbenchApp:
                 workspace_id=ws, delivery_id=body["delivery_id"], status=body["status"],
                 provider_message_id=body.get("provider_message_id"),
                 delivered_at=body.get("delivered_at"),
-                fail_reason=body.get("fail_reason")),
+                fail_reason=body.get("fail_reason"),
+                retry_after_seconds=body.get("retry_after_seconds")),
             "/v1/delivery/callbacks/flush": lambda: self._flush_delivery_callbacks(body),
             "/v1/delivery/report": lambda: self.delivery.report(workspace_id=ws),
             "/v1/memory/authorize": lambda: self._memory_authorize(body),
@@ -372,6 +373,11 @@ class WorkbenchApp:
                 repeat_threshold=int(body.get("repeat_threshold", 5)),
             ),
             "executors": exec_list,
+            "recent_failures": executors.list_recent_failures(
+                self.db, ws, now=now,
+                within_hours=int(body.get("failure_window_hours", 24)),
+                limit=int(body.get("failure_limit", 20)),
+            ),
         }
 
     def _executor_control(self, body: dict, *, now: str) -> dict:
@@ -1206,6 +1212,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             if action == "report":
                                 op.update(text=body.get("text"), final=body.get("final", False),
                                           failed=bool(body.get("failed", False)))
+                                for extra_key in ("exit_code", "stop_reason", "error_summary"):
+                                    if extra_key in body and body[extra_key] is not None:
+                                        op[extra_key] = body[extra_key]
                         elif action == "checkpoint":
                             op = {"op": "executor_checkpoint", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "next_action", "completed_steps",

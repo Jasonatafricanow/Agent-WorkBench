@@ -1702,12 +1702,74 @@ class _Batch:
                                       (self.ws, job["task_id"])).fetchone()
                 prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
                                       (self.actor.principal_id,)).fetchone()
+                task_title = trow["title"] if trow else job["task_id"]
                 who_name = prow["display_name"] if prow else self.actor.principal_id
-                snippet = text.strip().replace("\n", " ")[:240]
+                who_label = (
+                    who_name
+                    if self.actor.principal_id in who_name
+                    else f"{who_name} ({self.actor.principal_id})"
+                )
+                exit_code = op.get("exit_code")
+                if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+                    m_exit = re.search(r"\bexit=(-?\d+)\b", text)
+                    exit_code = int(m_exit.group(1)) if m_exit else None
+                raw_reason = op.get("stop_reason")
+                stop_reason = str(raw_reason).strip()[:160] if isinstance(raw_reason, str) and raw_reason.strip() else None
+                if not stop_reason:
+                    m_reason = re.search(r"\breason=([^\s\n]+)", text)
+                    stop_reason = m_reason.group(1).strip()[:160] if m_reason else None
+                raw_err = op.get("error_summary")
+                if isinstance(raw_err, str) and raw_err.strip():
+                    error_summary = raw_err.strip().replace("\n", " ")[:260]
+                else:
+                    m_sum = re.search(r"输出摘要：([^\n]+)", text)
+                    error_summary = (m_sum.group(1).strip() if m_sum else text.strip().replace("\n", " "))[:260]
+
+                self.event(
+                    job["task_id"],
+                    "executor_run_failed",
+                    dict(task_op, reason=stop_reason or (f"exit={exit_code}" if exit_code is not None else "run_failed")),
+                    evidence,
+                    after={
+                        "assignment_id": job["id"],
+                        "executor_id": self.actor.principal_id,
+                        "executor_name": who_name,
+                        "exit_code": exit_code,
+                        "stop_reason": stop_reason,
+                        "error_summary": error_summary,
+                    },
+                )
+                is_abnormal_error = (exit_code is not None and exit_code != 0) or bool(stop_reason)
+                header = (
+                    "🚨 Agent 自动执行异常退出（未结单需核对）"
+                    if is_abnormal_error
+                    else "⚠️ Agent 自动执行未结单需核对"
+                )
+                alert_lines = [
+                    header,
+                    f"任务：{task_title}（{job['task_id']}）",
+                    f"执行：{who_label}",
+                ]
+                if exit_code is not None or stop_reason:
+                    code_part = str(exit_code) if exit_code is not None else "unknown"
+                    reason_part = f" · {stop_reason}" if stop_reason else ""
+                    alert_lines.append(f"退出码：{code_part}{reason_part}")
+                alert_lines.append(f"报错摘要：{error_summary}")
                 self._enqueue_owner_notice(
                     job["task_id"],
-                    f"⚠️ Agent 自动执行未结单需核对\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
-                    dedupe_key=f"exec-unknown:{job['id']}", kind="executor_unknown")
+                    "\n".join(alert_lines),
+                    dedupe_key=f"exec-unknown:{job['id']}",
+                    kind="executor_unknown",
+                    extra={
+                        "assignment_id": job["id"],
+                        "task_title": task_title,
+                        "executor_id": self.actor.principal_id,
+                        "executor_name": who_name,
+                        "exit_code": exit_code,
+                        "stop_reason": stop_reason,
+                        "error_summary": error_summary,
+                    },
+                )
             elif not is_standing and job["status"] == "leased":
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=1800)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 self.c.execute("UPDATE wake_events SET lease_until=?,updated_at=? WHERE workspace_id=? AND id=?",

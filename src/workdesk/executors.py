@@ -365,6 +365,116 @@ def list_active_runs(
         return runs
 
 
+def list_recent_failures(
+    database,
+    workspace: str,
+    *,
+    now: str | None = None,
+    within_hours: int = 24,
+    limit: int = 20,
+) -> list[dict]:
+    """List recent abnormal/unfinished auto-wake executor runs alongside delivery_outbox status.
+
+    Enables companion/patrol watchers to observe failed runs (even after task transitions back to READY)
+    and fall back to Telegram notification ONLY when WorkBench outbox delivery has not already succeeded.
+    """
+    ref = now or utc_now()
+    ref_dt = _parse_utc(ref) or datetime.now(timezone.utc)
+    cutoff = (ref_dt - timedelta(hours=max(1, int(within_hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_rows = max(1, min(50, int(limit)))
+    with read_snapshot(database) as conn:
+        outbox_by_aid: dict[str, dict] = {}
+        for ob in conn.execute(
+            """SELECT id, task_id, status, dedupe_key, payload_json, delivered_at, created_at, updated_at
+               FROM delivery_outbox
+               WHERE workspace_id=? AND dedupe_key LIKE 'exec-unknown:%' AND created_at>=?
+               ORDER BY created_at DESC LIMIT ?""",
+            (workspace, cutoff, max_rows * 2),
+        ).fetchall():
+            aid = str(ob["dedupe_key"]).split("exec-unknown:", 1)[1]
+            if aid and aid not in outbox_by_aid:
+                outbox_by_aid[aid] = dict(ob)
+
+        failures: list[dict] = []
+        seen_aids: set[str] = set()
+        ev_rows = conn.execute(
+            """SELECT e.task_id, e.actor_id, e.after_json, e.reason, e.occurred_at, e.source_ref,
+                      t.title AS task_title, t.state AS task_state,
+                      p.display_name AS executor_name
+               FROM task_events e
+               JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
+               LEFT JOIN principals p ON p.id=e.actor_id
+               WHERE e.workspace_id=? AND e.kind='executor_run_failed' AND e.occurred_at>=?
+               ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?""",
+            (workspace, cutoff, max_rows),
+        ).fetchall()
+        for r in ev_rows:
+            try:
+                after = json.loads(r["after_json"] or "{}")
+            except ValueError:
+                after = {}
+            aid = str(after.get("assignment_id") or r["source_ref"] or "").strip()
+            if not aid or aid in seen_aids:
+                continue
+            seen_aids.add(aid)
+            ob = outbox_by_aid.get(aid) or {}
+            failures.append({
+                "assignment_id": aid,
+                "task_id": r["task_id"],
+                "task_title": r["task_title"],
+                "task_state": r["task_state"],
+                "executor_id": str(after.get("executor_id") or r["actor_id"] or ""),
+                "executor_name": str(after.get("executor_name") or r["executor_name"] or r["actor_id"] or ""),
+                "exit_code": after.get("exit_code"),
+                "stop_reason": after.get("stop_reason"),
+                "error_summary": str(after.get("error_summary") or r["reason"] or "")[:320],
+                "occurred_at": r["occurred_at"],
+                "delivery_id": ob.get("id"),
+                "delivery_status": ob.get("status"),
+                "delivered_at": ob.get("delivered_at"),
+            })
+
+        # Backward compatibility: include recent exec-unknown outbox rows created before executor_run_failed existed
+        if len(failures) < max_rows:
+            for aid, ob in outbox_by_aid.items():
+                if aid in seen_aids or len(failures) >= max_rows:
+                    continue
+                try:
+                    payload = json.loads(ob.get("payload_json") or "{}")
+                except ValueError:
+                    payload = {}
+                tid = ob.get("task_id") or payload.get("task_id") or ""
+                trow = conn.execute(
+                    "SELECT title, state FROM tasks WHERE workspace_id=? AND id=?", (workspace, tid)
+                ).fetchone() if tid else None
+                raw_text = str(payload.get("text") or "")
+                exit_code = payload.get("exit_code")
+                if exit_code is None:
+                    m_exit = re.search(r"\bexit=(-?\d+)\b", raw_text)
+                    exit_code = int(m_exit.group(1)) if m_exit else None
+                stop_reason = payload.get("stop_reason")
+                if not stop_reason:
+                    m_reason = re.search(r"\breason=([^\s\n]+)", raw_text)
+                    stop_reason = m_reason.group(1).strip()[:160] if m_reason else None
+                seen_aids.add(aid)
+                failures.append({
+                    "assignment_id": aid,
+                    "task_id": tid,
+                    "task_title": str(payload.get("task_title") or (trow["title"] if trow else tid)),
+                    "task_state": trow["state"] if trow else None,
+                    "executor_id": str(payload.get("executor_id") or ""),
+                    "executor_name": str(payload.get("executor_name") or ""),
+                    "exit_code": exit_code,
+                    "stop_reason": stop_reason,
+                    "error_summary": str(payload.get("error_summary") or raw_text.replace("\n", " "))[:320],
+                    "occurred_at": ob.get("created_at"),
+                    "delivery_id": ob.get("id"),
+                    "delivery_status": ob.get("status"),
+                    "delivered_at": ob.get("delivered_at"),
+                })
+        return failures
+
+
 def issue_run_control(
     database,
     workspace: str,
