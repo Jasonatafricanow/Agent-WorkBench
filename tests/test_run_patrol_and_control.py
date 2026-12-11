@@ -293,6 +293,48 @@ class RunControlAndPatrolTests(unittest.TestCase):
 
         runs = app.handle("/v1/executor/runs", {"workspace_id": "work", "identity": owner_ident})
         self.assertEqual(len(runs["runs"]), 1)
+        self.assertTrue(any(e["executor_id"] == "agy" for e in runs.get("executors") or []))
+
+        # Companion owner can also formally delegate a task via assign_responsibility with verified owner message
+        msg_ref = app.handle("/v1/companion/message", {
+            "workspace_id": "work",
+            "platform": "telegram",
+            "bot_id": "xiyue",
+            "update_id": "upd-delegate-1",
+            "chat_id": "owner-tg-1",
+            "message_id": "m-del-1",
+            "external_user_id": "owner-tg-1",
+            "raw_source_ref": "tg://xiyue/owner-tg-1/m-del-1",
+        })["source_ref"]
+        delegated = app.handle("/v1/tools/change_tasks", {
+            "workspace_id": "work",
+            "identity": owner_ident,
+            "idempotency_key": "xiyue:delegate-test-1",
+            "operations": [
+                {
+                    "op": "create_task",
+                    "ref": "t",
+                    "title": "Xiyue delegated task",
+                    "state": "READY",
+                    "priority": 1,
+                    "evidence_type": "explicit_user",
+                    "source_ref": msg_ref,
+                    "reason": "owner asked xiyue to delegate to agy",
+                },
+                {
+                    "op": "assign_responsibility",
+                    "task_id": "$t",
+                    "executor_id": "agy",
+                    "work_class": executors.REPORT_WORK_CLASS,
+                    "autonomy_level": "agent_supervised",
+                    "allowed_actions": [],
+                    "evidence_type": "explicit_user",
+                    "source_ref": msg_ref,
+                    "reason": "owner explicitly delegated to agy",
+                },
+            ],
+        })
+        self.assertTrue(delegated[1].get("wake_event_id", "").startswith("wake-"))
 
         ctrl = app.handle("/v1/executor/control", {
             "workspace_id": "work",
@@ -313,6 +355,38 @@ class RunControlAndPatrolTests(unittest.TestCase):
                 "assignment_id": self.assignment_id,
                 "action": "kill",
             })
+
+    def test_origin_check_handles_multihop_forwarded_host_and_allowed_origins(self):
+        import os
+        from workdesk.http_api import _is_allowed_origin
+
+        # Multi-hop X-Forwarded-Host (e.g. Tailscale/outer proxy -> fnOS nginx -> shim)
+        self.assertTrue(_is_allowed_origin(
+            {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443, 10.0.0.2:8001"},
+            "https://nas.example.ts.net:8443",
+        ))
+        # RFC 7239 Forwarded header
+        self.assertTrue(_is_allowed_origin(
+            {"Host": "127.0.0.1:8791", "Forwarded": 'for=10.0.0.5;proto=https;host="portal.example.org:8443"'},
+            "https://portal.example.org:8443",
+        ))
+        # True cross-origin still rejected
+        self.assertFalse(_is_allowed_origin(
+            {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443"},
+            "https://evil.example.com",
+        ))
+        # Explicit WORKBENCH_ALLOWED_ORIGINS allowlist
+        old = os.environ.get("WORKBENCH_ALLOWED_ORIGINS")
+        try:
+            os.environ["WORKBENCH_ALLOWED_ORIGINS"] = "https://portal.example.org:8443, home.local"
+            self.assertTrue(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "https://portal.example.org:8443"))
+            self.assertTrue(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "http://home.local:8001"))
+            self.assertFalse(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "https://attacker.org"))
+        finally:
+            if old is None:
+                os.environ.pop("WORKBENCH_ALLOWED_ORIGINS", None)
+            else:
+                os.environ["WORKBENCH_ALLOWED_ORIGINS"] = old
 
 
 if __name__ == "__main__":
