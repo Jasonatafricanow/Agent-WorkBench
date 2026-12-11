@@ -156,3 +156,33 @@ class CalendarAndDeferTests(Base):
         mar_sched = self.get("/calendar?range=month&month=2027-03&day=2027-03-01")
         self.assertIn("2027 年 3 月", mar_sched)
         self.assertIn("周一例会复盘", mar_sched)
+
+    def test_projects_pool_hides_done_tasks_and_caps_visible_rows_uniformly(self):
+        proj = self.apply(self.owner, "p-pool", {
+            "op": "create_project", "title": "大需求池", "evidence_type": "explicit_user",
+        })[0]["project_id"]
+        # 8 open tasks + 2 done tasks in the same project
+        for i in range(8):
+            self.task(f"open-{i}", title=f"活跃任务-{i}", state="READY", project_id=proj)
+        for j in range(2):
+            tid = self.task(f"done-{j}", title=f"已完结任务-{j}", state="READY", project_id=proj)
+            self.apply(self.owner, f"close-{j}", {
+                "op": "transition", "task_id": tid, "expected_version": 1, "to": "DONE",
+                "evidence_type": "explicit_user", "source_ref": "cli://done", "reason": "done",
+            })
+
+        html = self.get("/projects")
+        self.assertIn("proj-grid", html)
+        self.assertIn("align-items:start", html)
+        self.assertIn("展开其余 2 条未完成任务", html)
+        self.assertIn("显示已完成 / 已取消项（2）", html)
+        self.assertIn("显示全部已完成项", html)
+        # Main table before the first <details class=proj-fold> must NOT contain DONE tasks
+        before_fold = html.split("显示已完成 / 已取消项（2）", 1)[0]
+        self.assertNotIn("已完结任务-0", before_fold)
+        self.assertNotIn("已完结任务-1", before_fold)
+
+        # ?show_done=1 expands completed details automatically
+        html_shown = self.get("/projects?show_done=1")
+        self.assertIn("<details class=proj-fold open><summary>显示已完成 / 已取消项（2）</summary>", html_shown)
+        self.assertIn("隐藏已完成任务", html_shown)

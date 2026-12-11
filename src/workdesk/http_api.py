@@ -759,7 +759,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                            owner=owner, kind=q.get("kind"), **narrow)
                 elif route == "/projects":
                     page = render_projects(app.tasks, actor, app.db, now, owner=owner,
-                                           owner_csrf=csrf, notice=notice(q) if owner else "", **narrow)
+                                           owner_csrf=csrf, notice=notice(q) if owner else "",
+                                           show_done=q.get("show_done") == "1", **narrow)
                 elif route == "/schedules":
                     page = render_schedules(app.tasks, actor, app.db, now, project=narrow["project"],
                                             owner=owner, owner_csrf=csrf, notice=notice(q) if owner else "")
