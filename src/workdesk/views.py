@@ -115,6 +115,55 @@ def calendar(database: str | Path, *, actor: ActorContext, start: str, end: str,
             items.append({"type": "human_action", "at": r["due_at"], "local_date": _day(r["due_at"], tz),
                           "task_id": r["task_id"], "title": r["title"], "human_action_id": r["id"],
                           "assignee_id": r["assignee_principal_id"]})
+        # Active recurring schedule rules projected into [start, end) (members only, skipped when filtering by requester).
+        if member and not requester_id:
+            from .scheduler import advance as _advance_sched, local_to_utc as _sched_utc
+            materialized = {
+                (row["rule_id"], row["occurrence_local"])
+                for row in conn.execute(
+                    """SELECT o.rule_id, o.occurrence_local FROM schedule_occurrences o
+                       JOIN schedule_rules s ON s.id=o.rule_id WHERE s.workspace_id=?""",
+                    (ws,),
+                )
+            }
+            for s in conn.execute(
+                    """SELECT id, title, template_json, timezone, frequency, interval_n,
+                              next_fire_local, next_fire_at, occurrences, max_occurrences,
+                              until_at, anchor_day
+                       FROM schedule_rules WHERE workspace_id=? AND active=1""",
+                    (ws,)):
+                tpl = json.loads(s["template_json"] or "{}")
+                if project_id and tpl.get("project_id") != project_id:
+                    continue
+                cur_local = s["next_fire_local"]
+                cur_at = s["next_fire_at"]
+                seen = int(s["occurrences"] or 0)
+                max_occ = s["max_occurrences"]
+                until_at = s["until_at"]
+                anchor = s["anchor_day"]
+                for _ in range(400):
+                    if cur_at >= end:
+                        break
+                    if max_occ is not None and seen >= max_occ:
+                        break
+                    if until_at is not None and cur_at > until_at:
+                        break
+                    if cur_at >= start and (s["id"], cur_local) not in materialized:
+                        items.append({
+                            "type": "schedule",
+                            "at": cur_at,
+                            "local_date": _day(cur_at, tz),
+                            "schedule_id": s["id"],
+                            "title": s["title"],
+                            "frequency": s["frequency"],
+                            "interval_n": s["interval_n"],
+                        })
+                    nxt_local = _advance_sched(cur_local, s["frequency"], s["interval_n"], anchor)
+                    if nxt_local <= cur_local:
+                        break
+                    cur_local = nxt_local
+                    cur_at = _sched_utc(cur_local, s["timezone"])
+                    seen += 1
     items.sort(key=lambda i: (i["at"], i["type"]))
     days: dict[str, list] = {}
     for item in items:

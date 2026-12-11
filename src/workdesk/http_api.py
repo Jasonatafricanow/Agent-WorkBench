@@ -667,7 +667,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 req_csrf = requester_csrf(app.requester_tokens[req_pid])
                 try:
                     if route == "/calendar":
-                        page = render_calendar(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"))
+                        page = render_calendar(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "month"),
+                                               month=q.get("month"), selected_day=q.get("day"))
                     elif route == "/timeline":
                         page = render_timeline(app.tasks, req_actor, app.db, now, range_kind=q.get("range", "week"))
                     elif route.startswith("/task/"):
@@ -733,6 +734,11 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     back_path = (route if route.startswith("/task/") else "/") + (f"?{filter_qs}" if filter_qs else "")
                     quick = quick_add_form(csrf, back=back_path, people=people, recent=recent, projects=proj_list,
                                            executors=enrolled, heartbeats=heartbeats)
+                if owner and route == "/calendar":
+                    with closing(connect(app.db)) as conn:
+                        proj_list = [(r[0], r[1]) for r in conn.execute(
+                            "SELECT id, title FROM projects WHERE workspace_id=? AND state='active' ORDER BY title",
+                            (actor.workspace_id,))]
                 if route.startswith("/task/"):
                     page = render_task(app.tasks, actor, app.db, route[len("/task/"):], now,
                                        owner_panel=(lambda t, slot, tz: task_panel(csrf, dict(
@@ -744,8 +750,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                        search=search, project=narrow["project"],
                                        companion_bot_id=app.companion_bot_id if app.companion_token else "")
                 elif route == "/calendar":
-                    page = render_calendar(app.tasks, actor, app.db, now, range_kind=q.get("range", "week"),
-                                           owner=owner, **narrow)
+                    page = render_calendar(app.tasks, actor, app.db, now, range_kind=q.get("range", "month"),
+                                           owner=owner, month=q.get("month"), selected_day=q.get("day"),
+                                           owner_csrf=csrf, projects=proj_list,
+                                           notice=notice(q) if owner else "", **narrow)
                 elif route == "/timeline":
                     page = render_timeline(app.tasks, actor, app.db, now, range_kind=q.get("range", "week"),
                                            owner=owner, kind=q.get("kind"), **narrow)
@@ -790,6 +798,14 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     tgt = (form.get("target_task_id") or "").strip()
                     if tgt and all(ch.isalnum() or ch in ("-", "_") for ch in tgt):
                         back = f"/task/{tgt}"
+                elif form.get("action") == "create_calendar_event":
+                    ev_d = (form.get("event_date") or "").strip()
+                    if len(ev_d) == 10 and ev_d[4] == "-" and ev_d[7] == "-":
+                        back = f"/calendar?range=month&month={ev_d[:7]}&day={ev_d}"
+                elif form.get("action") == "create_schedule" and back.startswith("/calendar"):
+                    sd = (form.get("start_local_date") or "").strip()
+                    if len(sd) == 10 and sd[4] == "-" and sd[7] == "-":
+                        back = f"/calendar?range=month&month={sd[:7]}&day={sd}"
             except WorkbenchError as exc:
                 result = "err=" + quote(str(exc)[:300])
             except (ValueError, TypeError, KeyError) as exc:

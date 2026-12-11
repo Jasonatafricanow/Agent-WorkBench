@@ -191,6 +191,22 @@ def today_focus_button(csrf: str, task_id: str, back: str = "/") -> str:
             "<button>设为 NOW</button></form>")
 
 
+def defer_later_button(csrf: str, task_id: str, version: int, state: str = "READY",
+                       has_soft_due: bool = False, slot: str = "", back: str = "/") -> str:
+    """Demote a task out of the immediate Next queue: lower priority to 4 (later), clear
+    non-binding soft_due (never touches official DDL), clear NEXT focus, and move DOING->READY."""
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='defer_later', task_id=task_id, version=version, state=state, has_soft_due='1' if has_soft_due else '0', slot=slot or '')}"
+            "<button title='降级到之后做，暂移出当前干扰列表'>之后做</button></form>")
+
+
+def restore_later_button(csrf: str, task_id: str, version: int, back: str = "/") -> str:
+    """Pull a deferred task back into the regular Next queue (priority=2)."""
+    return (f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='restore_later', task_id=task_id, version=version)}"
+            "<button>恢复待办</button></form>")
+
+
 def demote_doing_button(csrf: str, task_id: str, version: int, stagnant_days: int,
                         back: str = "/") -> str:
     """One click to move a stale DOING task back to READY; the reason names the stagnation so the
@@ -295,28 +311,50 @@ def project_edit_form(csrf: str, project: dict, back: str = "/projects") -> str:
             f"{_post(csrf, back, inner, action='update_project', project_id=project['id'])}</details></div>")
 
 
-def schedule_create_form(csrf: str, projects: list[tuple[str, str]] = (), back: str = "/schedules") -> str:
-    freqs = "".join(f"<option value={k}>{lbl}</option>" for k, lbl in FREQ_LABELS.items())
+def calendar_event_form(csrf: str, projects: list[tuple[str, str]] = (),
+                        default_date: str = "", back: str = "/calendar") -> str:
+    """Create a dated future event/task right on the calendar page (planned start, soft due, or official DDL)."""
+    proj = _project_select(projects) if projects else ""
+    priorities = "".join(f"<option value={p}{' selected' if p == 2 else ''}>优先级 {p}</option>" for p in range(5))
+    inner = (f"<input type=text name=title placeholder='未来日程 / 待办名称' required maxlength=200>"
+             f"<label class=meta>日期 <input type=date name=event_date value='{e(default_date)}' required></label>"
+             "<label class=meta>时间 <input type=time name=event_time value='09:00'></label>"
+             "<select name=event_kind aria-label='日程类型'>"
+             "<option value=planned>计划日程（到点开始）</option>"
+             "<option value=official>重要截止（官方 DDL）</option>"
+             "<option value=soft>期望完成（Soft Due）</option>"
+             "</select>"
+             f"{proj}<select name=priority>{priorities}</select>"
+             "<input type=text name=next_action placeholder='备注 / 下一步（可选）' maxlength=400>"
+             "<label class=meta><input type=checkbox name=with_reminder value=1> 到点发提醒</label>"
+             "<button class=primary>添加到日历</button>")
+    return _post(csrf, back, inner, action="create_calendar_event")
+
+
+def schedule_create_form(csrf: str, projects: list[tuple[str, str]] = (), back: str = "/schedules",
+                         *, default_start_date: str = "", compact: bool = False) -> str:
     proj = _project_select(projects) if projects else ""
     priorities = "".join(f"<option value={p}{' selected' if p == 2 else ''}>优先级 {p}</option>" for p in range(5))
     # 间隔语义："每 N 个（天/周/月）"，N=1 就是每一个；"每天+2" 读作 "每 2 天一次"。
     cadence_block = (
         "<label class=meta>每"
         "<input type=number name=interval min=1 max=365 value=1 style='width:72px' aria-label='间隔数'>"
-        f"<select name=frequency aria-label='频率单位'>"
+        "<select name=frequency aria-label='频率单位'>"
         "<option value=daily>天</option><option value=weekly>周</option><option value=monthly>月</option>"
         "</select>一次</label>")
-    inner = (f"<input type=text name=title placeholder='周期任务名称' required maxlength=200>"
+    inner = (f"<input type=text name=title placeholder='固定周期日程名称（如每周例会、每月缴费）' required maxlength=200>"
              f"{cadence_block}"
-             "<label class=meta>开始日期 <input type=date name=start_local_date required></label>"
+             f"<label class=meta>开始日期 <input type=date name=start_local_date value='{e(default_start_date)}' required></label>"
              "<label class=meta>时间 <input type=time name=local_time value='09:00' required></label>"
              f"{proj}<input type=text name=next_action placeholder='默认下一步（可选）' maxlength=400>"
              f"<input type=text name=goal placeholder='默认目标（可选）' maxlength=400>"
              f"<select name=priority>{priorities}</select>"
              "<label class=meta>总次数上限（空=不限）<input type=number name=max_occurrences min=1 max=500 style='width:96px' placeholder='不限'></label>"
              "<label class=meta><input type=checkbox name=due_at_occurrence value=1 checked> 触发时刻记为期望完成</label>"
-             "<button class=primary>新建周期任务</button>"
-             "<div class=meta style='flex:1 1 100%'>举例：间隔填 2、单位选 周、开始 2026-12-08、时间 09:00，就是从 12 月 8 日起 <b>每 2 周一</b>早上 9 点触发一次。总次数上限只在想限定一个固定次数时填。</div>")
+             "<button class=primary>新建固定日程</button>"
+             "<div class=meta style='flex:1 1 100%'>举例：间隔填 2、单位选 周、开始 2026-12-08、时间 09:00，就是从 12 月 8 日起 <b>每 2 周一</b>早上 9 点触发一次。</div>")
+    if compact:
+        return _post(csrf, back, inner, action="create_schedule")
     return f"<section class=owner style='margin-bottom:12px'><h2>新建周期任务</h2>{_post(csrf, back, inner, action='create_schedule')}</section>"
 
 
@@ -841,6 +879,65 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             raise InvalidOperation("请选择要并入的目标任务", field="target_task_id")
         return [{"op": "merge_tasks", "task_id": form.get("task_id", ""), "expected_version": version,
                  "target_task_id": target_id, **base, "reason": reason or "主人在工作台合并重复任务"}], "已将任务合并到目标任务"
+    if action == "defer_later":
+        tid = form.get("task_id")
+        why = reason or "主人标记为之后做，暂移出当前焦点"
+        fields: dict[str, object] = {"priority": 4}
+        op_patch: dict[str, object] = {"op": "patch_task", "task_id": tid, "expected_version": version,
+                                       "fields": fields, **base, "reason": why}
+        if form.get("has_soft_due") == "1":
+            fields["soft_due_at"] = None
+            op_patch["delay_kind"] = "reprioritized"
+        ops: list[dict] = [op_patch]
+        slot = (form.get("slot") or "").strip()
+        if slot in ("NEXT1", "NEXT2"):
+            ops.append({"op": "set_focus", "slot": slot, "task_id": None, **base, "reason": why})
+        if form.get("state") == "DOING":
+            ops.append({"op": "transition", "task_id": tid, "to": "READY", **base, "reason": why})
+        return ops, "已降级到「之后再做」"
+    if action == "restore_later":
+        tid = form.get("task_id")
+        return [{"op": "patch_task", "task_id": tid, "expected_version": version,
+                 "fields": {"priority": 2}, **base, "reason": reason or "主人恢复到待办列表"}], "已恢复到接下来列表"
+    if action == "create_calendar_event":
+        title = (form.get("title") or "").strip()
+        ev_date = (form.get("event_date") or "").strip()
+        ev_time = (form.get("event_time") or "09:00").strip() or "09:00"
+        ev_kind = (form.get("event_kind") or "planned").strip()
+        if not title:
+            raise InvalidOperation("请填写日程名称", field="title")
+        if not ev_date or len(ev_date) != 10:
+            raise InvalidOperation("请选择有效日期", field="event_date")
+        local_dt = f"{ev_date}T{ev_time}"
+        at_utc = _local_input_to_utc(local_dt, tz)
+        if not at_utc:
+            raise InvalidOperation("请选择有效的日期与时间", field="event_date")
+        op_create: dict[str, object] = {
+            "op": "create_task", "ref": "ev", "title": title, "state": "READY",
+            "priority": int(form.get("priority") or 2),
+            "next_action": (form.get("next_action") or "").strip(),
+            **base, "reason": f"主人在日历设定未来日程（{ev_date}）",
+        }
+        if (form.get("project_id") or "").strip():
+            op_create["project_id"] = form["project_id"].strip()
+        if ev_kind == "soft":
+            op_create["soft_due_at"] = at_utc
+        elif ev_kind != "official":
+            op_create["planned_start_at"] = at_utc
+        ops_cal: list[dict] = [op_create]
+        if ev_kind == "official":
+            ops_cal.append({
+                "op": "set_official_due", "task_id": "$ev",
+                "local": local_dt if (form.get("event_time") or "").strip() else ev_date,
+                **base, "reason": f"主人在日历设定官方截止（{ev_date}）",
+            })
+        if form.get("with_reminder") == "1":
+            ops_cal.append({
+                "op": "set_reminder", "task_id": "$ev",
+                "local_at": local_dt, "kind": "checkin",
+                **base, "reason": f"日历日程提醒（{ev_date}）",
+            })
+        return ops_cal, f"已添加到日历（{ev_date}）"
     if action == "create_schedule":
         interval_raw = (form.get("interval") or "1").strip()
         if not interval_raw.isdigit() or int(interval_raw) < 1:

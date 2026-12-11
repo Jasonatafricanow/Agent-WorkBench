@@ -1,0 +1,158 @@
+"""Tests for Today-pane '之后做' defer/restore and interactive Calendar month/day + future/fixed scheduling."""
+import base64
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+from test_framework import Base
+
+from workdesk.http_api import WorkbenchApp, make_handler
+from workdesk.owner_ui import csrf_value
+
+OWNER_TOKEN = "o" * 24
+VIEWER_TOKEN = "d" * 20
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class CalendarAndDeferTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = WorkbenchApp(
+            self.db,
+            host_token="t" * 32,
+            dashboard_token=VIEWER_TOKEN,
+            dashboard_workspace="ws",
+            dashboard_principal="owner",
+            clock=self.clock,
+            owner_token=OWNER_TOKEN,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        self.owner_auth = "Basic " + base64.b64encode(b"me:" + OWNER_TOKEN.encode()).decode()
+        self.viewer_auth = "Basic " + base64.b64encode(b"me:" + VIEWER_TOKEN.encode()).decode()
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def get(self, path: str, auth: str | None = None) -> str:
+        req = urllib.request.Request(self.base + path, headers={"Authorization": auth or self.owner_auth})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.read().decode("utf-8")
+
+    def post_form(self, fields: dict, auth: str | None = None) -> tuple[int, str | None]:
+        data = urllib.parse.urlencode({"csrf": csrf_value(OWNER_TOKEN), **fields}).encode()
+        req = urllib.request.Request(
+            f"{self.base}/owner/ops",
+            data=data,
+            headers={
+                "Authorization": auth or self.owner_auth,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        try:
+            r = self.opener.open(req, timeout=10)
+            return r.status, r.headers.get("Location")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("Location")
+
+    def test_defer_later_folds_item_out_of_next_and_restore_brings_it_back(self):
+        tid = self.task("noisy", title="不太急的旧任务", state="DOING", priority=2, soft_due_at="2026-11-16T10:00:00Z")
+        home_before = self.get("/")
+        self.assertIn("不太急的旧任务", home_before)
+        self.assertIn("之后做", home_before)
+        self.assertNotIn("之后再做 / 未来排期", home_before)
+
+        (ver,), = self.q("SELECT version FROM tasks WHERE id=?", tid)
+        status, loc = self.post_form({
+            "nonce": "defer-1", "back": "/", "action": "defer_later",
+            "task_id": tid, "version": str(ver), "state": "DOING", "has_soft_due": "1",
+        })
+        self.assertEqual(status, 303)
+        self.assertIn("ok=", loc or "")
+
+        (st, pri, soft, ver2), = self.q("SELECT state, priority, soft_due_at, version FROM tasks WHERE id=?", tid)
+        self.assertEqual((st, pri, soft), ("READY", 4, None))
+
+        home_after = self.get("/")
+        self.assertIn("之后再做 / 未来排期（1 项，已收起不干扰）", home_after)
+        self.assertIn("恢复待办", home_after)
+
+        # Restore back into active Next queue
+        status2, loc2 = self.post_form({
+            "nonce": "restore-1", "back": "/", "action": "restore_later",
+            "task_id": tid, "version": str(ver2),
+        })
+        self.assertEqual(status2, 303)
+        self.assertIn("ok=", loc2 or "")
+        (pri3,), = self.q("SELECT priority FROM tasks WHERE id=?", tid)
+        self.assertEqual(pri3, 2)
+        home_restored = self.get("/")
+        self.assertNotIn("之后再做 / 未来排期", home_restored)
+        self.assertIn("不太急的旧任务", home_restored)
+
+    def test_calendar_month_day_navigation_future_event_and_fixed_schedule_projection(self):
+        # 1) Future month navigation & selected day prefill
+        feb = self.get("/calendar?range=month&month=2027-02&day=2027-02-14")
+        self.assertIn("2027 年 2 月", feb)
+        self.assertIn("2027-02-14", feb)
+        self.assertIn("设定未来日程", feb)
+        self.assertIn("设定固定日程", feb)
+        self.assertIn('name=month', feb)
+
+        # Viewer must NOT see write forms on calendar
+        feb_viewer = self.get("/calendar?range=month&month=2027-02&day=2027-02-14", auth=self.viewer_auth)
+        self.assertIn("2027 年 2 月", feb_viewer)
+        self.assertIsNone(re.search(r"method\s*=\s*['\"]?post", feb_viewer, re.I))
+
+        # 2) Create a future event on 2027-02-14 with reminder
+        st1, loc1 = self.post_form({
+            "nonce": "cal-ev-1", "back": "/calendar?range=month&month=2027-02&day=2027-02-14",
+            "action": "create_calendar_event",
+            "title": "情人节晚餐预订",
+            "event_date": "2027-02-14",
+            "event_time": "18:30",
+            "event_kind": "planned",
+            "priority": "1",
+            "with_reminder": "1",
+        })
+        self.assertEqual(st1, 303)
+        self.assertIn("/calendar?range=month&month=2027-02&day=2027-02-14", loc1 or "")
+        self.assertIn("ok=", loc1 or "")
+
+        feb_after_ev = self.get("/calendar?range=month&month=2027-02&day=2027-02-14")
+        self.assertIn("情人节晚餐预订", feb_after_ev)
+        # Future-dated task should NOT clutter today's front Next queue (tucked in deferred drawer)
+        home_now = self.get("/")
+        self.assertIn("之后再做 / 未来排期", home_now)
+
+        # 3) Create a fixed recurring weekly schedule starting 2027-02-01 and confirm multi-month projection
+        st2, loc2 = self.post_form({
+            "nonce": "cal-sched-1", "back": "/calendar?range=month&month=2027-02&day=2027-02-01",
+            "action": "create_schedule",
+            "title": "周一例会复盘",
+            "frequency": "weekly",
+            "interval": "1",
+            "start_local_date": "2027-02-01",
+            "local_time": "09:30",
+            "priority": "2",
+            "due_at_occurrence": "1",
+        })
+        self.assertEqual(st2, 303)
+        self.assertIn("/calendar?range=month&month=2027-02&day=2027-02-01", loc2 or "")
+
+        feb_sched = self.get("/calendar?range=month&month=2027-02&day=2027-02-01")
+        self.assertIn("固定日程", feb_sched)
+        self.assertGreaterEqual(feb_sched.count("周一例会复盘"), 4)  # 4 Mondays in Feb 2027 + rules drawer
+
+        # Also projects into March 2027!
+        mar_sched = self.get("/calendar?range=month&month=2027-03&day=2027-03-01")
+        self.assertIn("2027 年 3 月", mar_sched)
+        self.assertIn("周一例会复盘", mar_sched)
