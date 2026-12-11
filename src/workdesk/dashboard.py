@@ -188,6 +188,26 @@ section.alert{border-color:var(--warn);margin-bottom:10px}section.alert h3{font-
 .tl-sub{font:11.5px/1.4 var(--pb-mono);color:var(--pb-muted);margin-top:3px}
 .tl-noise{margin:2px 0 10px}
 .tl-noise summary{cursor:pointer;font-size:12px;color:var(--pb-muted);padding:4px 2px}
+.tl-task-fold{margin-top:6px;padding-top:5px;border-top:1px dashed var(--pb-line)}
+.tl-task-fold>summary{cursor:pointer;font-size:12px;color:var(--pb-accent);user-select:none;padding:2px 0}
+.tl-task-fold>summary:hover{text-decoration:underline}
+.tl-task-fold .tl-sub-list{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-left:8px;border-left:2px solid var(--pb-line)}
+.tl-sub-row{font-size:12px;line-height:1.45;color:var(--pb-ink-2);padding:2px 0}
+.tl-sub-row .t{font:500 11px/1 var(--pb-mono);color:var(--pb-muted);margin-right:6px;font-variant-numeric:tabular-nums}
+.tl-day-more{margin:4px 0 10px}
+.tl-day-more>summary{cursor:pointer;font-size:12.5px;color:var(--pb-accent);padding:6px 10px;background:var(--pb-panel);border:1px dashed var(--pb-line-strong);border-radius:var(--pb-r);user-select:none}
+.tl-day-fold{margin-top:8px}
+.tl-day-fold>summary.tl-day-head{cursor:pointer;list-style:none;user-select:none;padding:10px 12px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r)}
+.tl-day-fold>summary.tl-day-head::-webkit-details-marker{display:none}
+.tl-day-fold>summary.tl-day-head::before{content:"▸";color:var(--pb-muted);margin-right:2px;transition:transform .12s}
+.tl-day-fold[open]>summary.tl-day-head::before{content:"▾"}
+.line-fold{margin:0}
+.line-fold>summary{cursor:pointer;list-style:none;user-select:none;display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 8px}
+.line-fold>summary::-webkit-details-marker{display:none}
+.line-fold>summary::before{content:"▸";color:var(--pb-muted);font-size:13px;margin-right:2px}
+.line-fold[open]>summary::before{content:"▾"}
+.line-fold>summary h2{display:inline-flex;margin:0}
+.line-fold .line-meta{font-size:12px;color:var(--pb-muted);margin:4px 0 6px}
 .tl-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
 .cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center}
@@ -1707,78 +1727,89 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
 _TL_NOISE_KINDS = frozenset({"focus_set", "focus_cleared", "patched", "event_redacted", "event_revised"})
 
 
+_TL_DAY_VISIBLE_CAP = 6
+
+
+def _extract_session_repo(head: str) -> str:
+    raw = str(head or "").strip()
+    if raw.startswith("【") and "】" in raw:
+        return raw[1:raw.index("】")].strip() or "未命名项目"
+    return raw[:40] or "未命名项目"
+
+
 def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: str | None, today: date) -> str:
-    """Clean chronological day-by-day timeline feed: newest day -> newest HH:MM, merging same-minute
-    same-task bursts (e.g. append_progress + transition DONE) and folding noisy micro-edits."""
+    """Clean chronological day-by-day timeline feed with multi-level folding:
+    1) Coding-progress heartbeats of a task on the same day collapse into 1 repo-grouped foldable card.
+    2) Repeated updates of the same task/work-order on the same day fold under 1 card (latest on top).
+    3) Busy days (>6 tasks) fold older tasks; days older than yesterday collapse by default."""
     if not items:
         return '<p class=wd-empty>这段时间没有记录</p>'
     short_names = _story_names(names, owner_id)
 
-    def _classify(it: dict) -> tuple[str, str, str, bool]:
-        """Return (stripe_cls, badge_label, summary_line, is_noise)."""
+    def _classify(it: dict) -> tuple[str, str, str, bool, dict | None]:
+        """Return (stripe_cls, badge_label, summary_line, is_noise, session_report_dict_or_None)."""
         if it.get("type") == "agent_run":
             st = it.get("status") or ""
             lbl = RUN_KIND_LABELS.get(it.get("kind") or "", "自动执行")
             st_zh = RUN_STATUS_LABELS.get(st, st)
             cls = "ok" if st == "completed" else ("bad" if st == "failed" else "warn")
-            # Completed background runs are noisy unless failed/unknown
-            return cls, lbl, st_zh, (st == "completed")
+            return cls, lbl, st_zh, (st == "completed"), None
 
         kind = it.get("kind") or ""
         if kind in _TL_NOISE_KINDS:
-            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "").strip(), True
+            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "").strip(), True, None
 
         if kind == "state_changed":
             to_st = it.get("to_state") or ""
             zh = STATE_LABELS.get(to_st, to_st or "状态")
             cls = "ok" if to_st == "DONE" else ("bad" if to_st == "BLOCKED" else ("warn" if to_st == "WAITING" else "do"))
-            return cls, zh, (it.get("reason") or "").strip(), False
+            return cls, zh, (it.get("reason") or "").strip(), False, None
         if kind == "created":
-            return "do", "新建", (it.get("reason") or "").strip(), False
+            return "do", "新建", (it.get("reason") or "").strip(), False, None
         if kind == "progress":
             handin = it.get("handin") or {}
             if handin:
                 summary = handin.get("done") or handin.get("did") or ""
-                return "do", "交单汇报", summary[:180], False
+                return "do", "交单汇报", summary[:180], False, None
             pr = it.get("progress")
-            if isinstance(pr, dict) and pr.get("kind") == "session_report":
+            if isinstance(pr, dict) and pr.get("head") and pr.get("session"):
                 facts = dict((a, v) for a, v in (pr.get("facts") or []))
-                bits = []
-                if pr.get("topic"):
-                    bits.append(pr["topic"][:60])
+                bits = [pr["head"]]
                 if facts.get("完成步骤"):
                     bits.append("完成：" + "；".join(facts["完成步骤"][-2:])[:80])
                 elif facts.get("当前焦点"):
                     bits.append(facts["当前焦点"][-1][:80])
                 elif facts.get("已修改"):
                     bits.append(f"修改 {len(facts['已修改'])} 个文件")
-                return "do", "开发进度", " · ".join(bits) or (it.get("summary") or "")[:140], True
+                elif pr.get("topic"):
+                    bits.append(pr["topic"][:60])
+                return "do", "开发进度", " · ".join(bits)[:180], False, pr
             summary = (pr.get("text") if isinstance(pr, dict) else "") or it.get("summary") or it.get("reason") or ""
-            return "do", "进展", summary.strip()[:200], False
+            return "do", "进展", summary.strip()[:200], False, None
         if kind == "handoff":
             f_who = names.get(it.get("from_actor"), it.get("from_actor") or "")
             t_who = names.get(it.get("to_actor"), it.get("to_actor") or "")
             arrow = f"交接：{f_who} → {t_who}" if (f_who or t_who) else "交接"
             note = arrow + (f" · {it['reason']}" if it.get("reason") else "")
-            return "warn", "交接", note.strip(), False
+            return "warn", "交接", note.strip(), False, None
         if kind == "responsibility_changed":
             who_to = short_names.get(it.get("to_actor"), _clean_display_name(names.get(it.get("to_actor"), it.get("to_actor") or "")))
             note = f"派给 {who_to}" + (f" · {it['reason']}" if it.get("reason") else "")
-            return "warn", "派单", note.strip(), False
+            return "warn", "派单", note.strip(), False, None
         if kind.startswith("deliverable_"):
             lbl = KIND_LABELS.get(kind, "交付")
             cls = "ok" if kind == "deliverable_accepted" else ("bad" if kind == "deliverable_rejected" else "do")
             note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
-            return cls, lbl, note[:160], False
+            return cls, lbl, note[:160], False, None
         if kind in ("dependency_added", "dependency_resolved"):
             cls = "ok" if kind == "dependency_resolved" else "warn"
             note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
-            return cls, KIND_LABELS.get(kind, kind), note[:160], False
+            return cls, KIND_LABELS.get(kind, kind), note[:160], False, None
         if kind in ("approval_requested", "approval_decided", "human_action_requested", "human_action_responded"):
-            return "warn", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:160], False
+            return "warn", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:160], False, None
         if kind in ("reminder_set", "reminder_cancelled"):
-            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:140], True
-        return "", KIND_LABELS.get(kind, kind), (it.get("reason") or it.get("summary") or "")[:160], False
+            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:140], True, None
+        return "", KIND_LABELS.get(kind, kind), (it.get("reason") or it.get("summary") or "")[:160], False, None
 
     # Group by local_date preserving newest-first order
     by_day: dict[str, list[dict]] = {}
@@ -1787,35 +1818,36 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
         by_day.setdefault(dkey, []).append(it)
 
     chunks: list[str] = []
-    for dkey in sorted(by_day.keys(), reverse=True):
+    sorted_days = sorted(by_day.keys(), reverse=True)
+    for day_idx, dkey in enumerate(sorted_days):
         day_items = by_day[dkey]
         try:
             d_obj = date.fromisoformat(dkey)
             dow = "周" + "一二三四五六日"[d_obj.weekday()]
             rel = " · 今天" if d_obj == today else (" · 昨天" if d_obj == today - timedelta(days=1) else "")
         except ValueError:
-            dow, rel = "", ""
+            d_obj, dow, rel = None, "", ""
 
-        # Merge same-minute same-task main entries (e.g. progress + DONE transition in one batch)
-        main_entries: list[dict] = []
+        # Step 1: Merge same-minute same-task bursts; collect noise & coding-progress session reports
+        burst_entries: list[dict] = []
         noise_entries: list[dict] = []
         seen_burst: dict[tuple[str, str], dict] = {}
         for it in day_items:
-            cls, badge, note, is_noise = _classify(it)
+            cls, badge, note, is_noise, sess_rep = _classify(it)
             hhmm = _local(it.get("at"), tz, "%H:%M")
             actor_raw = it.get("actor_id") or "agent-run"
             actor = short_names.get(actor_raw) or _clean_display_name(names.get(actor_raw, SYSTEM_NAMES.get(actor_raw, actor_raw)))
             entry = {
                 "hhmm": hhmm, "task_id": it.get("task_id") or "", "title": it.get("title") or "",
                 "cls": cls, "badge": badge, "note": note, "actor": actor,
+                "sess_rep": sess_rep, "task_state": it.get("task_state") or "",
             }
             if is_noise:
                 noise_entries.append(entry)
                 continue
             bkey = (hhmm, entry["task_id"])
             prev = seen_burst.get(bkey)
-            if prev is not None and entry["task_id"]:
-                # Prefer completion / handoff / blocking badges over generic badges, keep both notes
+            if prev is not None and entry["task_id"] and not entry["sess_rep"] and not prev["sess_rep"]:
                 if entry["badge"] in ("完成", "取消", "阻塞", "交接") and prev["badge"] not in ("完成", "取消", "阻塞"):
                     prev["badge"] = entry["badge"]
                     prev["cls"] = entry["cls"]
@@ -1825,10 +1857,23 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 if entry["note"] and entry["note"] not in prev["note"]:
                     prev["note"] = (prev["note"] + " · " + entry["note"]).strip(" ·")[:240]
             else:
-                seen_burst[bkey] = entry
-                main_entries.append(entry)
+                if not entry["sess_rep"]:
+                    seen_burst[bkey] = entry
+                burst_entries.append(entry)
 
-        def _render_entry(en: dict) -> str:
+        # Step 2: Group same-day entries by task_id (newest-first by latest event per task)
+        task_groups: list[list[dict]] = []
+        by_tid: dict[str, list[dict]] = {}
+        for en in burst_entries:
+            key = en["task_id"] or f"__anon_{len(task_groups)}"
+            grp = by_tid.get(key)
+            if grp is None:
+                grp = []
+                by_tid[key] = grp
+                task_groups.append(grp)
+            grp.append(en)
+
+        def _render_simple_entry(en: dict) -> str:
             tlink = f"<a href='{e(url_for('/task/' + en['task_id']))}'>{e(en['title'])}</a>" if en["task_id"] else e(en["title"])
             chip_cls = f" {en['cls']}" if en["cls"] else ""
             note_html = f"<div class=tl-note>{e(en['note'])}</div>" if en["note"] else ""
@@ -1842,24 +1887,142 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 f"</div></div>"
             )
 
-        main_html = "".join(_render_entry(x) for x in main_entries)
+        def _render_task_group(grp: list[dict]) -> str:
+            head = grp[0]
+            tlink = f"<a href='{e(url_for('/task/' + head['task_id']))}'>{e(head['title'])}</a>" if head["task_id"] else e(head["title"])
+            sess_items = [x for x in grp if x.get("sess_rep")]
+            # Pure or dominant coding-progress heartbeat stream -> fold by repo into 1 compact card
+            is_dev_stream = bool(sess_items) and (len(sess_items) >= 3 or len(sess_items) == len(grp) and len(sess_items) >= 2)
+            if is_dev_stream:
+                repos: dict[str, dict] = {}
+                for x in sess_items:
+                    rep = x["sess_rep"]
+                    rname = _extract_session_repo(rep.get("head") or "")
+                    rg = repos.get(rname)
+                    if rg is None:
+                        rg = {"last": x["hhmm"], "first": x["hhmm"], "count": 0, "facts": [], "topic": "", "head": rep.get("head") or "", "note": x["note"]}
+                        repos[rname] = rg
+                    rg["first"] = x["hhmm"]
+                    rg["count"] += 1
+                    views._merge_facts(rg["facts"], rep.get("facts") or [])
+                    if not rg["topic"] and rep.get("topic"):
+                        rg["topic"] = rep["topic"]
+                repo_names = list(repos.keys())
+                preview = "、".join(repo_names[:4]) + (f" 等 {len(repo_names)} 个项目" if len(repo_names) > 4 else "")
+                repo_rows = []
+                for rname, rg in repos.items():
+                    facts = dict((a, v) for a, v in rg["facts"])
+                    span = rg["last"] if rg["first"] == rg["last"] else f"{rg['first']}–{rg['last']}"
+                    bits = [f"{rg['count']} 次上报"]
+                    files = (facts.get("已修改") or []) + (facts.get("发起文件编辑") or [])
+                    if files:
+                        bits.append(f"改 {len(files)} 处文件")
+                    if facts.get("完成步骤"):
+                        bits.append("完成：" + _short(facts["完成步骤"][-1], 45))
+                    elif facts.get("当前焦点"):
+                        bits.append(_short(facts["当前焦点"][-1], 50))
+                    elif rg["topic"]:
+                        bits.append(_short(rg["topic"], 45))
+                    head_lbl = rg["head"] if rg["head"] else rname
+                    repo_rows.append(
+                        f"<div class=tl-sub-row><span class=t>{e(span)}</span>"
+                        f"<b>{e(head_lbl)}</b> · {e(' · '.join(bits))}</div>"
+                    )
+                other_events = [x for x in grp if not x.get("sess_rep")]
+                for x in other_events[:10]:
+                    repo_rows.append(
+                        f"<div class=tl-sub-row><span class=t>{e(x['hhmm'])}</span>"
+                        f"<span class='wd-chip{' ' + x['cls'] if x['cls'] else ''}'>{e(x['badge'])}</span>"
+                        f"{e(x['note'])}</div>"
+                    )
+                fold_html = (
+                    f"<details class=tl-task-fold>"
+                    f"<summary>按项目展开当天 {len(repo_names)} 个仓库摘要（共 {len(grp)} 次记录）</summary>"
+                    f"<div class=tl-sub-list>{''.join(repo_rows)}</div></details>"
+                )
+                return (
+                    f"<div class='tl-item'>"
+                    f"<div class=tl-time>{e(head['hhmm'])}</div>"
+                    f"<div class=tl-main>"
+                    f"<div class=tl-head><span class='wd-chip'>开发进度</span>{tlink}"
+                    f" <span class='wd-chip v'>{len(repo_names)} 个项目 · {len(grp)} 次</span></div>"
+                    f"<div class=tl-note>涉及：{e(preview)}</div>"
+                    f"<div class=tl-sub>{e(head['actor'])}</div>"
+                    f"{fold_html}</div></div>"
+                )
+
+            if len(grp) == 1:
+                return _render_simple_entry(head)
+
+            # Multi-update task on the same day: latest entry on top, remaining folded inside the card
+            rest = grp[1:]
+            chip_cls = f" {head['cls']}" if head["cls"] else ""
+            note_html = f"<div class=tl-note>{e(head['note'])}</div>" if head["note"] else ""
+            sub_rows = []
+            for x in rest[:30]:
+                xc = f" {x['cls']}" if x["cls"] else ""
+                sub_rows.append(
+                    f"<div class=tl-sub-row><span class=t>{e(x['hhmm'])}</span>"
+                    f"<span class='wd-chip{xc}'>{e(x['badge'])}</span>"
+                    f"{e(x['note'] or x['actor'])}</div>"
+                )
+            more_hint = f"<div class=tl-sub-row>另有 {len(rest) - 30} 条更早记录（点标题进任务详情）</div>" if len(rest) > 30 else ""
+            fold_html = (
+                f"<details class=tl-task-fold>"
+                f"<summary>展开该任务当日其余 {len(rest)} 条动态</summary>"
+                f"<div class=tl-sub-list>{''.join(sub_rows)}{more_hint}</div></details>"
+            )
+            return (
+                f"<div class='tl-item{chip_cls}'>"
+                f"<div class=tl-time>{e(head['hhmm'])}</div>"
+                f"<div class=tl-main>"
+                f"<div class=tl-head><span class='wd-chip{chip_cls}'>{e(head['badge'])}</span>{tlink}"
+                f" <span class='wd-chip v'>当日 {len(grp)} 条</span></div>"
+                f"{note_html}"
+                f"<div class=tl-sub>{e(head['actor'])}</div>"
+                f"{fold_html}</div></div>"
+            )
+
+        if not task_groups and not noise_entries:
+            continue
+
+        visible_groups = task_groups[:_TL_DAY_VISIBLE_CAP]
+        hidden_groups = task_groups[_TL_DAY_VISIBLE_CAP:]
+        main_html = "".join(_render_task_group(g) for g in visible_groups)
+        overflow_html = ""
+        if hidden_groups:
+            overflow_html = (
+                f"<details class=tl-day-more>"
+                f"<summary>展开当日其余 {len(hidden_groups)} 项任务动态</summary>"
+                f"<div class=tl-feed>{''.join(_render_task_group(g) for g in hidden_groups)}</div></details>"
+            )
         noise_html = ""
         if noise_entries:
-            n_rows = "".join(_render_entry(x) for x in noise_entries[:30])
+            n_rows = "".join(_render_simple_entry(x) for x in noise_entries[:30])
             noise_html = (
                 f"<details class=tl-noise>"
                 f"<summary>后台心跳与微调记录（{len(noise_entries)} 条，已折叠）</summary>"
                 f"<div class=tl-feed>{n_rows}</div></details>"
             )
-        if not main_entries and not noise_entries:
-            continue
-        day_body = f"<div class=tl-feed>{main_html}</div>" if main_html else ""
-        chunks.append(
-            f"<div class=tl-day-head>"
-            f"<span class=tl-date>{e(dkey)}</span><span class=tl-dow>{e(dow + rel)}</span>"
-            f"<span class=tl-cnt>{len(main_entries)} 条动态</span></div>"
-            f"{day_body}{noise_html}"
-        )
+        day_body = (f"<div class=tl-feed>{main_html}</div>" if main_html else "") + overflow_html + noise_html
+        total_events = sum(len(g) for g in task_groups)
+        cnt_lbl = f"{len(task_groups)} 项任务 · {total_events} 条动态" if total_events != len(task_groups) else f"{len(task_groups)} 条动态"
+        is_recent_day = (d_obj is not None and d_obj >= today - timedelta(days=1)) or day_idx < 2
+        if is_recent_day:
+            chunks.append(
+                f"<div class=tl-day-head>"
+                f"<span class=tl-date>{e(dkey)}</span><span class=tl-dow>{e(dow + rel)}</span>"
+                f"<span class=tl-cnt>{e(cnt_lbl)}</span></div>"
+                f"{day_body}"
+            )
+        else:
+            chunks.append(
+                f"<details class=tl-day-fold>"
+                f"<summary class=tl-day-head>"
+                f"<span class=tl-date>{e(dkey)}</span><span class=tl-dow>{e(dow + rel)}</span>"
+                f"<span class=tl-cnt>{e(cnt_lbl)} · 点击展开</span></summary>"
+                f"{day_body}</details>"
+            )
     return "".join(chunks) or '<p class=wd-empty>这段时间没有记录</p>'
 
 
@@ -2231,7 +2394,7 @@ def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bo
             views._merge_facts(g["facts"], rep.get("facts") or [])
             g["topic"] = rep.get("topic") or g["topic"]
             g["commit"] = rep.get("commit") or g["commit"]
-    for proj, g in sessions.items():
+    def _render_session(proj: str, g: dict) -> str:
         facts = dict((a, v) for a, v in g["facts"])
         span = _local(g["first"], tz, "%H:%M")
         if _local(g["last"], tz, "%H:%M") != span:
@@ -2246,11 +2409,20 @@ def _day_digest(day: dict, line: dict, full_names, tz, owner_id=None, latest: bo
                            f"检查 {len(ok)} 项通过" if ok else "",
                            f"动了 {len(files)} 处文件" if files and done else "") if x]
         branch = f" · {g['branch']}" if g["branch"] else ""
-        out += (f"<div class=digest-head><b>{e(proj)}</b>{e(branch)} <span class=muted>{span}</span></div>"
-                "<dl class=digest>" + _row("做了什么", did_s) 
+        return (f"<div class=digest-head><b>{e(proj)}</b>{e(branch)} <span class=muted>{span}</span></div>"
+                "<dl class=digest>" + _row("做了什么", did_s)
                 + _row("遇到问题", "检查失败：" + "、".join(bad[:3]) if bad else "")
                 + _row("结果", "；".join(res), "还没有")
                 + _row("停在", _short((facts.get("当前焦点") or [""])[-1], 80)) + "</dl>")
+
+    ordered_sessions = sorted(sessions.items(), key=lambda kv: kv[1].get("last") or "", reverse=True)
+    for proj, g in ordered_sessions[:2]:
+        out += _render_session(proj, g)
+    if len(ordered_sessions) > 2:
+        rest = ordered_sessions[2:]
+        preview = "、".join(p for p, _ in rest[:4]) + (" 等" if len(rest) > 4 else "")
+        out += (f"<details class=fold-list><summary>展开当日其余 {len(rest)} 个子项目（{e(preview)}）</summary>"
+                + "".join(_render_session(p, g) for p, g in rest) + "</details>")
     return out or "<p class=muted>只有记录性的变动，见明细</p>"
 
 
@@ -2282,13 +2454,51 @@ def _line_card(line: dict, tz, names) -> str:
                 f"{_day_digest(d, line, names, tz, line.get('owner_id'), latest)}"
                 f"<details class=fold-list><summary>明细 {len(day_steps)} 步</summary>"
                 f"{_day_story(d, names, tz, line.get('owner_id'))}<ul>{detail}</ul></details></li>")
-    days = "".join(render_day(d) for d in reversed(line["days"]))
+    rev_days = list(reversed(line["days"]))
+    latest_day_html = render_day(rev_days[0]) if rev_days else ""
+    earlier_days_html = ""
+    if len(rev_days) > 1:
+        older = rev_days[1:]
+        older_span = (older[-1]["date"][5:] if len(older) == 1
+                      else f"{older[-1]['date'][5:]} → {older[0]['date'][5:]}")
+        earlier_days_html = (
+            f"<details class=fold-list style='margin-top:8px'>"
+            f"<summary>展开更早的 {len(older)} 天记录（{e(older_span)}）</summary>"
+            f"<ol>{''.join(render_day(d) for d in older)}</ol></details>"
+        )
     first, last = _local(line["first_at"], tz, "%m-%d"), _local(line["last_at"], tz, "%m-%d")
     span = first if first == last else f"{first} → {last}"
     earlier = " · 接着更早的记录" if line["earlier"] else ""
     state = STATE_LABELS.get(line.get("state"), line.get("state") or "")
-    return (f"<section class=line><h2><a href='{e(url_for('/task/' + line['task_id']))}'>{e(line['title'])}</a>"
-            f"<span class=tag>{e(state)}</span></h2><div class=meta>{span}{earlier}</div><ol>{days}</ol></section>")
+    total_steps = sum(len(d["steps"]) for d in line["days"])
+    sub_projects = list(dict.fromkeys(
+        _extract_session_repo(rep.get("head") or "")
+        for d in line["days"] for s in d["steps"] for rep in (s.get("reports") or []) if rep.get("head")
+    ))
+    meta_bits = [span]
+    if len(line["days"]) > 1:
+        meta_bits.append(f"{len(line['days'])} 天")
+    if len(sub_projects) > 1:
+        sp_prev = "、".join(sub_projects[:3]) + (" 等" if len(sub_projects) > 3 else "")
+        meta_bits.append(f"{len(sub_projects)} 个子项目（{sp_prev}）")
+    if total_steps > 1:
+        meta_bits.append(f"{total_steps} 步")
+    if earlier:
+        meta_bits.append("接着更早的记录")
+    is_mega = (
+        len(sub_projects) > 2
+        or total_steps > 8
+        or (len(line["days"]) > 1 and line.get("state") not in ("DONE", "CANCELLED"))
+    )
+    open_attr = "" if is_mega else " open"
+    fold_hint = " · 点击展开" if is_mega else ""
+    return (
+        f"<section class=line><details class=line-fold{open_attr}>"
+        f"<summary><h2><a href='{e(url_for('/task/' + line['task_id']))}'>{e(line['title'])}</a>"
+        f"<span class=tag>{e(state)}</span></h2>"
+        f"<span class=meta>{e(' · '.join(meta_bits) + fold_hint)}</span></summary>"
+        f"<ol>{latest_day_html}</ol>{earlier_days_html}</details></section>"
+    )
 
 
 # ------------------------------------------------------------------------------- Projects
