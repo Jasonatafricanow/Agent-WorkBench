@@ -210,9 +210,13 @@ class WakeRunnerTests(unittest.TestCase):
                 )
             self.assertEqual(cwd, str(repo_a))
             settings_doc = json.loads((state_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
+            self.assertIs(settings_doc["enableTerminalSandbox"], False)
             self.assertIn("command(*)", settings_doc["permissions"]["allow"])
             self.assertIn(f"write_file({roots_dir})", settings_doc["permissions"]["allow"])
+            self.assertIn(f"read_file({state_path})", settings_doc["permissions"]["allow"])
+            self.assertIn("read_file(*.dpapi)", settings_doc["permissions"]["deny"])
             self.assertNotIn("write_file(*)", settings_doc["permissions"]["allow"])
+            self.assertNotIn(f"write_file({state_path})", settings_doc["permissions"]["allow"])
             add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--add-dir"]
             self.assertEqual(add_dirs, [str(repo_a)])
 

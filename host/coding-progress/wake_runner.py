@@ -349,8 +349,20 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
         scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
                   for tool in ("read_file", "write_file")]
-        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped]
-        settings_file.write_text(json.dumps({"permissions": {"allow": allow}}, ensure_ascii=False, indent=2), encoding="utf-8")
+        sd = state_dir()
+        sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
+        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
+        deny = agent_cfg.get("deny") or ["read_file(*.dpapi)", "write_file(*.dpapi)"]
+        # Windows terminal sandbox in headless agy adds ~90s latency per run_command; disable by default unless opted in.
+        sandbox_enabled = bool(agent_cfg.get("enable_terminal_sandbox", False))
+        settings_file.write_text(
+            json.dumps(
+                {"enableTerminalSandbox": sandbox_enabled, "permissions": {"allow": allow, "deny": deny}},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
         mode = agent_cfg.get("mode", "accept-edits")
         if mode:
@@ -407,8 +419,18 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
     if agent == "agy":
         settings_file = state_dir() / "agy-wrapup-settings.json"
         scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
-        allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read]
-        settings_file.write_text(json.dumps({"permissions": {"allow": allow}}, ensure_ascii=False, indent=2), encoding="utf-8")
+        sd = state_dir()
+        sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
+        allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read, *sd_reads]
+        deny = ["read_file(*.dpapi)", "write_file(*.dpapi)"]
+        settings_file.write_text(
+            json.dumps(
+                {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
                "--print-timeout", f"{grace_seconds}s", "--settings", str(settings_file)]
         if session_id:
