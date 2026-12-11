@@ -366,6 +366,88 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertTrue(res_loop["allow_wrap_up"])
             self.assertEqual(res_loop["session_id"], "conv-loop-1")
 
+    def test_discover_agy_session_matches_assignment_and_ignores_newer_unrelated_sessions(self):
+        import json
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            brain = home / ".gemini" / "antigravity-cli" / "brain"
+            now = time.time()
+
+            # Target WorkBench session created first
+            target_dir = brain / "3cbfa1d5-target" / ".system_generated" / "logs"
+            target_dir.mkdir(parents=True)
+            target_tr = target_dir / "transcript.jsonl"
+            target_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Assignment ID: wake-target-123"}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(target_tr, (now + 10, now + 10))
+
+            # Newer unrelated concurrent mrmem-eval session
+            other_dir = brain / "c32346d4-other" / ".system_generated" / "logs"
+            other_dir.mkdir(parents=True)
+            other_tr = other_dir / "transcript.jsonl"
+            other_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "pure text LLM endpoint mrmem-eval"}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(other_tr, (now + 30, now + 30))
+
+            with mock.patch.object(wake_runner.Path, "home", return_value=home):
+                sid, tr = wake_runner._discover_agy_session(now, assignment_id="wake-target-123")
+                self.assertEqual(sid, "3cbfa1d5-target")
+                self.assertEqual(tr, target_tr)
+
+                # Must NOT bind an unrelated session when target hasn't written transcript yet
+                sid_missing, tr_missing = wake_runner._discover_agy_session(now, assignment_id="wake-not-started-yet")
+                self.assertIsNone(sid_missing)
+                self.assertIsNone(tr_missing)
+
+    def test_inspect_run_progress_hashes_full_args_for_loop_detection(self):
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            tr_dir = home / ".gemini" / "antigravity-cli" / "brain" / "sess-ssh" / ".system_generated" / "logs"
+            tr_dir.mkdir(parents=True)
+            tr_path = tr_dir / "transcript.jsonl"
+            long_prefix = 'ssh -i "$env:USERPROFILE\\.ssh\\deploy_key" -o BatchMode=yes -o ConnectTimeout=5 dev@198.51.100.10 '
+            records = [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Assignment ID: wake-ssh-1"},
+            ]
+            # 6 distinct commands sharing a >120-char identical prefix -> repeat_count must stay 0
+            for i in range(6):
+                records.append({
+                    "step_index": i + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": long_prefix + f"cmd_{i}"}}],
+                })
+            tr_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            with mock.patch.object(wake_runner.Path, "home", return_value=home):
+                tel, st, sid = wake_runner._inspect_run_progress(
+                    "agy", Path(tmp) / "run.log", time.time() - 10, {"assignment_id": "wake-ssh-1"}
+                )
+            self.assertEqual(sid, "sess-ssh")
+            self.assertEqual(tel["repeat_count"], 0)
+            self.assertEqual(tel["step_count"], 7)
+
+            # Now append 5 truly identical calls -> repeat_count must reach 5
+            for j in range(5):
+                records.append({
+                    "step_index": 7 + j,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": long_prefix + "same_cmd"}}],
+                })
+            tr_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            with mock.patch.object(wake_runner.Path, "home", return_value=home):
+                tel2, _, _ = wake_runner._inspect_run_progress("agy", Path(tmp) / "run.log", time.time() - 10, st)
+            self.assertEqual(tel2["repeat_count"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
