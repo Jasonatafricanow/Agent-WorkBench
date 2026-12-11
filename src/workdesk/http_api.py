@@ -703,7 +703,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     from .device_ui import render
                     page = render(app.db, app.owner_actor, now, csrf, notice(q))
                     return self._send(200, page.encode("utf-8"), "text/html")
-                quick, people, recent, proj_list, team, all_members, enrolled, heartbeats = "", [], [], [], [], [], [], {}
+                quick, people, recent, proj_list, team, all_members, enrolled, heartbeats, merge_targets = "", [], [], [], [], [], [], {}, []
                 if owner and (route.startswith("/task/") or route in ("/", "/dashboard")):
                     with closing(connect(app.db)) as conn:
                         people = assignable(conn, actor.workspace_id)
@@ -723,6 +723,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             """SELECT p.id, p.display_name FROM memberships m JOIN principals p ON p.id=m.principal_id
                                WHERE m.workspace_id=? AND m.active=1 AND p.active=1 ORDER BY p.display_name""",
                             (actor.workspace_id,))]
+                        if route.startswith("/task/"):
+                            merge_targets = [(r[0], r[1], r[2]) for r in conn.execute(
+                                """SELECT id, title, state FROM tasks
+                                   WHERE workspace_id=? AND state != 'CANCELLED'
+                                   ORDER BY state='DONE', priority ASC, updated_at DESC LIMIT 80""",
+                                (actor.workspace_id,))]
                     filter_qs = urlencode({k: v for k, v in (("q", search.strip()), ("project", narrow["project"])) if v})
                     back_path = (route if route.startswith("/task/") else "/") + (f"?{filter_qs}" if filter_qs else "")
                     quick = quick_add_form(csrf, back=back_path, people=people, recent=recent, projects=proj_list,
@@ -731,7 +737,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     page = render_task(app.tasks, actor, app.db, route[len("/task/"):], now,
                                        owner_panel=(lambda t, slot, tz: task_panel(csrf, dict(
                                            t, people=people, recent=recent, projects=proj_list, team=team, executors=enrolled,
-                                           heartbeats=heartbeats, all_members=all_members, owner_id=actor.principal_id), slot, tz))
+                                           heartbeats=heartbeats, all_members=all_members, owner_id=actor.principal_id,
+                                           merge_targets=merge_targets), slot, tz))
                                        if owner else None,
                                        notice=notice(q) if owner else "", owner_html=quick, owner_csrf=csrf,
                                        search=search, project=narrow["project"],
@@ -779,6 +786,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 back = "/"
             try:
                 result = "ok=" + quote(app.owner_form(form))
+                if form.get("action") == "merge_task":
+                    tgt = (form.get("target_task_id") or "").strip()
+                    if tgt and all(ch.isalnum() or ch in ("-", "_") for ch in tgt):
+                        back = f"/task/{tgt}"
             except WorkbenchError as exc:
                 result = "err=" + quote(str(exc)[:300])
             except (ValueError, TypeError, KeyError) as exc:

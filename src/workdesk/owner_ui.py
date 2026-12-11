@@ -165,6 +165,26 @@ def merge_duplicate_progress_form(csrf: str, task_id: str, back: str = "/") -> s
             "<button>合并连续重复的进展</button></form>")
 
 
+def merge_task_form(csrf: str, task_id: str, version: int,
+                    candidates: list[tuple[str, str, str]], back: str = "/") -> str:
+    """Merge this task into another non-cancelled task in the workspace."""
+    others = [(cid, title, state) for cid, title, state in candidates if cid != task_id]
+    if not others:
+        return ""
+    opts = "".join(
+        f"<option value='{e(cid)}'>[{e(STATE_LABELS.get(state, state))}] {e(title[:60])}</option>"
+        for cid, title, state in others
+    )
+    return ("<details class=edit><summary>将本任务合并到另一任务</summary>"
+            + _post(
+                csrf, back,
+                f"<select name=target_task_id required aria-label='目标任务'><option value=''>选择要并入的目标任务…</option>{opts}</select>"
+                "<input type=text name=reason placeholder='合并说明（可选）' maxlength=300>"
+                "<button class=danger>确认合并并关闭当前任务</button>",
+                action="merge_task", task_id=task_id, version=version,
+            ) + "</details>")
+
+
 def today_focus_button(csrf: str, task_id: str, back: str = "/") -> str:
     return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='focus', slot='NOW', task_id=task_id)}"
@@ -517,9 +537,12 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
         resp_controls = f"<div class=meta>委托控制</div>{resp_controls}"
 
     merge_btn = merge_duplicate_progress_form(csrf, tid, back=back)
+    merge_task = ""
+    if state != "CANCELLED":
+        merge_task = merge_task_form(csrf, tid, task["version"], task.get("merge_targets") or [], back=back)
     return (f"<section class=owner><h2>处理</h2>{progress}{who}{hand}<div class=row>{take}{buttons}</div>"
             f"<div class=meta>焦点</div><div class=row>{focus}</div>{resp_controls}{edit}{rem_form}{com_form}{dlv_form}{watch_form}"
-            f"<div class=meta style='margin-top:8px'>记录整理</div><div class=row>{merge_btn}</div></section>")
+            f"<div class=meta style='margin-top:8px'>记录整理</div><div class=row>{merge_btn}</div>{merge_task}</section>")
 
 
 def _holder_of(form: dict, people: dict[str, str] | None) -> tuple[str | None, str] | None:
@@ -812,6 +835,12 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
     if action == "merge_duplicate_progress":
         return [{"op": "merge_duplicate_progress", "task_id": form.get("task_id", ""),
                  **base, "reason": reason or "合并重复的进展记录"}], "已合并重复的进展"
+    if action == "merge_task":
+        target_id = (form.get("target_task_id") or "").strip()
+        if not target_id:
+            raise InvalidOperation("请选择要并入的目标任务", field="target_task_id")
+        return [{"op": "merge_tasks", "task_id": form.get("task_id", ""), "expected_version": version,
+                 "target_task_id": target_id, **base, "reason": reason or "主人在工作台合并重复任务"}], "已将任务合并到目标任务"
     if action == "create_schedule":
         interval_raw = (form.get("interval") or "1").strip()
         if not interval_raw.isdigit() or int(interval_raw) < 1:
