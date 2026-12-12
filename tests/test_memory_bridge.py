@@ -433,6 +433,30 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(seen[-1][0], "/v1/memory/add")
         self.assertTrue(seen[-1][1]["window_sha256"])
 
+    def test_truespan_env_precedence_allows_instant_rollback_to_legacy(self):
+        """Keeping legacy MRMEM_URL/MRMEM_TOKEN alongside MRMEM_TRUESPAN_URL/TOKEN enables 1-line rollback."""
+        import os
+        from unittest.mock import patch
+        from workdesk.memory_bridge import MemoryBridge
+
+        env_both = {
+            "MRMEM_URL": "http://127.0.0.1:8880",
+            "MRMEM_TOKEN": "legacy-tok-8880",
+            "MRMEM_TRUESPAN_URL": "http://mrmem-truespan-v41:8765",
+            "MRMEM_TRUESPAN_TOKEN": "truespan-tok-8882",
+        }
+        with patch.dict(os.environ, {**env_both, "WORKBENCH_MRMEM_API_MODE": "truespan_v41"}, clear=False):
+            b_ts = MemoryBridge(self.db)
+            self.assertEqual(b_ts._api_mode, "truespan_v41")
+            self.assertEqual(b_ts._url, "http://mrmem-truespan-v41:8765")
+            self.assertEqual(b_ts._token, "truespan-tok-8882")
+
+        with patch.dict(os.environ, {**env_both, "WORKBENCH_MRMEM_API_MODE": "legacy"}, clear=False):
+            b_leg = MemoryBridge(self.db)
+            self.assertEqual(b_leg._api_mode, "legacy")
+            self.assertEqual(b_leg._url, "http://127.0.0.1:8880")
+            self.assertEqual(b_leg._token, "legacy-tok-8880")
+
 
 if __name__ == "__main__":
     unittest.main()
