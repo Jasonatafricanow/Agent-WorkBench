@@ -188,46 +188,65 @@ class CalendarAndDeferTests(Base):
         self.assertIn("隐藏已完成任务", html_shown)
 
     def test_calendar_month_cells_use_clamped_event_pills_and_overflow_link(self):
-        for idx in range(4):
+        for idx in range(3):
             self.task(
                 f"cal-pill-{idx}",
-                title=f"长日程条目-{idx}：用于检验月历单元格双行截断与溢出折叠",
+                title=f"长日程条目-{idx}：用于检验月历单元格双行截断与折叠窗口",
                 state="READY",
                 soft_due_at=f"2027-02-20T0{idx + 1}:00:00Z",
             )
+        done_tid = self.task(
+            "cal-pill-done",
+            title="已完成日程条目：应当在日历上有已完成标识",
+            state="READY",
+            soft_due_at="2027-02-20T06:00:00Z",
+        )
+        self.apply(self.owner, "cal-pill-close", {
+            "op": "transition", "task_id": done_tid, "expected_version": 1, "to": "DONE",
+            "evidence_type": "explicit_user", "source_ref": "cli://done", "reason": "done",
+        })
         html = self.get("/calendar?range=month&month=2027-02&day=2027-02-20")
         self.assertIn("grid-template-rows:auto", html)
         self.assertIn("class='cal-ev soft'", html)
         self.assertIn("class=cal-ev-t", html)
-        self.assertIn("+1 项", html)
-        # All 4 events still appear in the focused agenda card below the grid
-        for idx in range(4):
+        self.assertIn("<details class=cal-day-fold>", html)
+        self.assertIn("+2 项 · 查看全部 4 项", html)
+        self.assertIn("class=cal-pop", html)
+        self.assertIn("✓ 已完成", html)
+        self.assertIn("含已完成 1", html)
+        self.assertIn("已完成日程条目：应当在日历上有已完成标识", html)
+        # All 3 open + 1 done events appear inside the quick-view popover and agenda card
+        for idx in range(3):
             self.assertIn(f"长日程条目-{idx}", html)
 
     def test_projects_balanced_columns_compact_list_and_standing_fold(self):
-        p_tall = self.apply(self.owner, "p-tall", {
+        p_s1 = self.apply(self.owner, "p-s1", {
             "op": "create_project", "title": "项目甲", "evidence_type": "explicit_user",
         })[0]["project_id"]
-        p_s1 = self.apply(self.owner, "p-s1", {
+        p_s2 = self.apply(self.owner, "p-s2", {
             "op": "create_project", "title": "项目乙", "evidence_type": "explicit_user",
         })[0]["project_id"]
-        p_s2 = self.apply(self.owner, "p-s2", {
+        p_s3 = self.apply(self.owner, "p-s3", {
             "op": "create_project", "title": "项目丙", "evidence_type": "explicit_user",
+        })[0]["project_id"]
+        p_tall = self.apply(self.owner, "p-tall", {
+            "op": "create_project", "title": "项目戊", "evidence_type": "explicit_user",
         })[0]["project_id"]
         p_dev = self.apply(self.owner, "p-dev", {
             "op": "create_project", "title": "开发进度", "evidence_type": "explicit_user",
         })[0]["project_id"]
 
-        for i in range(5):
-            self.task(f"tall-{i}", title=f"甲任务-{i}", state="READY", project_id=p_tall)
-        self.task("s1-0", title="乙任务-0", state="INBOX", project_id=p_s1, official_due_at="2027-03-10T10:00:00Z")
+        self.task("s1-0", title="甲任务-0", state="INBOX", project_id=p_s1, official_due_at="2027-03-10T10:00:00Z")
         self.task(
             "s2-0",
-            title="丙任务-0",
+            title="乙任务-0",
             state="WAITING",
             project_id=p_s2,
             waiting_on={"awaited_outcome": "等待确认"},
         )
+        self.task("s3-0", title="丙任务-0", state="READY", project_id=p_s3)
+        for i in range(6):
+            self.task(f"tall-{i}", title=f"戊任务-{i}", state="READY", project_id=p_tall)
         self.task("dev-0", title="DemoAgent · HostA 开发进度", state="DOING", project_id=p_dev)
 
         html = self.get("/projects")
@@ -239,5 +258,11 @@ class CalendarAndDeferTests(Base):
         self.assertIn("官方 03-10", html)
         self.assertIn("开发进度卡（1 个项目，已折叠）", html)
         before_dev = html.split("开发进度卡（1 个项目，已折叠）", 1)[0]
-        self.assertIn("项目甲", before_dev)
+        self.assertIn("项目戊", before_dev)
         self.assertNotIn("DemoAgent · HostA 开发进度", before_dev)
+        # LPT places the tallest project alone in col 1 while packing the 3 short projects into col 2
+        cols = before_dev.split("<div class=proj-col>")[1:]
+        self.assertEqual(len(cols), 2)
+        self.assertIn("项目戊", cols[0])
+        self.assertIn("项目甲", cols[1])
+        self.assertIn("项目乙", cols[1])

@@ -70,19 +70,23 @@ def _hour(ts: str, tz: ZoneInfo) -> str:
 
 
 def calendar(database: str | Path, *, actor: ActorContext, start: str, end: str,
-             project_id: str | None = None, requester_id: str | None = None) -> dict:
+             project_id: str | None = None, requester_id: str | None = None,
+             include_done: bool = False) -> dict:
     """Official dues, soft dues, planned starts, follow-ups and human requests in [start, end), each its
-    own item. Requesters only get their own requests' official dues and the human requests addressed to them."""
+    own item. Requesters only get their own requests' official dues and the human requests addressed to them.
+    When include_done=True, completed (DONE) tasks with scheduled dates are included so the calendar can
+    mark them as done instead of silently hiding them."""
     start, end = _window(start, end)
     conn, role, tz = _open(database, actor)
     with closing(conn):
         where, args = _task_filter(conn, actor, role, project_id, requester_id)
         ws, member = actor.workspace_id, role in READ_ALL_ROLES
         items = []
+        state_clause = "t.state != 'CANCELLED'" if include_done else "t.state NOT IN ('DONE','CANCELLED')"
         for r in conn.execute(
                 f"""SELECT t.id, t.title, t.state, t.official_due_at, t.official_due_local, t.soft_due_at,
                            t.planned_start_at FROM tasks t
-                    WHERE t.workspace_id=? AND t.state NOT IN ('DONE','CANCELLED') {where}
+                    WHERE t.workspace_id=? AND {state_clause} {where}
                     AND (t.official_due_at >= ? AND t.official_due_at < ? OR t.soft_due_at >= ? AND t.soft_due_at < ?
                          OR t.planned_start_at >= ? AND t.planned_start_at < ?)""",
                 (ws, *args, start, end, start, end, start, end)):
