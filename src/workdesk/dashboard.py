@@ -39,19 +39,31 @@ nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid 
 nav a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
 .sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
 section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:16px 18px}
-section.proj-card{position:relative;padding-left:20px;overflow:hidden;display:flex;flex-direction:column}
+section.proj-card{position:relative;padding:14px 16px 14px 20px;overflow:hidden;display:flex;flex-direction:column;gap:4px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r)}
 section.proj-card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-line-strong)}
 section.proj-card.active:before{background:var(--pb-accent)}
 section.proj-card.done:before{background:var(--pb-ok)}
 section.proj-card.unassigned{grid-column:1 / -1}
-section.proj-card h2{display:flex;align-items:center;gap:6px;font-size:16px;color:var(--ink);margin:0 0 6px}
-.proj-grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));align-items:start}
-.proj-fold{margin-top:8px;border-top:1px dashed var(--line);padding-top:6px}
+section.proj-card h2{display:flex;align-items:center;gap:6px;font-size:16px;color:var(--ink);margin:0 0 2px}
+.proj-grid{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+.proj-col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.proj-list{display:flex;flex-direction:column;border-top:1px solid var(--pb-line);margin-top:6px}
+.proj-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 2px;border-bottom:1px solid var(--pb-line);font-size:13.5px}
+.proj-item:last-child{border-bottom:0}
+.proj-item-t{min-width:0;line-height:1.45;overflow-wrap:anywhere}
+.proj-item-t a{color:var(--pb-ink);text-decoration:none;border-bottom:1px solid transparent}
+.proj-item-t a:hover{color:var(--pb-accent);border-bottom-color:var(--pb-accent)}
+.proj-item-r{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.proj-item-r .wd-chip{margin-right:0}
+.proj-exec{font-size:12px;color:var(--pb-muted)}
+.proj-fold{margin-top:6px;border-top:1px dashed var(--line);padding-top:6px}
 .proj-fold summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none}
 .proj-fold summary:hover{color:var(--ink)}
 .proj-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px}
 .proj-bar a.btn{font-size:12px;padding:4px 10px;border-radius:var(--pb-r);border:1px solid var(--line);background:var(--card);color:var(--ink);text-decoration:none}
 .proj-bar a.btn:hover{border-color:var(--accent);color:var(--accent)}
+@media (max-width:860px){.proj-grid{grid-template-columns:1fr}}
+@media (max-width:640px){.proj-item{grid-template-columns:1fr;gap:4px}.proj-item-r{flex-wrap:wrap}}
 section.line{position:relative;padding:16px 18px 16px 20px;overflow:hidden}
 section.line:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-accent)}
 .task-card{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r-lg);padding:24px 28px;min-width:0;max-width:100%;overflow-wrap:anywhere}
@@ -259,24 +271,35 @@ details.fold-list>summary:hover,details.proj-fold>summary:hover,details.ag-fold>
 .ag-err-top .when{margin-left:auto;font:11.5px/1 var(--pb-mono);color:var(--pb-muted)}
 .ag-err-msg{font-size:12.5px;color:var(--pb-ink-2);margin-top:4px;line-height:1.45;overflow-wrap:anywhere}
 .ag-sec{margin-bottom:14px}
-.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
-.cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center}
-.cal-cell{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:8px;min-height:92px;font-size:12px;transition:border-color .12s}
-.cal-cell.today{border-color:var(--accent);box-shadow:inset 0 2px 0 var(--accent)}
-.cal-cell.selected{border-color:var(--ink);background:var(--pb-surface-alt)}
-.cal-cell .d{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:4px}
-.cal-cell .d a{border-bottom:0}
+.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;grid-template-rows:auto;grid-auto-rows:minmax(108px,auto)}
+.cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center;min-height:0}
+.cal-cell{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:7px 8px;min-height:108px;min-width:0;font-size:12px;display:flex;flex-direction:column;gap:4px;overflow:hidden;transition:border-color .12s}
+.cal-cell.today{border-color:var(--accent);background:var(--pb-accent-soft);box-shadow:inset 0 2px 0 var(--accent)}
+.cal-cell.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.cal-cell.today.selected{background:var(--pb-accent-soft);box-shadow:inset 0 2px 0 var(--accent),0 0 0 1px var(--accent)}
+.cal-cell .d{display:flex;justify-content:space-between;align-items:center;gap:4px;font-weight:600;font-size:12.5px;margin-bottom:2px}
+.cal-cell .d a{border-bottom:0;color:var(--ink);display:inline-flex;align-items:center;gap:4px}
 .cal-cell .d a:hover{color:var(--accent)}
-.cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:92px;opacity:.4}
-.cal-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px}
+.cal-ev-list{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none}
+.cal-ev{display:block;padding:4px 6px;border-radius:4px;background:var(--pb-surface-alt);border-left:2.5px solid var(--pb-accent);text-decoration:none;color:var(--pb-ink);font-size:11.5px;line-height:1.35;overflow:hidden;transition:background .12s}
+.cal-ev:hover{background:var(--pb-hover)}
+.cal-ev.official{border-left-color:var(--pb-mark);background:var(--pb-mark-soft)}
+.cal-ev.soft{border-left-color:var(--pb-warn);background:var(--pb-warn-soft)}
+.cal-ev.follow{border-left-color:var(--pb-ok);background:var(--pb-ok-soft)}
+.cal-ev.sched{border-left-color:var(--pb-accent);background:var(--pb-accent-soft)}
+.cal-ev-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;font:10px/1.2 var(--pb-mono);color:var(--pb-muted);margin-bottom:2px}
+.cal-ev-t{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;font-weight:500}
+.cal-more{font-size:11px;color:var(--pb-accent);text-decoration:none;padding:1px 4px}
+.cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:108px;opacity:.38}
+.cal-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px}
 .cal-nav{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .cal-nav a.btn,.cal-nav button{font:inherit;font-size:12px;padding:4px 10px;border-radius:var(--pb-r);border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;text-decoration:none}
 .cal-nav a.btn:hover,.cal-nav button:hover{border-color:var(--accent);color:var(--accent)}
 .cal-nav input[type=month],.cal-nav input[type=date]{font:inherit;font-size:12px;padding:3px 8px;border:1px solid var(--line);border-radius:var(--pb-r);background:var(--card);color:var(--ink)}
 .cal-nav .cal-title{font-weight:700;font-size:15px;padding:0 4px}
-.cal-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin:12px 0 14px}
-.cal-actions details.edit{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:10px 14px}
-.cal-actions details.edit summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink)}
+.cal-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px;margin:8px 0 12px}
+.cal-actions details.edit{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:7px 12px}
+.cal-actions details.edit summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--ink)}
 .cal-actions details.edit form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
 .cal-actions details.edit input,.cal-actions details.edit select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid var(--line);border-radius:var(--pb-r);background:var(--bg);color:var(--ink)}
 .cal-actions details.edit button{font:inherit;font-size:12px;padding:5px 12px;border-radius:var(--pb-r);border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
@@ -1853,7 +1876,9 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         qs = urlencode({k: v for k, v in params.items() if v})
         return url_for(f"/calendar?{qs}" if qs else "/calendar")
 
-    def item(i):
+    _CAL_CELL_CAP = 3
+
+    def _cal_ev(i):
         cls, label = CAL_TAGS.get(i["type"], ("", i["type"]))
         if i.get("task_id"):
             target = e(url_for(f"/task/{i['task_id']}"))
@@ -1864,8 +1889,23 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         date_only = i["type"] == "official_due" and len(i.get("local_date") or "") == 10 and \
             _local(i["at"], tz, "%H:%M:%S") == "23:59:59"
         when = "" if date_only else _local(i["at"], tz, "%H:%M")
-        extra = f" · 给 {e(names.get(i.get('recipient_id'), ''))}" if i["type"] == "follow_up" else ""
-        return f"<span class='tag {cls}'>{label}</span><a href='{target}'>{e(i['title'])}</a><span class=meta> {when}{extra}</span>"
+        who = names.get(i.get("recipient_id"), "") if i["type"] == "follow_up" else ""
+        right_meta = " · ".join(p for p in (when, f"给 {who}" if who else "") if p)
+        tip = " · ".join(p for p in (label, i["title"], right_meta) if p)
+        right_html = f"<span>{e(right_meta)}</span>" if right_meta else ""
+        return (
+            f"<a class='cal-ev {cls}' href='{target}' title='{e(tip)}'>"
+            f"<div class=cal-ev-meta><span>{e(label)}</span>{right_html}</div>"
+            f"<div class=cal-ev-t>{e(i['title'])}</div></a>"
+        )
+
+    def _cal_cell_items(day_items, day_href):
+        if not day_items:
+            return ""
+        shown = "".join(_cal_ev(i) for i in day_items[:_CAL_CELL_CAP])
+        more = (f"<a class=cal-more href='{day_href}'>+{len(day_items) - _CAL_CELL_CAP} 项</a>"
+                if len(day_items) > _CAL_CELL_CAP else "")
+        return f"<div class=cal-ev-list>{shown}{more}</div>"
 
     def _cal_item_line(i):
         cls, label = CAL_TAGS.get(i["type"], ("", i["type"]))
@@ -1978,16 +2018,17 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
             key = day.isoformat()
             info = weight.get(key)
             badge = (f"<span class='{'warn' if info['overloaded'] else 'meta'}'>负荷 {info['load']}</span>" if info else "")
-            items_html = _list(by_day.get(key, []), item, empty="") if by_day.get(key) else ""
+            day_href = e(_cal_url(range="month", month=cur_month, day=key))
+            items_html = _cal_cell_items(by_day.get(key, []), day_href)
             cls_bits = ["cal-cell"]
             if day == today:
                 cls_bits.append("today")
             if day == picked_day:
                 cls_bits.append("selected")
-            day_href = e(_cal_url(range="month", month=cur_month, day=key))
+            today_chip = "<span class='wd-chip do'>今天</span>" if day == today else ""
             cells.append(
                 f"<div class='{' '.join(cls_bits)}'><div class=d>"
-                f"<a href='{day_href}' title='选择 {e(key)}'>{day.day} 日{' · 今天' if day == today else ''}</a>"
+                f"<a href='{day_href}' title='选择 {e(key)}'>{day.day} 日{today_chip}</a>"
                 f"{badge}</div>{items_html}</div>"
             )
             day += timedelta(days=1)
@@ -2894,6 +2935,15 @@ def _line_card(line: dict, tz, names) -> str:
 # ------------------------------------------------------------------------------- Projects
 _PROJ_VISIBLE_CAP = 6
 _PROJ_STATE_ORDER = {"BLOCKED": 0, "DOING": 1, "WAITING": 2, "READY": 3, "INBOX": 4, "DONE": 5, "CANCELLED": 6}
+_PROJ_STATE_CHIP = {
+    "BLOCKED": "bad",
+    "DOING": "do",
+    "READY": "do",
+    "WAITING": "warn",
+    "DONE": "ok",
+    "CANCELLED": "",
+    "INBOX": "",
+}
 
 
 def render_projects(tasks, actor, database: str, now: str, *, project: str | None = None,
@@ -2903,24 +2953,28 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
     pool = views.projects(database, actor=actor, project_id=project, requester_id=requester)["projects"]
 
     def _task_row(t):
+        st = t.get("state") or ""
+        st_cls = _PROJ_STATE_CHIP.get(st, "")
+        st_lbl = STATE_LABELS.get(st, st)
+        exec_name = _clean_display_name(names.get(t.get("executor_id"), t.get("executor_id") or ""))
+        due_txt = t.get("official_due_local") or (_local(t["official_due_at"], tz, "%m-%d") if t.get("official_due_at") else "")
+        due_chip = f"<span class='wd-chip warn'>官方 {e(due_txt)}</span>" if due_txt else ""
+        exec_html = f"<span class=proj-exec>{e(exec_name)}</span>" if exec_name else ""
         return (
-            f"<tr><td><a href='{e(url_for('/task/' + t['id']))}'>{e(t['title'])}</a></td>"
-            f"<td>{STATE_LABELS.get(t['state'], t['state'])}</td>"
-            f"<td>{e(_clean_display_name(names.get(t.get('executor_id'), t.get('executor_id') or '')))}</td>"
-            f"<td class=num>{e(t.get('official_due_local') or _local(t['official_due_at'], tz, '%m-%d'))}</td></tr>"
+            f"<div class=proj-item>"
+            f"<div class=proj-item-t><a href='{e(url_for('/task/' + t['id']))}'>{e(t['title'])}</a></div>"
+            f"<div class=proj-item-r>{due_chip}<span class='wd-chip {st_cls}'>{e(st_lbl)}</span>{exec_html}</div>"
+            f"</div>"
         )
 
     def _tbl(task_rows):
-        rows_html = "".join(_task_row(t) for t in task_rows)
-        return (f"<div class=table-scroll><table class=proj-tbl>"
-                f"<tr><th>任务</th><th>状态</th><th>执行人</th><th class=num>官方期限</th></tr>"
-                f"{rows_html}</table></div>")
+        return "<div class=proj-list>" + "".join(_task_row(t) for t in task_rows) + "</div>"
 
     def card(p):
         done, total = p["progress"]["done"], p["progress"]["total"]
         pct = int(100 * done / total) if total else 0
         counts = " · ".join(f"{STATE_LABELS.get(k, k)} {v}" for k, v in sorted(p["counts"].items()))
-        due = _local(p["next_official_due"], tz, "%m-%d") if p["next_official_due"] else "—"
+        due_bit = f" · 最近官方期限 {_local(p['next_official_due'], tz, '%m-%d')}" if p["next_official_due"] else ""
 
         all_tasks = list(p["tasks"])
         open_tasks = sorted(
@@ -2962,9 +3016,43 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
         else:
             card_cls = "proj-card unassigned"
         return (f"<section class='{card_cls}'><h2>{st_tag}{e(p['title'])}</h2>{goal}"
-                f"<div class=meta>进度 {done}/{total} · 最近官方期限 {due}{blocked}</div>"
+                f"<div class=meta>进度 {done}/{total}{due_bit}{blocked}</div>"
                 f"<div class=bar><i style='width:{pct}%'></i></div><div class=meta>{counts}</div>"
                 f"{table}{more_html}{done_html}{edit}</section>")
+
+    def _card_weight(p):
+        open_cnt = sum(1 for t in p["tasks"] if t.get("state") not in ("DONE", "CANCELLED"))
+        closed_cnt = len(p["tasks"]) - open_cnt
+        w = 3.0 + min(open_cnt, _PROJ_VISIBLE_CAP) * 1.4
+        if p.get("goal"):
+            w += 1.5
+        if open_cnt > _PROJ_VISIBLE_CAP:
+            w += 1.0
+        if closed_cnt:
+            w += 1.0
+        return w
+
+    def _render_grid(items, *, extra_style: str = ""):
+        named = [p for p in items if p.get("id")]
+        unassigned = [p for p in items if not p.get("id")]
+        style_attr = f" style='{extra_style}'" if extra_style else ""
+        if len(named) >= 2:
+            col_l, col_r = [], []
+            wl, wr = 0.0, 0.0
+            for p in named:
+                w = _card_weight(p)
+                if wl <= wr:
+                    col_l.append(card(p))
+                    wl += w
+                else:
+                    col_r.append(card(p))
+                    wr += w
+            inner = (f"<div class=proj-col>{''.join(col_l)}</div>"
+                     f"<div class=proj-col>{''.join(col_r)}</div>"
+                     + "".join(card(p) for p in unassigned))
+        else:
+            inner = "".join(card(p) for p in named) + "".join(card(p) for p in unassigned)
+        return f"<div class=proj-grid{style_attr}>{inner}</div>"
 
     extra_q = {"show_done": "1"} if show_done else {}
     form = _filters("/projects", actor, database, {"project": project, "requester": requester}, extra_q)
@@ -2975,24 +3063,37 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
     bar = f"<div class=proj-bar>{form}{toggle_btn}</div>"
 
     create = project_create_form(owner_csrf, back="/projects") if owner_csrf else ""
-    # Default: active/paused live in the main grid; done/cancelled fold away so they stop pulling attention.
+    # Default: active/paused live in the main grid; standing dev-progress and done/cancelled fold away.
     # The filter stays authoritative: if the owner has picked a specific project, show whatever matched.
     def _is_closed(p):
         return p.get("state") in ("done", "cancelled")
+
+    def _is_standing_project(p):
+        if not p.get("id"):
+            return False
+        if (p.get("title") or "").strip() == "开发进度":
+            return True
+        ts = p.get("tasks") or []
+        return bool(ts) and all((t.get("title") or "").strip().endswith("开发进度") for t in ts)
+
     if project:
-        active_pool, closed_pool = pool, []
+        active_pool, standing_pool, closed_pool = pool, [], []
     else:
-        active_pool = [p for p in pool if not _is_closed(p)]
         closed_pool = [p for p in pool if _is_closed(p)]
-    active_html = (f"<div class=proj-grid>{''.join(card(p) for p in active_pool)}</div>"
-                   if active_pool else '<p class="empty">没有进行中的项目</p>')
+        standing_pool = [p for p in pool if not _is_closed(p) and _is_standing_project(p)]
+        active_pool = [p for p in pool if not _is_closed(p) and not _is_standing_project(p)]
+    active_html = (_render_grid(active_pool) if active_pool else '<p class="empty">没有进行中的项目</p>')
+    standing_html = ""
+    if standing_pool:
+        standing_html = (f"<details class='owner' style='margin-top:12px'>"
+                         f"<summary>开发进度卡（{len(standing_pool)} 个项目，已折叠）</summary>"
+                         f"{_render_grid(standing_pool, extra_style='margin-top:8px')}</details>")
     closed_html = ""
     if closed_pool:
-        closed_cards = "".join(card(p) for p in closed_pool)
         closed_html = (f"<details class='owner' style='margin-top:12px'>"
                        f"<summary>已完成/已取消的项目（{len(closed_pool)}）</summary>"
-                       f"<div class=proj-grid style='margin-top:8px'>{closed_cards}</div></details>")
-    body = notice + create + bar + active_html + closed_html
+                       f"{_render_grid(closed_pool, extra_style='margin-top:8px')}</details>")
+    body = notice + create + bar + active_html + standing_html + closed_html
     totals = _spine_totals([("进行/活跃", len(active_pool), ""), ("已完成/取消", len(closed_pool), "")])
     return _sheet_page("项目池", "projects", body, now, tz,
                        dek="每个项目默认只显示前 6 条未完成任务，已完成项默认折叠隐藏", owner=owner, spine_extra=totals)
