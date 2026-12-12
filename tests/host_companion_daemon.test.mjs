@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createProseGenerator } from '../host/mind-runtime-companion/daemon.mjs';
+import { createIdleMemorySleepHook, createProseGenerator } from '../host/mind-runtime-companion/daemon.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DAEMON_PATH = path.join(REPO_ROOT, 'host', 'mind-runtime-companion', 'daemon.mjs');
@@ -218,4 +218,72 @@ test('daemon --once exits 0 on quiet tick and exits 1 on unreachable MR_HTTP_URL
   } finally {
     await mr.close();
   }
+});
+
+test('createIdleMemorySleepHook respects mode/idle threshold/pending writes and logs non-fatal warnings on failure', async () => {
+  // 1. No-op under legacy default mode
+  const legacyHook = createIdleMemorySleepHook({ WORKBENCH_MRMEM_API_MODE: 'legacy' });
+  legacyHook.noteWrite(1000);
+  const legRes = await legacyHook.maybeRunIdleSleep(10_000_000);
+  assert.equal(legRes.triggered, false);
+  assert.equal(legRes.reason, 'mode_not_truespan_v41');
+
+  // 2. Fires once after idle threshold when new writes exist under truespan_v41
+  const calls = [];
+  const warns = [];
+  let failSleep = false;
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (failSleep) {
+      return { ok: false, status: 503, json: async () => ({ error: 'sidecar_busy' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok', healthy: true }) };
+  };
+  const mockLogger = { warn: (msg) => warns.push(msg) };
+
+  const hook = createIdleMemorySleepHook(
+    {
+      WORKBENCH_MRMEM_API_MODE: 'truespan_v41',
+      MRMEM_TRUESPAN_URL: 'http://127.0.0.1:8882',
+      MRMEM_TOKEN: 'ts-tok',
+      MR_SLEEP_IDLE_MS: '5000',
+    },
+    mockFetch,
+    mockLogger,
+  );
+
+  // Zero writes -> does not trigger
+  const r0 = await hook.maybeRunIdleSleep(10_000);
+  assert.equal(r0.triggered, false);
+  assert.equal(r0.reason, 'no_new_writes');
+
+  // Write recorded at t=10000 -> too early at t=12000
+  hook.noteWrite(10_000);
+  const r1 = await hook.maybeRunIdleSleep(12_000);
+  assert.equal(r1.triggered, false);
+  assert.equal(r1.reason, 'not_idle_enough');
+
+  // Idle >= 5000ms at t=16000 -> calls POST /v1/memory/sleep once and resets pendingWrites
+  const r2 = await hook.maybeRunIdleSleep(16_000);
+  assert.equal(r2.triggered, true);
+  assert.equal(r2.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:8882/v1/memory/sleep');
+  assert.equal(calls[0].opts.headers.Authorization, 'Bearer ts-tok');
+
+  // Subsequent idle tick without new writes does not re-fire
+  const r3 = await hook.maybeRunIdleSleep(30_000);
+  assert.equal(r3.triggered, false);
+  assert.equal(r3.reason, 'no_new_writes');
+
+  // Failure never throws and emits structured warning log
+  failSleep = true;
+  hook.noteWrite(31_000);
+  const r4 = await hook.maybeRunIdleSleep(40_000);
+  assert.equal(r4.triggered, true);
+  assert.equal(r4.ok, false);
+  assert.equal(warns.length, 1);
+  const parsedWarn = JSON.parse(warns[0]);
+  assert.equal(parsedWarn.level, 'warn');
+  assert.equal(parsedWarn.event, 'mrmem_idle_sleep_failed');
 });
