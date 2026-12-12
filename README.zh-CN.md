@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-310%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-329%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,8 +36,8 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v                                                      # 278 个核心 Python 离线单测
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 19 个本地唤醒执行器单测
+python -m unittest discover -s tests -v                                                      # 293 个核心 Python 离线单测
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 23 个本地唤醒执行器单测
 node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 个 Node Host 单测
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
@@ -90,7 +90,7 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 
 ## 当前状态
 
-**v0.2.1** 已完成产品化打包与端到端验证（共 **310** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
+**v0.2.1** 已完成产品化打包与端到端验证（共 **329** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
 
 - **SQLite WAL 工作台与 HTTP API**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
 - **发件箱投递与主动伴随闭环**：独立纯 HTTP `workdesk dispatch-outbox` Telegram 投递与 Mind-Runtime 回调进程，以及 `Dockerfile.companion` 主动伴随脉冲守护进程（支持 `--once` 单次自检与 `MR_COMPANION_LLM_*`）。

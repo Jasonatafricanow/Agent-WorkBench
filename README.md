@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-310%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-329%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,8 +36,8 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v                                                      # 278 core Python tests (offline)
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 19 local wake-runner tests
+python -m unittest discover -s tests -v                                                      # 293 core Python tests (offline)
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 23 local wake-runner tests
 node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 Node host tests
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
@@ -90,7 +90,7 @@ WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, 
 
 ## Status
 
-Production-packaged in **v0.2.1** (`310` offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
+Production-packaged in **v0.2.1** (`329` offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
 
 - **Core SQLite WAL workbench & HTTP API**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
 - **Delivery & companion loops**: standalone HTTP-only `workdesk dispatch-outbox` Telegram delivery & Mind-Runtime callback worker, plus `Dockerfile.companion` proactive companion pulse daemon (`daemon.mjs` with `--once` self-check and optional `MR_COMPANION_LLM_*`).
