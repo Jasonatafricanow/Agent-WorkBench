@@ -824,6 +824,194 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
     return "<aside class=rail>" + "".join(html) + "</aside>"
 
 
+def _md_inline(escaped: str) -> str:
+    """Apply safe inline code and bold styling to already HTML-escaped text."""
+    out = re.sub(r"`([^`\n]{1,120})`", r"<code>\1</code>", escaped)
+    out = re.sub(r"\*\*([^*\n]{1,120})\*\*", r"<strong>\1</strong>", out)
+    return out
+
+
+def _render_md(raw: str) -> str:
+    """Pure-stdlib, XSS-safe Markdown subset renderer for human-action details and Agent hand-ins."""
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    lines = text.split("\n")
+    out: list[str] = []
+    i, n = 0, len(lines)
+
+    def _split_row(line: str) -> list[str]:
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in s.split("|")]
+
+    def _is_sep(line: str) -> bool:
+        s = line.strip().strip("|").strip()
+        if not s or "-" not in s:
+            return False
+        return all(ch in "-:| " for ch in s)
+
+    while i < n:
+        ln = lines[i].strip()
+        if not ln:
+            i += 1
+            continue
+        # Pipe table
+        if "|" in ln and i + 1 < n and _is_sep(lines[i + 1]):
+            headers = _split_row(ln)
+            i += 2
+            body_rows = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                body_rows.append(_split_row(lines[i]))
+                i += 1
+            ths = "".join(f"<th>{_md_inline(e(c))}</th>" for c in headers)
+            trs = "".join(
+                "<tr>" + "".join(f"<td>{_md_inline(e(c))}</td>" for c in row) + "</tr>"
+                for row in body_rows
+            )
+            out.append(f"<div class=md-tbl-wrap><table class=md-tbl><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table></div>")
+            continue
+        # Heading
+        hm = re.match(r"^#{1,4}\s+(.+)$", ln)
+        if hm:
+            out.append(f"<div class=md-h>{_md_inline(e(hm.group(1).strip()))}</div>")
+            i += 1
+            continue
+        # Bullet or numbered list
+        if re.match(r"^(?:[-*•]|\d+[.)、])\s+", ln):
+            ordered = bool(re.match(r"^\d+[.)、]\s+", ln))
+            tag = "ol" if ordered else "ul"
+            items = []
+            while i < n:
+                cur = lines[i].strip()
+                m_item = re.match(r"^(?:[-*•]|\d+[.)、])\s+(.+)$", cur)
+                if not m_item:
+                    break
+                items.append(f"<li>{_md_inline(e(m_item.group(1).strip()))}</li>")
+                i += 1
+            out.append(f"<{tag} class=md-list>{''.join(items)}</{tag}>")
+            continue
+        # Paragraph
+        para = [ln]
+        i += 1
+        while i < n:
+            nxt = lines[i].strip()
+            if (not nxt or re.match(r"^#{1,4}\s+", nxt) or re.match(r"^(?:[-*•]|\d+[.)、])\s+", nxt)
+                    or ("|" in nxt and i + 1 < n and _is_sep(lines[i + 1]))):
+                break
+            para.append(nxt)
+            i += 1
+        out.append("<p class=md-p>" + "<br>".join(_md_inline(e(p)) for p in para) + "</p>")
+    return "".join(out)
+
+
+def _strip_md_plain(text: str) -> str:
+    s = re.sub(r"^#{1,4}\s*", "", text or "", flags=re.M)
+    s = re.sub(r"[`*]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _clip_sentence(text: str, limit: int = 180) -> tuple[str, bool]:
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if len(s) <= limit:
+        return s, False
+    cut = s[:limit]
+    for sep in ("。", "；", "！", "？", ". ", "; "):
+        pos = cut.rfind(sep)
+        if pos >= limit // 2:
+            return cut[:pos + len(sep)].rstrip() + "…", True
+    return cut.rstrip() + "…", True
+
+
+def _human_ask_block(raw: str) -> str:
+    """Format a human-action ask body cleanly, folding long details/tables so Today stays scannable."""
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    has_table = any("|" in lines[idx] and idx + 1 < len(lines) and "-" in lines[idx + 1] and "|" in lines[idx + 1]
+                    for idx in range(len(lines)))
+    if not has_table and len(text) <= 220 and len(lines) <= 3:
+        return f"<div class=md-box>{_render_md(text)}</div>"
+    # Extract a decision-first preview (prefer lines after 拍板/确认/选项/决定, else first non-table lines).
+    lead_lines: list[str] = []
+    dec_idx = next((idx for idx, ln in enumerate(lines)
+                    if any(k in ln for k in ("拍板", "请确认", "待确认", "选项", "决策", "决定")) and "|" not in ln), None)
+    scan_from = lines[dec_idx:] if dec_idx is not None else lines
+    for ln in scan_from:
+        if "|" in ln:
+            continue
+        plain = _strip_md_plain(ln)
+        if plain:
+            lead_lines.append(plain)
+        if len(" ".join(lead_lines)) >= 170 or len(lead_lines) >= 3:
+            break
+    if not lead_lines:
+        lead_lines = [_strip_md_plain(lines[0])]
+    lead, _ = _clip_sentence(" · ".join(lead_lines), 190)
+    return (
+        f"<div class=md-lead>{e(lead)}</div>"
+        f"<details class=fold-list style='margin-top:6px'>"
+        f"<summary>展开完整说明与排查详情（共 {len(text)} 字）</summary>"
+        f"<div class=md-box>{_render_md(text)}</div></details>"
+    )
+
+
+def _strip_source_stamp(raw: str) -> str:
+    lines = (raw or "").replace("\r\n", "\n").splitlines()
+    while lines and (not lines[0].strip() or lines[0].strip().startswith("来源时间")):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def _render_handin_card(raw_block: str) -> str:
+    """Render an Agent hand-in summary cleanly: outcome first, step summary second, full text foldable."""
+    clean = _strip_source_stamp(raw_block)
+    if not clean:
+        return ""
+    hi = views.parse_handin(clean)
+    rows: list[str] = []
+    any_clipped = False
+    if hi:
+        spec = (
+            ("done", "结果", "hi-done", 220),
+            ("did", "步骤", "", 220),
+            ("stuck", "卡点", "hi-warn", 160),
+            ("trouble", "问题", "hi-warn", 160),
+            ("next", "下一步", "", 160),
+        )
+        for key, label, cls, cap in spec:
+            val = (hi.get(key) or "").strip()
+            if not val:
+                continue
+            clipped, was_cut = _clip_sentence(val, cap)
+            any_clipped = any_clipped or was_cut
+            row_cls = f"handin-row {cls}".strip()
+            rows.append(f"<div class='{row_cls}'><span class=hk>{e(label)}</span><span class=hv>{e(clipped)}</span></div>")
+    if rows:
+        digest_html = f"<div class=handin-digest>{''.join(rows)}</div>"
+        if any_clipped or len(clean) > 260:
+            digest_html += (
+                f"<details class=fold-list style='margin-top:6px'>"
+                f"<summary>展开完整交单汇报（共 {len(clean)} 字）</summary>"
+                f"<div class=md-box>{_render_md(clean)}</div></details>"
+            )
+        return digest_html
+    lead, was_cut = _clip_sentence(_strip_md_plain(clean), 220)
+    html = f"<div class=md-lead>{e(lead)}</div>"
+    if was_cut or "\n" in clean:
+        html += (
+            f"<details class=fold-list style='margin-top:6px'>"
+            f"<summary>展开完整交单汇报（共 {len(clean)} 字）</summary>"
+            f"<div class=md-box>{_render_md(clean)}</div></details>"
+        )
+    return html
+
+
 def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
     """Return (summary HTML, can_apply_proposal, needs_delay_kind)."""
     try:
@@ -832,9 +1020,10 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
         payload = {}
     kind = payload.get("kind")
     bits: list[str] = []
+    ask_html = ""
     can_apply, needs_delay = False, False
     if payload.get("ask"):
-        bits.append(f"说明：{e(payload['ask'])}")
+        ask_html = _human_ask_block(str(payload["ask"]))
     if kind == "proposed_change":
         fields = payload.get("fields") or {}
         curr = payload.get("current") or {}
@@ -859,8 +1048,8 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
         ev = payload.get("evidence") or {}
         bits.append(f"建议升到 {e(payload.get('target_level'))}（成功 {ev.get('verified_successes', 0)}/{ev.get('completed_runs', 0)}，返工 {ev.get('rework_count', 0)}）")
         can_apply = bool(h.get("task_id") and payload.get("target_level"))
-    detail = f"<div class=meta>{' · '.join(bits)}</div>" if bits else ""
-    return detail, can_apply, needs_delay
+    meta_part = f"<div class=meta>{' · '.join(bits)}</div>" if bits else ""
+    return meta_part + ask_html, can_apply, needs_delay
 
 
 def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", task_meta: dict | None = None,
@@ -931,10 +1120,12 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
             f"<button type=submit>记下</button></form>"
         )
 
-    def _row(cls: str, title_html: str, meta_html: str = "", action_html: str = "", detail_html: str = "") -> str:
+    def _row(cls: str, title_html: str, meta_html: str = "", action_html: str = "", detail_html: str = "",
+             *, stacked: bool = False) -> str:
         r = f"<div class=wd-r>{action_html}</div>" if action_html else ""
         m = f"<div class=wd-m>{meta_html}</div>" if meta_html else ""
-        return (f"<div class='wd-row {cls}'>"
+        full_cls = f"{cls} stacked".strip() if stacked else cls
+        return (f"<div class='wd-row {full_cls}'>"
                 f"<div class=wd-body><div class=wd-t>{title_html}</div>{m}{detail_html}</div>{r}</div>")
 
     def next_item(t, *, deferred: bool = False):
@@ -1024,7 +1215,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         act = (human_action_form(owner_csrf, h["id"], back=back, can_apply=can_apply,
                                  task_version=meta_task["version"] if meta_task else None, needs_delay_kind=needs_delay)
                if owner_csrf else "")
-        return _row("", f"{e(h['title'])}{auto}", " <span class=sep>·</span> ".join(parts), act, detail + atts_html)
+        return _row("", f"{e(h['title'])}{auto}", " <span class=sep>·</span> ".join(parts), act, detail + atts_html, stacked=True)
 
     def deliverable_item(d):
         lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
@@ -1038,7 +1229,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
                  f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>")
-        return _row("", title, ref_html, act, atts_html)
+        return _row("", title, ref_html, act, atts_html, stacked=bool(act))
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
@@ -1071,13 +1262,12 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     def agent_review_item(item):
         who = _clean_display_name(names.get(item.get("executor_id"), item.get("executor_id") or "Agent"))
         blocks = _split_progress_blocks(item.get("done_summary") or "")
-        snippet = blocks[0][:220] if blocks else ""
-        detail = f"<div class=pcard style='margin-top:6px'>{e(snippet)}</div>" if snippet else ""
+        detail = _render_handin_card(blocks[0]) if blocks else ""
         act = (rework_task_form(owner_csrf, item["id"], item["version"], back=back, task_state=item["state"])
                if owner_csrf else "")
         title = f"<a href='{_task_href(item['id'])}'>{e(item['title'])}</a> <span class='wd-chip ok'>已汇报待验收</span>"
         meta = f"执行：{e(who)} <span class=sep>·</span> 汇报于 {e(_local(item.get('reported_at'), tz))}"
-        return _row("ok", title, meta, act, detail)
+        return _row("ok", title, meta, act, detail, stacked=True)
 
     # Humanize wake_events whose auto-wake did not confirm: no raw "human_action_completed · wake-xxx"
     def unknown_item(u):
@@ -1306,10 +1496,10 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
     done_html = ""
     if (t.get("done_summary") or "").strip():
         blocks = _split_progress_blocks(t["done_summary"])
-        recent_blocks = "".join(f"<div class=pcard>{e(b)}</div>" for b in blocks[:3])
-        older_blocks = (f"<details class=fold-list><summary>展开更早的 {len(blocks) - 3} 条记录</summary>"
-                        + "".join(f"<div class=pcard>{e(b)}</div>" for b in blocks[3:25]) + "</details>"
-                        if len(blocks) > 3 else "")
+        recent_blocks = "".join(_render_handin_card(b) for b in blocks[:2])
+        older_blocks = (f"<details class=fold-list><summary>展开更早的 {len(blocks) - 2} 条记录</summary>"
+                        + "".join(_render_handin_card(b) for b in blocks[2:20]) + "</details>"
+                        if len(blocks) > 2 else "")
         done_html = f"<h3 class=sub-h>最新进展摘要</h3>{recent_blocks}{older_blocks}"
 
     deps_html = ""
@@ -1442,13 +1632,14 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
         detail = ""
         if ev["kind"] == "progress" and isinstance(after.get("progress"), str) and after["progress"].strip():
             if redacted:
-                detail = (f"<div class='pcard muted' style='text-decoration:line-through;opacity:.5'>"
-                          f"{e(after['progress'].strip())}</div>"
-                          f"<div class=meta>这条已删除 · {_local(redacted, tz)} 由 "
+                detail = (f"<details class=fold-list style='margin-top:4px'>"
+                          f"<summary>已清理的旧记录 · {_local(redacted, tz)} 由 "
                           f"{e(names.get(ev.get('redacted_by'), ev.get('redacted_by') or ''))}"
-                          f"{('：' + e(ev.get('redaction_reason'))) if ev.get('redaction_reason') else ''}</div>")
+                          f"{('：' + e(ev.get('redaction_reason'))) if ev.get('redaction_reason') else ''}</summary>"
+                          f"<div class='pcard muted' style='text-decoration:line-through;opacity:.5'>"
+                          f"{e(after['progress'].strip())}</div></details>")
             else:
-                detail = f"<div class=pcard>{e(after['progress'].strip())}</div>"
+                detail = _render_handin_card(after["progress"].strip())
                 if revised_at:
                     prev = ""
                     if ev.get("revised_from_json"):
@@ -1457,11 +1648,16 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                         except ValueError:
                             prev_after = {}
                         if isinstance(prev_after.get("progress"), str):
-                            prev = (f"<div class='pcard muted' style='opacity:.6'>"
-                                    f"编辑前：{e(prev_after['progress'][:600])}</div>")
-                    detail += (f"<div class=meta>已编辑 · {_local(revised_at, tz)} 由 "
-                               f"{e(names.get(ev.get('revised_by'), ev.get('revised_by') or ''))}"
-                               f"{('：' + e(ev.get('revision_reason'))) if ev.get('revision_reason') else ''}</div>{prev}")
+                            prev = (f"<details class=fold-list style='margin-top:4px'>"
+                                    f"<summary>查看编辑前原稿（{_local(revised_at, tz)} 由 "
+                                    f"{e(names.get(ev.get('revised_by'), ev.get('revised_by') or ''))}"
+                                    f"{('：' + e(ev.get('revision_reason'))) if ev.get('revision_reason') else ''}）</summary>"
+                                    f"<div class='pcard muted' style='opacity:.7'>{e(prev_after['progress'][:800])}</div></details>")
+                    if not prev:
+                        prev = (f"<div class=meta>已编辑 · {_local(revised_at, tz)} 由 "
+                                f"{e(names.get(ev.get('revised_by'), ev.get('revised_by') or ''))}"
+                                f"{('：' + e(ev.get('revision_reason'))) if ev.get('revision_reason') else ''}</div>")
+                    detail += prev
         elif ev["kind"] == "handoff" and (after.get("from") or after.get("to")):
             f_name = names.get(after.get("from"), after.get("from") or "")
             t_name = names.get(after.get("to"), after.get("to") or "")
@@ -1889,55 +2085,62 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
 
         if kind == "state_changed":
             to_st = it.get("to_state") or ""
+            reason_s = (it.get("reason") or "").strip()
+            if to_st == "READY" and ("待主人验收" in reason_s or "已完成汇报" in reason_s):
+                return "ok", "待验收", reason_s, False, None
+            if to_st == "READY" and ("未结单" in reason_s or "人工核对" in reason_s):
+                return "warn", "待核对", reason_s, False, None
+            if to_st == "READY" and "归位" in reason_s:
+                return "", "归位待开工", reason_s, False, None
             zh = STATE_LABELS.get(to_st, to_st or "状态")
             cls = "ok" if to_st == "DONE" else ("bad" if to_st == "BLOCKED" else ("warn" if to_st == "WAITING" else "do"))
-            return cls, zh, (it.get("reason") or "").strip(), False, None
+            return cls, zh, reason_s, False, None
         if kind == "created":
             return "do", "新建", (it.get("reason") or "").strip(), False, None
         if kind == "progress":
             handin = it.get("handin") or {}
             if handin:
                 summary = handin.get("done") or handin.get("did") or ""
-                return "do", "交单汇报", summary[:180], False, None
+                return "ok", "交单汇报", _clip_sentence(summary, 200)[0], False, None
             pr = it.get("progress")
             if isinstance(pr, dict) and pr.get("head") and pr.get("session"):
                 facts = dict((a, v) for a, v in (pr.get("facts") or []))
                 bits = [pr["head"]]
                 if facts.get("完成步骤"):
-                    bits.append("完成：" + "；".join(facts["完成步骤"][-2:])[:80])
+                    bits.append("完成：" + _clip_sentence("；".join(facts["完成步骤"][-2:]), 90)[0])
                 elif facts.get("当前焦点"):
-                    bits.append(facts["当前焦点"][-1][:80])
+                    bits.append(_clip_sentence(facts["当前焦点"][-1], 90)[0])
                 elif facts.get("已修改"):
                     bits.append(f"修改 {len(facts['已修改'])} 个文件")
                 elif pr.get("topic"):
-                    bits.append(pr["topic"][:60])
-                return "do", "开发进度", " · ".join(bits)[:180], False, pr
+                    bits.append(_clip_sentence(pr["topic"], 70)[0])
+                return "do", "开发进度", _clip_sentence(" · ".join(bits), 180)[0], False, pr
             summary = (pr.get("text") if isinstance(pr, dict) else "") or it.get("summary") or it.get("reason") or ""
-            return "do", "进展", summary.strip()[:200], False, None
+            return "do", "进展", _clip_sentence(summary.strip(), 200)[0], False, None
         if kind == "handoff":
-            f_who = names.get(it.get("from_actor"), it.get("from_actor") or "")
-            t_who = names.get(it.get("to_actor"), it.get("to_actor") or "")
+            f_who = _clean_display_name(names.get(it.get("from_actor"), it.get("from_actor") or ""))
+            t_who = _clean_display_name(names.get(it.get("to_actor"), it.get("to_actor") or ""))
             arrow = f"交接：{f_who} → {t_who}" if (f_who or t_who) else "交接"
             note = arrow + (f" · {it['reason']}" if it.get("reason") else "")
-            return "warn", "交接", note.strip(), False, None
+            return "warn", "交接", _clip_sentence(note.strip(), 200)[0], False, None
         if kind == "responsibility_changed":
             who_to = short_names.get(it.get("to_actor"), _clean_display_name(names.get(it.get("to_actor"), it.get("to_actor") or "")))
             note = f"派给 {who_to}" + (f" · {it['reason']}" if it.get("reason") else "")
-            return "warn", "派单", note.strip(), False, None
+            return "warn", "派单", _clip_sentence(note.strip(), 180)[0], False, None
         if kind.startswith("deliverable_"):
             lbl = KIND_LABELS.get(kind, "交付")
             cls = "ok" if kind == "deliverable_accepted" else ("bad" if kind == "deliverable_rejected" else "do")
             note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
-            return cls, lbl, note[:160], False, None
+            return cls, lbl, _clip_sentence(note, 180)[0], False, None
         if kind in ("dependency_added", "dependency_resolved"):
             cls = "ok" if kind == "dependency_resolved" else "warn"
             note = " · ".join(x for x in (it.get("awaited") or "", it.get("reason") or "") if x)
-            return cls, KIND_LABELS.get(kind, kind), note[:160], False, None
+            return cls, KIND_LABELS.get(kind, kind), _clip_sentence(note, 180)[0], False, None
         if kind in ("approval_requested", "approval_decided", "human_action_requested", "human_action_responded"):
-            return "warn", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:160], False, None
+            return "warn", KIND_LABELS.get(kind, kind), _clip_sentence(it.get("reason") or "", 180)[0], False, None
         if kind in ("reminder_set", "reminder_cancelled"):
-            return "", KIND_LABELS.get(kind, kind), (it.get("reason") or "")[:140], True, None
-        return "", KIND_LABELS.get(kind, kind), (it.get("reason") or it.get("summary") or "")[:160], False, None
+            return "", KIND_LABELS.get(kind, kind), _clip_sentence(it.get("reason") or "", 140)[0], True, None
+        return "", KIND_LABELS.get(kind, kind), _clip_sentence(it.get("reason") or it.get("summary") or "", 180)[0], False, None
 
     # Group by local_date preserving newest-first order
     by_day: dict[str, list[dict]] = {}
@@ -1976,14 +2179,17 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
             bkey = (hhmm, entry["task_id"])
             prev = seen_burst.get(bkey)
             if prev is not None and entry["task_id"] and not entry["sess_rep"] and not prev["sess_rep"]:
-                if entry["badge"] in ("完成", "取消", "阻塞", "交接") and prev["badge"] not in ("完成", "取消", "阻塞"):
+                if entry["badge"] in ("完成", "取消", "阻塞", "交接", "待验收", "交单汇报") and prev["badge"] not in ("完成", "取消", "阻塞", "待验收"):
                     prev["badge"] = entry["badge"]
                     prev["cls"] = entry["cls"]
                 elif entry["badge"] in ("进行中", "待开工") and prev["badge"] in ("进展", "新建"):
                     prev["badge"] = entry["badge"]
                     prev["cls"] = entry["cls"]
-                if entry["note"] and entry["note"] not in prev["note"]:
-                    prev["note"] = (prev["note"] + " · " + entry["note"]).strip(" ·")[:240]
+                # Drop redundant boilerplate "Agent 已完成汇报，待主人验收" when real hand-in summary is present.
+                if prev["note"] == "Agent 已完成汇报，待主人验收" and entry["note"]:
+                    prev["note"] = entry["note"]
+                elif entry["note"] and entry["note"] != "Agent 已完成汇报，待主人验收" and entry["note"] not in prev["note"]:
+                    prev["note"] = _clip_sentence((prev["note"] + " · " + entry["note"]).strip(" ·"), 240)[0]
             else:
                 if not entry["sess_rep"]:
                     seen_burst[bkey] = entry
@@ -2001,10 +2207,17 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 task_groups.append(grp)
             grp.append(en)
 
+        def _clean_standing_title(title: str) -> str:
+            if not str(title or "").endswith(" 开发进度"):
+                return title
+            base = re.sub(r"\s*\[[0-9a-fA-F]{6,10}\]", "", str(title)[:-5]).strip()
+            return f"{_clean_display_name(base)} 开发进度"
+
         def _render_simple_entry(en: dict) -> str:
-            tlink = f"<a href='{e(url_for('/task/' + en['task_id']))}'>{e(en['title'])}</a>" if en["task_id"] else e(en["title"])
+            t_title = _clean_standing_title(en["title"])
+            tlink = f"<a href='{e(url_for('/task/' + en['task_id']))}'>{e(t_title)}</a>" if en["task_id"] else e(t_title)
             chip_cls = f" {en['cls']}" if en["cls"] else ""
-            note_html = f"<div class=tl-note>{e(en['note'])}</div>" if en["note"] else ""
+            note_html = f"<div class=tl-note>{_md_inline(e(en['note']))}</div>" if en["note"] else ""
             return (
                 f"<div class='tl-item{chip_cls}'>"
                 f"<div class=tl-time>{e(en['hhmm'])}</div>"
@@ -2015,12 +2228,17 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 f"</div></div>"
             )
 
+        def _is_standing_group(grp: list[dict]) -> bool:
+            return bool(grp) and str(grp[0].get("title") or "").endswith(" 开发进度")
+
         def _render_task_group(grp: list[dict]) -> str:
             head = grp[0]
-            tlink = f"<a href='{e(url_for('/task/' + head['task_id']))}'>{e(head['title'])}</a>" if head["task_id"] else e(head["title"])
+            is_stand = _is_standing_group(grp)
+            clean_title = _clean_standing_title(head["title"]) if is_stand else head["title"]
+            tlink = f"<a href='{e(url_for('/task/' + head['task_id']))}'>{e(clean_title)}</a>" if head["task_id"] else e(clean_title)
             sess_items = [x for x in grp if x.get("sess_rep")]
             # Pure or dominant coding-progress heartbeat stream -> fold by repo into 1 compact card
-            is_dev_stream = bool(sess_items) and (len(sess_items) >= 3 or len(sess_items) == len(grp) and len(sess_items) >= 2)
+            is_dev_stream = bool(sess_items) and (is_stand or len(sess_items) >= 3 or (len(sess_items) == len(grp) and len(sess_items) >= 2))
             if is_dev_stream:
                 repos: dict[str, dict] = {}
                 for x in sess_items:
@@ -2046,12 +2264,13 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                     if files:
                         bits.append(f"改 {len(files)} 处文件")
                     if facts.get("完成步骤"):
-                        bits.append("完成：" + _short(facts["完成步骤"][-1], 45))
+                        bits.append("完成：" + _clip_sentence(facts["完成步骤"][-1], 60)[0])
                     elif facts.get("当前焦点"):
-                        bits.append(_short(facts["当前焦点"][-1], 50))
+                        bits.append(_clip_sentence(facts["当前焦点"][-1], 65)[0])
                     elif rg["topic"]:
-                        bits.append(_short(rg["topic"], 45))
-                    head_lbl = rg["head"] if rg["head"] else rname
+                        bits.append(_clip_sentence(rg["topic"], 60)[0])
+                    # Clean repo header: drop ugly "· 会话 xxxxxxxx" noise on standing cards.
+                    head_lbl = re.sub(r"\s*·\s*会话\s+[0-9a-fA-F-]+", "", rg["head"] or "").strip() or rname
                     repo_rows.append(
                         f"<div class=tl-sub-row><span class=t>{e(span)}</span>"
                         f"<b>{e(head_lbl)}</b> · {e(' · '.join(bits))}</div>"
@@ -2061,7 +2280,7 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                     repo_rows.append(
                         f"<div class=tl-sub-row><span class=t>{e(x['hhmm'])}</span>"
                         f"<span class='wd-chip{' ' + x['cls'] if x['cls'] else ''}'>{e(x['badge'])}</span>"
-                        f"{e(x['note'])}</div>"
+                        f"{_md_inline(e(x['note']))}</div>"
                     )
                 fold_html = (
                     f"<details class=tl-task-fold>"
@@ -2079,20 +2298,29 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                     f"{fold_html}</div></div>"
                 )
 
+            # For real business tasks that already have business milestones, move raw auto-scraped session heartbeats into noise.
+            non_sess = [x for x in grp if not x.get("sess_rep")]
+            if non_sess and len(non_sess) < len(grp):
+                for sx in grp:
+                    if sx.get("sess_rep"):
+                        noise_entries.append(sx)
+                grp = non_sess
+                head = grp[0]
+
             if len(grp) == 1:
                 return _render_simple_entry(head)
 
             # Multi-update task on the same day: latest entry on top, remaining folded inside the card
             rest = grp[1:]
             chip_cls = f" {head['cls']}" if head["cls"] else ""
-            note_html = f"<div class=tl-note>{e(head['note'])}</div>" if head["note"] else ""
+            note_html = f"<div class=tl-note>{_md_inline(e(head['note']))}</div>" if head["note"] else ""
             sub_rows = []
             for x in rest[:30]:
                 xc = f" {x['cls']}" if x["cls"] else ""
                 sub_rows.append(
                     f"<div class=tl-sub-row><span class=t>{e(x['hhmm'])}</span>"
                     f"<span class='wd-chip{xc}'>{e(x['badge'])}</span>"
-                    f"{e(x['note'] or x['actor'])}</div>"
+                    f"{_md_inline(e(x['note'] or x['actor']))}</div>"
                 )
             more_hint = f"<div class=tl-sub-row>另有 {len(rest) - 30} 条更早记录（点标题进任务详情）</div>" if len(rest) > 30 else ""
             fold_html = (
@@ -2114,8 +2342,17 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
         if not task_groups and not noise_entries:
             continue
 
-        visible_groups = task_groups[:_TL_DAY_VISIBLE_CAP]
-        hidden_groups = task_groups[_TL_DAY_VISIBLE_CAP:]
+        # Keep real business tasks front-and-center; fold standing dev-progress cards into their own drawer when business tasks exist.
+        biz_groups = [g for g in task_groups if not _is_standing_group(g)]
+        stand_groups = [g for g in task_groups if _is_standing_group(g)]
+        if biz_groups:
+            visible_groups = biz_groups[:_TL_DAY_VISIBLE_CAP]
+            hidden_groups = biz_groups[_TL_DAY_VISIBLE_CAP:]
+        else:
+            visible_groups = stand_groups[:_TL_DAY_VISIBLE_CAP]
+            hidden_groups = stand_groups[_TL_DAY_VISIBLE_CAP:]
+            stand_groups = []
+
         main_html = "".join(_render_task_group(g) for g in visible_groups)
         overflow_html = ""
         if hidden_groups:
@@ -2124,17 +2361,42 @@ def _timeline_feed_html(items: list[dict], tz: ZoneInfo, names: dict, owner_id: 
                 f"<summary>展开当日其余 {len(hidden_groups)} 项任务动态</summary>"
                 f"<div class=tl-feed>{''.join(_render_task_group(g) for g in hidden_groups)}</div></details>"
             )
+        stand_html = ""
+        if stand_groups:
+            stand_total = sum(len(g) for g in stand_groups)
+            stand_html = (
+                f"<details class=tl-day-more>"
+                f"<summary>本地代码开发进度摘要（{len(stand_groups)} 个设备 · {stand_total} 次自动上报，已折叠）</summary>"
+                f"<div class=tl-feed>{''.join(_render_task_group(g) for g in stand_groups)}</div></details>"
+            )
         noise_html = ""
         if noise_entries:
-            n_rows = "".join(_render_simple_entry(x) for x in noise_entries[:30])
+            # Collapse repeated identical housekeeping audit entries (e.g. bulk record revisions/redactions).
+            grouped_noise: list[dict] = []
+            seen_hk: dict[tuple[str, str], list] = {}
+            for x in noise_entries:
+                if x["badge"] in ("记录编辑", "记录删除") and x["note"]:
+                    hk = (x["badge"], x["note"])
+                    slot = seen_hk.get(hk)
+                    if slot is None:
+                        cp = dict(x)
+                        seen_hk[hk] = [cp, 1]
+                        grouped_noise.append(cp)
+                    else:
+                        slot[1] += 1
+                        slot[0]["title"] = f"批量{x['badge']}（共 {slot[1]} 条记录）"
+                else:
+                    grouped_noise.append(x)
+            n_rows = "".join(_render_simple_entry(x) for x in grouped_noise[:30])
             noise_html = (
                 f"<details class=tl-noise>"
                 f"<summary>后台心跳与微调记录（{len(noise_entries)} 条，已折叠）</summary>"
                 f"<div class=tl-feed>{n_rows}</div></details>"
             )
-        day_body = (f"<div class=tl-feed>{main_html}</div>" if main_html else "") + overflow_html + noise_html
-        total_events = sum(len(g) for g in task_groups)
-        cnt_lbl = f"{len(task_groups)} 项任务 · {total_events} 条动态" if total_events != len(task_groups) else f"{len(task_groups)} 条动态"
+        day_body = (f"<div class=tl-feed>{main_html}</div>" if main_html else "") + overflow_html + stand_html + noise_html
+        biz_total = sum(len(g) for g in (biz_groups or task_groups))
+        biz_n = len(biz_groups) if biz_groups else len(task_groups)
+        cnt_lbl = f"{biz_n} 项任务 · {biz_total} 条动态" if biz_total != biz_n else f"{biz_n} 条动态"
         is_recent_day = (d_obj is not None and d_obj >= today - timedelta(days=1)) or day_idx < 2
         if is_recent_day:
             chunks.append(
@@ -2248,7 +2510,7 @@ def _short(text: str, n: int = 60) -> str:
 
 
 _CLIENT_NAME = re.compile(
-    r"^(?:.*?\(([A-Za-z][\w-]*)\)|([A-Za-z][\w-]*(?:\s+[A-Za-z][\w-]*)*))\s*·\s*(.+?)\s*\[[0-9a-f]{6,16}\]$"
+    r"^(?:.*?\(([A-Za-z][\w-]*)\)|([A-Za-z][\w-]*(?:\s+[A-Za-z][\w-]*)*))\s*·\s*(.+?)(?:\s*\[[0-9a-f]{6,16}\])?$"
 )
 _FINGERPRINT_TAIL = re.compile(r"\s*\[[0-9a-f]{6,16}\]$")
 
@@ -2266,8 +2528,8 @@ def _clean_display_name(name: str | None) -> str:
 
 
 def _story_names(names: dict, owner_id: str | None) -> dict:
-    """Short names for prose: 'Antigravity (agy) · JSCSR [18ea8f13]' -> 'JSCSR 的 agy',
-    'Claude Code · 杭州主力台式机 [b9a11526]' -> '杭州主力台式机 的 Claude Code', the owner -> '你'."""
+    """Short names for prose: 'Antigravity (agy) · WorkstationA [a1b2c3d4]' -> 'WorkstationA 的 agy',
+    'Claude Code · Desktop [b9a11526]' -> 'Desktop 的 Claude Code', the owner -> '你'."""
     out = {}
     for pid, name in names.items():
         name = str(name or pid)

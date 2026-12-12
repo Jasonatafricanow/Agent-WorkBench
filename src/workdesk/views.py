@@ -230,7 +230,7 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
                 " e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,"
                 " e.occurred_at, e.rowid AS _rowid"
                 " FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id"
-                f" WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow} {kind_clause}"
+                f" WHERE e.workspace_id=? AND e.redacted_at IS NULL AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow} {kind_clause}"
             )
             base_args = (actor.workspace_id, start, end, *scope_args, *narrow_args, *kind_args)
             rows = list(conn.execute(
