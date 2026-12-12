@@ -154,6 +154,20 @@ def main(argv=None) -> int:
             pid, sep, tok = item.partition(":")
             if sep and pid.strip() and tok.strip():
                 req_tokens[pid.strip()] = tok.strip()
+        _mrmem_mode = os.environ.get("WORKBENCH_MRMEM_API_MODE", "").strip().lower()
+        _is_truespan = _mrmem_mode in ("truespan_v41", "truespan", "v4.1", "v41")
+        _mrmem_url = (
+            os.environ.get("MRMEM_TRUESPAN_URL") or os.environ.get("MRMEM_URL")
+            if _is_truespan
+            else os.environ.get("MRMEM_URL")
+        )
+        _mrmem_token = (
+            os.environ.get("MRMEM_TRUESPAN_TOKEN")
+            or os.environ.get("MRMEM_TOKEN")
+            or os.environ.get("VECTOR_TOKEN")
+            if _is_truespan
+            else (os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN"))
+        )
         app = WorkbenchApp(a.db, host_token=os.environ.get("WORKBENCH_HOST_TOKEN", ""),
                            dashboard_token=os.environ.get("WORKBENCH_DASHBOARD_TOKEN"),
                            dashboard_workspace=os.environ.get("WORKBENCH_DASHBOARD_WORKSPACE"),
@@ -164,8 +178,8 @@ def main(argv=None) -> int:
                            companion_token=os.environ.get("WORKBENCH_COMPANION_TOKEN"),
                            companion_bot_id=os.environ.get("WORKBENCH_COMPANION_BOT_ID", "companion"),
                            requester_tokens=req_tokens,
-                           mrmem_url=os.environ.get("MRMEM_URL"),
-                           mrmem_token=os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN"))
+                           mrmem_url=_mrmem_url,
+                           mrmem_token=_mrmem_token)
         serve(app, host=a.host, port=a.port)
     elif a.cmd == "dispatch-outbox":
         from .outbox_dispatcher import run_dispatcher

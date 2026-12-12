@@ -310,6 +310,152 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(seen[1][1]["limit"], 3)
         self.assertEqual(seen[1][1]["scope"], "workbench")
         self.assertEqual(len(s["items"]), 1)
+        # sleep() is a clean no-op in legacy mode
+        sl = bridge.sleep(actor)
+        self.assertTrue(sl["skipped"])
+
+    def test_truespan_v41_adapter_add_search_sleep_scope_routing_and_sidecar_port(self):
+        """WORKBENCH_MRMEM_API_MODE=truespan_v41 routes to /v1/memory/{add,search,sleep} with scope prefixes."""
+        import os
+        from unittest.mock import patch
+
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        # Default sidecar port is :8882 when MRMEM_URL is unset (never hardcoding :8880)
+        with patch.dict(os.environ, {"WORKBENCH_MRMEM_API_MODE": "truespan_v41"}, clear=False):
+            env_without_url = {k: v for k, v in os.environ.items() if k not in ("MRMEM_URL", "MRMEM_TRUESPAN_URL")}
+            with patch.dict(os.environ, env_without_url, clear=True):
+                os.environ["WORKBENCH_MRMEM_API_MODE"] = "truespan_v41"
+                default_bridge = MemoryBridge(self.db, mrmem_token="tok")
+                self.assertEqual(default_bridge._url, "http://127.0.0.1:8882")
+
+        seen = []
+        fail_box = {"down": False}
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8882",
+            mrmem_token="tok",
+            api_mode="truespan_v41",
+            clock=lambda: "2026-12-12T18:00:00Z",
+        )
+
+        def fake_post(path, payload, **kwargs):
+            seen.append((path, payload, kwargs))
+            if fail_box["down"]:
+                return 503, {"error": "sidecar_down"}
+            if path == "/v1/memory/add":
+                return 200, {
+                    "status": "committed",
+                    "window_sha256": payload["window_sha256"],
+                    "compile_profile": payload.get("compile_profile") or (
+                        "companion" if payload["user_id"].startswith("personal:") else "work"
+                    ),
+                    "touched_ids": ["N1"],
+                }
+            if path == "/v1/memory/search":
+                return 200, {
+                    "engine_mode": "truespan_v41",
+                    "preset": payload["preset"],
+                    "summaries": [{"global_id": "N1", "text": "工作台排查摘要"}],
+                    "spans": [{"span_id": "M1.1", "full_text": "原始切片内容"}],
+                    "conflict_pairs": [["N1", "N2"]],
+                    "data": [{"id": "span:M1.1", "text": "WorkBot: 原始切片内容"}],
+                }
+            if path == "/v1/memory/sleep":
+                return 200, {
+                    "status": "ok",
+                    "healthy": True,
+                    "integrity": {"leaked_active_bindings": 0},
+                }
+            return 404, {"error": "not_found"}
+
+        bridge._post = fake_post
+        actor = ActorContext("work", "agy", "editor", "test")
+
+        # 1. Executor / work session routes to work:* scope
+        w_work = bridge.write(
+            actor,
+            summary="完成 TrueSpan v4.1.1 宿主双轨适配验证",
+            idempotency_key="ts-k1",
+            session_id="exec_sess_1",
+            source_kind="user_authored",
+        )
+        self.assertFalse(w_work["queued"])
+        self.assertEqual(w_work["engine_mode"], "truespan_v41")
+        self.assertEqual(seen[0][0], "/v1/memory/add")
+        self.assertEqual(seen[0][1]["user_id"], "work:work")
+        self.assertEqual(seen[0][1]["session_id"], "exec_sess_1")
+        self.assertEqual(seen[0][1]["source_kind"], "user_authored")
+        self.assertTrue(seen[0][1]["window_sha256"])
+
+        # 2. Personal conversation session routes to personal:* scope
+        w_pers = bridge.write(
+            actor,
+            summary="周末采购咖啡豆与晚间散步记录",
+            idempotency_key="ts-k2",
+            session_id="life_sess_1",
+            session_kind="personal",
+        )
+        self.assertFalse(w_pers["queued"])
+        self.assertEqual(seen[1][0], "/v1/memory/add")
+        self.assertEqual(seen[1][1]["user_id"], "personal:work")
+        self.assertEqual(w_pers["compile_profile"], "companion")
+
+        # 3. Search passes preset & as_of and returns summaries + spans + conflict_pairs
+        sr = bridge.search(
+            actor,
+            query="双轨适配",
+            limit=5,
+            preset="v4.1_benchmark",
+            as_of="2026-12-12T20:00:00Z",
+        )
+        self.assertEqual(seen[2][0], "/v1/memory/search")
+        self.assertEqual(seen[2][1]["preset"], "v4.1_benchmark")
+        self.assertEqual(seen[2][1]["as_of"], "2026-12-12T20:00:00Z")
+        self.assertEqual(sr["conflict_pairs"], [["N1", "N2"]])
+        self.assertEqual(len(sr["spans"]), 1)
+
+        # 4. Sleep calls /v1/memory/sleep and resets pending write counter
+        sl = bridge.sleep(actor)
+        self.assertTrue(sl["ok"])
+        self.assertTrue(sl["healthy"])
+        self.assertEqual(seen[3][0], "/v1/memory/sleep")
+        self.assertEqual(bridge._writes_since_sleep, 0)
+
+        # 5. Durable offline queue replays to /v1/memory/add when sidecar recovers
+        fail_box["down"] = True
+        wq = bridge.write(actor, summary="离线排队条目待恢复重放", idempotency_key="ts-k3")
+        self.assertTrue(wq["queued"])
+        fail_box["down"] = False
+        rep = bridge.replay_pending()
+        self.assertEqual(rep["sent"], [wq["id"]])
+        self.assertEqual(seen[-1][0], "/v1/memory/add")
+        self.assertTrue(seen[-1][1]["window_sha256"])
+
+    def test_truespan_env_precedence_allows_instant_rollback_to_legacy(self):
+        """Keeping legacy MRMEM_URL/MRMEM_TOKEN alongside MRMEM_TRUESPAN_URL/TOKEN enables 1-line rollback."""
+        import os
+        from unittest.mock import patch
+        from workdesk.memory_bridge import MemoryBridge
+
+        env_both = {
+            "MRMEM_URL": "http://127.0.0.1:8880",
+            "MRMEM_TOKEN": "legacy-tok-8880",
+            "MRMEM_TRUESPAN_URL": "http://mrmem-truespan-v41:8765",
+            "MRMEM_TRUESPAN_TOKEN": "truespan-tok-8882",
+        }
+        with patch.dict(os.environ, {**env_both, "WORKBENCH_MRMEM_API_MODE": "truespan_v41"}, clear=False):
+            b_ts = MemoryBridge(self.db)
+            self.assertEqual(b_ts._api_mode, "truespan_v41")
+            self.assertEqual(b_ts._url, "http://mrmem-truespan-v41:8765")
+            self.assertEqual(b_ts._token, "truespan-tok-8882")
+
+        with patch.dict(os.environ, {**env_both, "WORKBENCH_MRMEM_API_MODE": "legacy"}, clear=False):
+            b_leg = MemoryBridge(self.db)
+            self.assertEqual(b_leg._api_mode, "legacy")
+            self.assertEqual(b_leg._url, "http://127.0.0.1:8880")
+            self.assertEqual(b_leg._token, "legacy-tok-8880")
 
 
 if __name__ == "__main__":
