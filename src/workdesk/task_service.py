@@ -1126,7 +1126,7 @@ class _Batch:
         ev_id = self.event(task["id"], "deliverable_" + status.lower(), op, evidence,
                            before={"status": row["status"]}, after={"deliverable_id": did, **sets})
         out: dict[str, Any] = {"task_id": task["id"], "deliverable_id": did, "status": status, "event_id": ev_id}
-        if status in ("REVIEW_REQUIRED", "REJECTED"):
+        if status in ("REVIEW_REQUIRED", "REJECTED") and row["status"] != "DRAFT":
             feedback = _text(op.get("reason"), "reason") or "交付物被退回，请按反馈修改后重新提交"
             rework_next = f"返工修改（{row['title']} v{row['revision']}）：{feedback}"[:MAX_TEXT]
             if task["state"] in ("DONE", "WAITING", "BLOCKED"):
@@ -2008,7 +2008,14 @@ class _Batch:
                 raise InvalidOperation(f"operation {name!r} cannot be proposed", field="action_details")
             extras = {k: v for k, v in inner.items()
                       if k not in ("op", "task_id", "expected_version", "reason", "evidence_type", "source_ref")}
-            args = " ".join(f"{k}={short(v)}" for k, v in sorted(extras.items()))
+            arg_parts = []
+            for k, v in sorted(extras.items()):
+                if isinstance(v, dict) and v:
+                    for fk, fv in sorted(v.items()):
+                        arg_parts.append(f"{k}.{fk}={short(fv)}")
+                else:
+                    arg_parts.append(f"{k}={short(v)}")
+            args = " ".join(arg_parts)
             why = f"（{short(inner['reason'], 40)}）" if inner.get("reason") else ""
             lines.append(f"{index}. {name} {title_of(inner.get('task_id'))} {args}{why}".replace("  ", " ").rstrip())
         return "\n将执行（共 " + str(len(ops)) + " 条）：\n" + "\n".join(lines)

@@ -714,6 +714,56 @@ class WorkbenchApp:
                              operations=[{"op": "set_focus", "slot": "NOW", "task_id": None, **base,
                                           "reason": reason or "手机端清空 NOW"}])
             return {"ok": True, "action": action, "today": self.mobile_today()}
+        if action == "decide_approval":
+            aid = str(body.get("approval_id") or body.get("request_id") or "").strip()
+            if not aid:
+                raise InvalidOperation("approval_id or request_id is required", field="approval_id")
+            approve = body.get("approve")
+            if type(approve) is not bool:
+                raise InvalidOperation("approve must be true or false", field="approve")
+            source_ref = base["source_ref"]
+            with closing(connect(self.db)) as conn:
+                existing = conn.execute(
+                    """SELECT status, decision_source_ref FROM approval_requests
+                       WHERE workspace_id=? AND id=? AND approver_id=?""",
+                    (ws, aid, self.owner_actor.principal_id)).fetchone()
+            if existing is not None and existing["status"] != "pending" and existing["decision_source_ref"] == source_ref:
+                expected_status = "approved" if approve else "denied"
+                if existing["status"] in (expected_status, "expired"):
+                    return {"ok": True, "action": action, "approval_id": aid, "status": existing["status"],
+                            "idempotent": True, "today": self.mobile_today()}
+            res = self.approvals.decide(approver=self.owner_actor, approval_id=aid, approve=approve,
+                                        source_ref=source_ref)
+            return {"ok": True, "action": action, "approval_id": aid, "status": res["status"],
+                    "wake_event_id": res.get("wake_event_id"), "today": self.mobile_today()}
+        if action == "respond_human_action":
+            hid = str(body.get("human_action_id") or body.get("request_id") or "").strip()
+            if not hid:
+                raise InvalidOperation("human_action_id or request_id is required", field="human_action_id")
+            if body.get("status") is not None:
+                status = str(body.get("status")).strip()
+            elif type(body.get("approve")) is bool:
+                status = "completed" if body["approve"] else "declined"
+            else:
+                status = "completed"
+            if status not in ("completed", "declined"):
+                raise InvalidOperation("status must be completed or declined", field="status")
+            resp_obj: dict[str, Any] = dict(body["response"]) if isinstance(body.get("response"), dict) else {}
+            answer = str(body.get("answer") or body.get("reply") or "").strip()[:1000]
+            decision = str(body.get("decision") or "").strip()[:80]
+            if answer and "text" not in resp_obj:
+                resp_obj["text"] = answer
+            if decision and "decision" not in resp_obj:
+                resp_obj["decision"] = decision
+            why = reason or answer or ("手机端确认处理" if status == "completed" else "手机端拒绝")
+            res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
+                "op": "respond_human_action", "human_action_id": hid, "status": status,
+                "response": resp_obj, **base, "reason": why,
+            }])[0]
+            return {"ok": True, "action": action, "human_action_id": hid, "status": res["status"],
+                    "task_id": res.get("task_id"),
+                    "wake_event_id": res.get("resume_wake_event_id") or res.get("wake_event_id"),
+                    "today": self.mobile_today()}
         if not tid:
             raise InvalidOperation("task_id is required", field="task_id")
         with closing(connect(self.db)) as conn:
@@ -1160,7 +1210,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                            else app.mobile_action(body))
                     return self._send(200, res)
                 except WorkbenchError as exc:
-                    status = 404 if exc.code == "NOT_FOUND" else 409 if exc.code == "VERSION_CONFLICT" else 400
+                    status = {"NOT_FOUND": 404, "FORBIDDEN": 403, "VERSION_CONFLICT": 409,
+                              "IDEMPOTENCY_CONFLICT": 409}.get(exc.code, 400)
                     return self._send(status, {"ok": False, "code": exc.code, "message": str(exc),
                                                "details": exc.details})
                 except (ValueError, TypeError) as exc:

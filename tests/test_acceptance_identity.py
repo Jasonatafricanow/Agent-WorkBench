@@ -111,6 +111,22 @@ class AcceptanceGateTests(Base):
                     "source_ref": "owner-web:acc", "reason": "ok"})
         self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", t), [("DONE",)])
 
+    def test_owner_may_discard_own_draft_without_rework_or_waking_agent(self):
+        t = self.task()
+        self.apply(self.owner, "reg", {"op": "register_deliverable", "task_id": t, "expected_version": 1,
+                                       "title": "Rough draft", "artifact_ref": "doc:1", "evidence_type": "explicit_user"})
+        did, = self.q("SELECT id FROM deliverables WHERE task_id=?", t)[0]
+        before_next, = self.q("SELECT next_action FROM tasks WHERE id=?", t)[0]
+        owner_web = ActorContext("ws", "owner", "owner", "owner")
+        res = self.apply(owner_web, "disc", {"op": "update_deliverable", "deliverable_id": did, "task_id": t,
+                                             "expected_version": 2, "status": "REJECTED", "evidence_type": "explicit_user",
+                                             "source_ref": "owner-web:disc", "reason": "no longer needed"})[0]
+        self.assertNotIn("wake_event_id", res)
+        self.assertEqual(self.q("SELECT next_action FROM tasks WHERE id=?", t)[0][0], before_next)
+        self.assertEqual(self.q("SELECT COUNT(*) FROM work_checkpoints WHERE task_id=?", t)[0][0], 0)
+        self.done(owner_web, "close-after-discard", t, 3)
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", t), [("DONE",)])
+
     def test_a_chat_host_cannot_accept_a_draft(self):
         t = self.task()
         self.apply(self.owner, "reg", {"op": "register_deliverable", "task_id": t, "expected_version": 1,
@@ -279,6 +295,17 @@ class ExecutorAuditAndProposalTests(Base):
         self.assertIn("13. transition 「Old 12」 to=READY", details)
         home = self.fixture.get("/", self.fixture.owner_auth)
         self.assertIn("13. transition 「Old 12」 to=READY", home)
+
+    def test_proposed_patch_fields_are_expanded_per_key_so_long_values_do_not_hide_other_fields(self):
+        t = self.owner_task("Target")
+        item = self.assignment()
+        ops = [{"op": "patch_task", "task_id": t, "expected_version": 1,
+                "fields": {"goal": "很长的目标说明" * 20, "priority": 0, "title": "新标题"}, "reason": "adjust"}]
+        proposal = self._propose(item, ops, key="patch-fields")
+        details, = self.q("SELECT details_text FROM approval_requests WHERE id=?", proposal["approval_id"])[0]
+        self.assertIn("fields.goal=", details)
+        self.assertIn("fields.priority=0", details)
+        self.assertIn("fields.title=新标题", details)
 
     def test_approved_done_is_still_stopped_by_the_acceptance_gate(self):
         t = self.owner_task("Has deliverable")

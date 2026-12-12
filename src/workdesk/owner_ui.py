@@ -394,7 +394,7 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
                    f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
     if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
         discard = (f"<form method=post action='{_ops_action()}' class=inline-act>"
-                   f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REJECTED')}"
+                   f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REJECTED', discard_draft='1')}"
                    "<input type=text name=reason placeholder='作废原因' required maxlength=500>"
                    "<button class=danger>作废草稿</button></form>")
         return accept_only + discard
@@ -858,6 +858,8 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             return ops, "已验收通过并完结任务"
         if status == "ACCEPTED":
             return ops, "交付物已验收通过"
+        if status == "REJECTED" and form.get("discard_draft") == "1":
+            return ops, "草稿已作废"
         return ops, "已退回返工，若已指派 Agent 将自动唤醒修改"
     if action == "rework_task":
         tid = form.get("task_id")
