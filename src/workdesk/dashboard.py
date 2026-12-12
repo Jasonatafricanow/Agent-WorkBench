@@ -39,14 +39,14 @@ nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 12px;border-bottom:1px solid 
 nav a.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
 .sub{color:var(--muted);font-size:13px;margin-bottom:12px}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
 section{background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:16px 18px}
-section.proj-card{position:relative;padding:14px 16px 14px 20px;overflow:hidden;display:flex;flex-direction:column;gap:4px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r)}
+section.proj-card{position:relative;padding:14px 16px 14px 20px;overflow:hidden;display:flex;flex-direction:column;gap:4px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r);height:100%}
 section.proj-card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pb-line-strong)}
 section.proj-card.active:before{background:var(--pb-accent)}
 section.proj-card.done:before{background:var(--pb-ok)}
-section.proj-card.unassigned{grid-column:1 / -1}
+section.proj-card.unassigned,section.proj-card.span-full{grid-column:1 / -1}
 section.proj-card h2{display:flex;align-items:center;gap:6px;font-size:16px;color:var(--ink);margin:0 0 2px}
-.proj-grid{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
-.proj-col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.proj-grid{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.proj-foot{margin-top:auto;display:flex;flex-direction:column;gap:2px}
 .proj-list{display:flex;flex-direction:column;border-top:1px solid var(--pb-line);margin-top:6px}
 .proj-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 2px;border-bottom:1px solid var(--pb-line);font-size:13.5px}
 .proj-item:last-child{border-bottom:0}
@@ -3056,7 +3056,7 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
     def _tbl(task_rows):
         return "<div class=proj-list>" + "".join(_task_row(t) for t in task_rows) + "</div>"
 
-    def card(p):
+    def card(p, *, span_full: bool = False):
         done, total = p["progress"]["done"], p["progress"]["total"]
         pct = int(100 * done / total) if total else 0
         counts = " · ".join(f"{STATE_LABELS.get(k, k)} {v}" for k, v in sorted(p["counts"].items()))
@@ -3101,10 +3101,14 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
             card_cls = "proj-card active"
         else:
             card_cls = "proj-card unassigned"
+        if span_full and p.get("id"):
+            card_cls += " span-full"
+        foot_inner = f"{more_html}{done_html}{edit}"
+        foot_html = f"<div class=proj-foot>{foot_inner}</div>" if foot_inner else ""
         return (f"<section class='{card_cls}'><h2>{st_tag}{e(p['title'])}</h2>{goal}"
                 f"<div class=meta>进度 {done}/{total}{due_bit}{blocked}</div>"
                 f"<div class=bar><i style='width:{pct}%'></i></div><div class=meta>{counts}</div>"
-                f"{table}{more_html}{done_html}{edit}</section>")
+                f"{table}{foot_html}</section>")
 
     def _card_weight(p):
         open_tasks = [t for t in p["tasks"] if t.get("state") not in ("DONE", "CANCELLED")]
@@ -3127,27 +3131,20 @@ def render_projects(tasks, actor, database: str, now: str, *, project: str | Non
         return w
 
     def _render_grid(items, *, extra_style: str = ""):
-        named = [p for p in items if p.get("id")]
+        named = sorted(
+            [p for p in items if p.get("id")],
+            key=lambda p: (-_card_weight(p), p.get("title") or ""),
+        )
         unassigned = [p for p in items if not p.get("id")]
         style_attr = f" style='{extra_style}'" if extra_style else ""
-        if len(named) >= 2:
-            # Longest-Processing-Time-First (LPT) balances column bottoms even when one project is much taller.
-            packed = sorted(named, key=lambda p: (-_card_weight(p), p.get("title") or ""))
-            col_l, col_r = [], []
-            wl, wr = 0.0, 0.0
-            for p in packed:
-                w = _card_weight(p)
-                if wl <= wr:
-                    col_l.append(card(p))
-                    wl += w
-                else:
-                    col_r.append(card(p))
-                    wr += w
-            inner = (f"<div class=proj-col>{''.join(col_l)}</div>"
-                     f"<div class=proj-col>{''.join(col_r)}</div>"
-                     + "".join(card(p) for p in unassigned))
-        else:
-            inner = "".join(card(p) for p in named) + "".join(card(p) for p in unassigned)
+        # Pair similar-height projects side-by-side in equal-height rows (align-items:stretch);
+        # if an odd count leaves a trailing lone project card, let it span full width cleanly.
+        odd_tail = len(named) % 2 == 1
+        named_html = "".join(
+            card(p, span_full=(odd_tail and idx == len(named) - 1))
+            for idx, p in enumerate(named)
+        )
+        inner = named_html + "".join(card(p) for p in unassigned)
         return f"<div class=proj-grid{style_attr}>{inner}</div>"
 
     extra_q = {"show_done": "1"} if show_done else {}

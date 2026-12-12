@@ -250,7 +250,7 @@ class CalendarAndDeferTests(Base):
         self.task("dev-0", title="DemoAgent · HostA 开发进度", state="DOING", project_id=p_dev)
 
         html = self.get("/projects")
-        self.assertEqual(html.count("<div class=proj-col>"), 2)
+        self.assertIn("align-items:stretch", html)
         self.assertIn("<div class=proj-list>", html)
         self.assertIn("<div class=proj-item>", html)
         self.assertNotIn("<th>官方期限</th>", html)
@@ -260,9 +260,7 @@ class CalendarAndDeferTests(Base):
         before_dev = html.split("开发进度卡（1 个项目，已折叠）", 1)[0]
         self.assertIn("项目戊", before_dev)
         self.assertNotIn("DemoAgent · HostA 开发进度", before_dev)
-        # LPT places the tallest project alone in col 1 while packing the 3 short projects into col 2
-        cols = before_dev.split("<div class=proj-col>")[1:]
-        self.assertEqual(len(cols), 2)
-        self.assertIn("项目戊", cols[0])
-        self.assertIn("项目甲", cols[1])
-        self.assertIn("项目乙", cols[1])
+        # Similar-height projects are paired in descending weight order with flush equal-height rows
+        self.assertLess(before_dev.index("项目戊"), before_dev.index("项目甲"))
+        # Odd project count (4 active named projects -> even, no span-full needed)
+        self.assertNotIn("proj-card active span-full", before_dev)
