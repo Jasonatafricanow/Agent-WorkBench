@@ -113,6 +113,59 @@ def _extract_search_items(data: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _to_truespan_add_payload(
+    payload: dict[str, Any],
+    *,
+    entry_id: str,
+    user_id: str,
+    fallback_now: str,
+    compile_profile: str | None = None,
+) -> dict[str, Any]:
+    """Normalize a stored retry payload into MR-Mem TrueSpan v4.1.1 POST /v1/memory/add format."""
+    if "messages" in payload and "window_sha256" in payload:
+        return payload
+    base = _to_add_payload(payload, entry_id=entry_id, user_id=user_id, fallback_now=fallback_now)
+    out: dict[str, Any] = {
+        "request_id": base["request_id"],
+        "window_sha256": hashlib.sha256(
+            json.dumps(
+                {
+                    "request_id": base["request_id"],
+                    "user_id": user_id,
+                    "session_id": base["session_id"],
+                    "messages": base["messages"],
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+        "user_id": user_id,
+        "session_id": base["session_id"],
+        "messages": base["messages"],
+    }
+    if compile_profile is not None:
+        out["compile_profile"] = compile_profile
+    return out
+
+
+def _resolve_truespan_scope_user_id(workspace_id: str, *, session_kind: str | None = None) -> str:
+    """Map WorkBench workspace/session type to TrueSpan v4.1.1 CompileProfile scope prefixes.
+
+    WorkBench executors & R&D tasks route to `work:*`, personal/daily conversations to `personal:*`.
+    """
+    ws = (workspace_id or "default").strip()
+    kind = (session_kind or "").strip().lower()
+    if kind in ("personal", "companion", "life", "chat", "daily"):
+        return ws if ws.startswith("personal:") else f"personal:{ws}"
+    if kind in ("work", "executor", "coding", "rd", "workbench"):
+        return ws if ws.startswith("work:") else f"work:{ws}"
+    low_ws = ws.lower()
+    if low_ws.startswith(("personal", "life", "daily", "companion", "chat")):
+        return ws if low_ws.startswith("personal:") else f"personal:{ws}"
+    return ws if low_ws.startswith("work:") else f"work:{ws}"
+
+
 class MemoryBridge:
     def __init__(
         self,
@@ -126,18 +179,42 @@ class MemoryBridge:
         timeout_seconds: float = 8.0,
     ):
         self._db = str(database)
-        self._url = (mrmem_url if mrmem_url is not None else os.environ.get("MRMEM_URL", "http://127.0.0.1:8880")).rstrip("/")
-        self._token = (
-            mrmem_token
-            if mrmem_token is not None
-            else (os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN") or "")
-        ).strip()
-        self._scope = (scope or os.environ.get("WORKBENCH_MEMORY_SCOPE") or "workbench").strip()
         raw_mode = (api_mode if api_mode is not None else os.environ.get("WORKBENCH_MRMEM_API_MODE", "v2")).strip().lower()
-        self._api_mode = "legacy" if raw_mode in ("legacy", "vector", "upsert") else "v2"
+        if raw_mode in ("truespan_v41", "truespan", "v4.1", "v41"):
+            self._api_mode = "truespan_v41"
+        elif raw_mode in ("legacy", "vector", "upsert"):
+            self._api_mode = "legacy"
+        else:
+            self._api_mode = "v2"
+
+        if mrmem_url is not None:
+            resolved_url = mrmem_url
+        elif self._api_mode == "truespan_v41":
+            resolved_url = (
+                os.environ.get("MRMEM_TRUESPAN_URL")
+                or os.environ.get("MRMEM_URL")
+                or "http://127.0.0.1:8882"
+            )
+        else:
+            resolved_url = os.environ.get("MRMEM_URL", "http://127.0.0.1:8880")
+        self._url = resolved_url.rstrip("/")
+        if mrmem_token is not None:
+            resolved_token = mrmem_token
+        elif self._api_mode == "truespan_v41":
+            resolved_token = (
+                os.environ.get("MRMEM_TRUESPAN_TOKEN")
+                or os.environ.get("MRMEM_TOKEN")
+                or os.environ.get("VECTOR_TOKEN")
+                or ""
+            )
+        else:
+            resolved_token = os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN") or ""
+        self._token = resolved_token.strip()
+        self._scope = (scope or os.environ.get("WORKBENCH_MEMORY_SCOPE") or "workbench").strip()
         self._clock = clock
         self._timeout = timeout_seconds
         self._grants = SqlMemoryGrantChecker(self._db)
+        self._writes_since_sleep = 0
 
     def _authorize(self, actor: ActorContext, action: str) -> str:
         user_id = f"workbench:{actor.workspace_id}"
@@ -187,7 +264,17 @@ class MemoryBridge:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return 503, {"error": str(exc)[:200]}
 
-    def search(self, actor: ActorContext, *, query: str, limit: int = 5, mode: str = "auto") -> dict[str, Any]:
+    def search(
+        self,
+        actor: ActorContext,
+        *,
+        query: str,
+        limit: int = 5,
+        mode: str = "auto",
+        preset: str = "v4.1_interactive",
+        as_of: str | None = None,
+        session_kind: str | None = None,
+    ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.read")
         clean = (query or "").strip()
         if not clean or len(clean) > 2000:
@@ -208,6 +295,18 @@ class MemoryBridge:
                     "mode": mode,
                 },
             )
+        elif self._api_mode == "truespan_v41":
+            ts_user_id = _resolve_truespan_scope_user_id(
+                actor.workspace_id, session_kind=session_kind
+            )
+            req_body: dict[str, Any] = {
+                "user_id": ts_user_id,
+                "query": clean,
+                "preset": preset,
+            }
+            if as_of:
+                req_body["as_of"] = as_of
+            status, data = self._post("/v1/memory/search", req_body)
         else:
             status, data = self._post(
                 "/search",
@@ -223,12 +322,18 @@ class MemoryBridge:
                 },
             )
         if status == 200:
-            return {
+            out: dict[str, Any] = {
                 "executor_id": actor.principal_id,
                 "memory_user_id": user_id,
-                "mode": data.get("mode", mode),
+                "mode": data.get("mode", preset if self._api_mode == "truespan_v41" else mode),
                 "items": _extract_search_items(data),
             }
+            if self._api_mode == "truespan_v41":
+                out["engine_mode"] = "truespan_v41"
+                out["summaries"] = data.get("summaries", [])
+                out["spans"] = data.get("spans", [])
+                out["conflict_pairs"] = data.get("conflict_pairs", [])
+            return out
         if 400 <= status < 500:
             raise InvalidOperation(f"memory search rejected ({status}): {data.get('error', '')}")
         return {
@@ -249,6 +354,9 @@ class MemoryBridge:
         assignment_id: str | None = None,
         session_id: str | None = None,
         source_ref: str | None = None,
+        session_kind: str | None = None,
+        compile_profile: str | None = None,
+        source_kind: str | None = None,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.write")
         clean = (summary or "").strip()
@@ -293,6 +401,17 @@ class MemoryBridge:
                     }
                 if self._api_mode == "legacy":
                     add_payload = json.loads(existing["payload_json"])
+                elif self._api_mode == "truespan_v41":
+                    ts_user_id = _resolve_truespan_scope_user_id(
+                        actor.workspace_id, session_kind=session_kind
+                    )
+                    add_payload = _to_truespan_add_payload(
+                        json.loads(existing["payload_json"]),
+                        entry_id=entry_id,
+                        user_id=ts_user_id,
+                        fallback_now=existing["created_at"] or now,
+                        compile_profile=compile_profile,
+                    )
                 else:
                     add_payload = _to_add_payload(
                         json.loads(existing["payload_json"]),
@@ -320,6 +439,31 @@ class MemoryBridge:
                             "fingerprint": fp,
                         }],
                     }
+                elif self._api_mode == "truespan_v41":
+                    ts_user_id = _resolve_truespan_scope_user_id(
+                        actor.workspace_id, session_kind=session_kind
+                    )
+                    msg_entry: dict[str, Any] = {
+                        "role": "assistant",
+                        "speaker": "WorkBot",
+                        "content": clean,
+                        "timestamp": now,
+                    }
+                    if source_kind:
+                        msg_entry["source_kind"] = source_kind
+                    add_payload = {
+                        "request_id": entry_id,
+                        "window_sha256": hashlib.sha256(
+                            f"{entry_id}:{current_sha}".encode("utf-8")
+                        ).hexdigest(),
+                        "user_id": ts_user_id,
+                        "session_id": safe_sess,
+                        "messages": [msg_entry],
+                    }
+                    if compile_profile:
+                        add_payload["compile_profile"] = compile_profile
+                    if source_kind:
+                        add_payload["source_kind"] = source_kind
                 else:
                     ts_ms = _iso_to_unix_ms(now)
                     add_payload = {
@@ -352,9 +496,14 @@ class MemoryBridge:
                     ),
                 )
 
-        endpoint = "/upsert" if self._api_mode == "legacy" else "/add"
+        endpoint = (
+            "/upsert"
+            if self._api_mode == "legacy"
+            else ("/v1/memory/add" if self._api_mode == "truespan_v41" else "/add")
+        )
         status, data = self._post(endpoint, add_payload)
         if status == 200 and data.get("success") is not False:
+            self._writes_since_sleep += 1
             with write_transaction(self._db) as conn:
                 conn.execute(
                     """UPDATE memory_write_retry
@@ -370,6 +519,12 @@ class MemoryBridge:
             }
             if self._api_mode == "legacy":
                 out["vector_indexed"] = bool(data.get("vector_indexed"))
+            elif self._api_mode == "truespan_v41":
+                out["engine_mode"] = "truespan_v41"
+                out["window_sha256"] = data.get("window_sha256")
+                out["compile_profile"] = data.get("compile_profile")
+                out["touched_ids"] = data.get("touched_ids", [])
+                out["blocks"] = len(data.get("touched_ids", ()))
             else:
                 out["blocks"] = int(data.get("blocks", 0))
             return out
@@ -439,6 +594,15 @@ class MemoryBridge:
             if self._api_mode == "legacy":
                 add_payload = raw_payload
                 endpoint = "/upsert"
+            elif self._api_mode == "truespan_v41":
+                ts_user_id = _resolve_truespan_scope_user_id(row["workspace_id"])
+                add_payload = _to_truespan_add_payload(
+                    raw_payload,
+                    entry_id=rid,
+                    user_id=ts_user_id,
+                    fallback_now=row["created_at"] or now,
+                )
+                endpoint = "/v1/memory/add"
             else:
                 add_payload = _to_add_payload(
                     raw_payload,
@@ -450,6 +614,7 @@ class MemoryBridge:
             status, data = self._post(endpoint, add_payload)
             with write_transaction(self._db) as conn:
                 if status == 200 and data.get("success") is not False:
+                    self._writes_since_sleep += 1
                     conn.execute(
                         "UPDATE memory_write_retry SET status='sent', attempts=attempts+1, last_error=NULL, updated_at=? WHERE id=?",
                         (now, rid),
@@ -468,3 +633,32 @@ class MemoryBridge:
                     )
                     kept.append(rid)
         return {"sent": sent, "dead": dead, "still_pending": kept}
+
+    def sleep(
+        self,
+        actor: ActorContext | None = None,
+        *,
+        as_of: str | None = None,
+        session_kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Trigger zero-LLM `/v1/memory/sleep` consolidation when in `truespan_v41` mode."""
+        if self._api_mode != "truespan_v41":
+            return {"ok": True, "skipped": True, "reason": "mode_not_truespan_v41"}
+        payload: dict[str, Any] = {}
+        if actor is not None:
+            self._authorize(actor, "memory.write")
+            payload["user_id"] = _resolve_truespan_scope_user_id(
+                actor.workspace_id, session_kind=session_kind
+            )
+        if as_of:
+            payload["as_of"] = as_of
+        status, data = self._post("/v1/memory/sleep", payload)
+        if status == 200:
+            self._writes_since_sleep = 0
+            return {"ok": True, **data}
+        return {
+            "ok": False,
+            "unavailable": True,
+            "status": status,
+            "error": data.get("error", status),
+        }
