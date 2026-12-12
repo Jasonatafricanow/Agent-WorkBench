@@ -235,7 +235,8 @@ def server(agent):
                    limit: int = 50) -> dict:
         """Read-only WorkBench query (needs the owner's audit_read grant). kind: get_task (task + all events +
         deliverables) | list_tasks (filter by states, since/until on time_field) | events (filter by task_id,
-        actor_id, channel, kinds, since/until) | deliverables (filter by statuses, since). Times are UTC ...Z.
+        actor_id, channel, kinds, since/until) | deliverables (filter by statuses, since). Times are UTC ...Z;
+        limit 1..200. Redacted events come back without their content.
         Use this instead of reading the WorkBench database over a shell."""
         body: dict = {"kind": kind, "limit": limit}
         for key, value in (("task_id", task_id), ("since", since), ("until", until), ("actor_id", actor_id),
@@ -254,9 +255,10 @@ def server(agent):
                     request_id: str = "") -> dict:
         """Propose a batch of WorkBench data changes (other tasks' states, backfills, cleanups) for the owner to
         approve. You never write as the owner. Each operation is a WorkBench op object such as
-        {"op":"transition","task_id":...,"expected_version":N,"to":"READY","reason":...}; allowed ops:
+        {"op":"transition","task_id":...,"expected_version":N,"to":"READY","reason":...}; at most 40; allowed ops:
         create_task, patch_task, transition, append_progress, link_inbox, add_dependency, resolve_dependency,
-        merge_tasks, register_deliverable, set_focus. This pauses the assignment; once approved you are woken
+        register_deliverable (focus and merging stay with the owner). The owner sees every operation rendered in
+        full. This pauses the assignment; once approved you are woken
         and must call apply_approved_ops with the SAME operations list."""
         config = settings()
         key = request_id.strip() or digest("propose-ops", agent, assignment_id, summary,

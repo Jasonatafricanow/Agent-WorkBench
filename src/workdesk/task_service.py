@@ -454,7 +454,7 @@ class SqliteTaskService:
                        ORDER BY d.updated_at DESC LIMIT ?""",
                     (ws, limit))],
                 "my_approvals": [dict(r) for r in conn.execute(
-                    """SELECT id,task_id,requested_by,tool_name,request_summary,host_deferred_ref,created_at,expires_at FROM approval_requests
+                    """SELECT id,task_id,requested_by,tool_name,request_summary,details_text,host_deferred_ref,created_at,expires_at FROM approval_requests
                        WHERE workspace_id=? AND approver_id=? AND status='pending' ORDER BY created_at LIMIT ?""",
                     (ws, actor.principal_id, limit))],
                 "unknown_outcomes": [dict(r) for r in conn.execute(
@@ -1074,7 +1074,12 @@ class _Batch:
         status = op.get("status")
         if self.role == "requester" and status not in ("ACKNOWLEDGED", "REVIEW_REQUIRED", "ACCEPTED", "REJECTED"):
             raise Forbidden("requesters may only acknowledge, accept, or request changes on deliverables")
-        if status not in self.DELIVERABLE_FLOW.get(row["status"], set()):
+        allowed = self.DELIVERABLE_FLOW.get(row["status"], set())
+        if row["status"] == "DRAFT" and self.direct and self.role == "owner":
+            # The owner's own DRAFT (registered by hand on the console) was never "sent", so it has no receipt;
+            # the owner in person may accept it or discard it, otherwise it would block closing forever (ADR-0005).
+            allowed = allowed | {"ACCEPTED", "REJECTED"}
+        if status not in allowed:
             raise InvalidOperation(f"deliverable cannot move {row['status']} -> {status}", field="status")
         sets = {"status": status}
         if status == "SUBMITTED":
@@ -1361,12 +1366,13 @@ class _Batch:
         if not pending:
             return None
         waiver = op.get("waive_acceptance")
-        if waiver:
-            reason = _text(waiver if isinstance(waiver, str) else op.get("reason"), "waive_acceptance").strip()
+        if waiver is not None and waiver is not False:
             if not (self.direct and self.role == "owner"):
                 raise Forbidden("only the owner in person may close a task whose deliverables are not accepted")
-            if not reason:
-                raise InvalidOperation("closing without acceptance needs a reason", field="waive_acceptance")
+            if not isinstance(waiver, str) or not waiver.strip():
+                raise InvalidOperation("waive_acceptance must be the reason for closing without acceptance",
+                                       field="waive_acceptance")
+            reason = _text(waiver.strip(), "waive_acceptance")
             return {"reason": reason, "deliverables": [{"id": d["id"], "status": d["status"]} for d in pending]}
         listing = "；".join(f"{d['title'][:40]}（{d['status']}）" for d in pending[:5])
         raise InvalidOperation(
@@ -1577,6 +1583,13 @@ class _Batch:
             raise InvalidOperation("source task is already cancelled", field="task_id")
         if target["state"] == "CANCELLED":
             raise InvalidOperation("cannot merge into a cancelled task", field="target_task_id")
+        if target["state"] == "DONE" and self.c.execute(
+                f"""SELECT 1 FROM deliverables WHERE workspace_id=? AND task_id=?
+                    AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))}) LIMIT 1""",
+                (self.ws, source["id"], *self.SETTLED_DELIVERABLES)).fetchone():
+            # Moving unaccepted deliverables under a closed task would skip the acceptance gate (ADR-0005).
+            raise InvalidOperation("源任务还有未验收的交付物，不能并入已完结的任务：请先验收/退回，或先重新打开目标任务",
+                                   field="target_task_id")
         if target["id"] not in self.touched:
             self.touched[target["id"]] = target["version"]
 
@@ -1969,24 +1982,36 @@ class _Batch:
                 "executor_id": self.actor.principal_id}
 
     def _render_proposed_ops(self, details: Any) -> str:
-        """Show the owner what an apply_ops approval would really change, not only the Agent's summary."""
+        """Show the owner what an apply_ops approval would really change, not only the Agent's summary.
+        Every operation is checked and rendered with its arguments: what the owner reads is what may run."""
         ops = details.get("operations") if isinstance(details, dict) else None
-        if not isinstance(ops, list) or not ops:
-            raise InvalidOperation("workbench.apply_ops needs action_details.operations", field="action_details")
+        if not isinstance(ops, list) or not 1 <= len(ops) <= self.MAX_PROPOSED_OPS:
+            raise InvalidOperation(f"workbench.apply_ops needs 1 to {self.MAX_PROPOSED_OPS} action_details.operations",
+                                   field="action_details")
+
+        def short(value: Any, n: int = 60) -> str:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+            text = " ".join(text.split())
+            return text if len(text) <= n else text[:n] + "…"
+
+        def title_of(task_id: Any) -> str:
+            row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                 (self.ws, task_id)).fetchone() if isinstance(task_id, str) else None
+            return f"「{row['title'][:30]}」" if row else str(task_id or "")
+
         lines = []
-        for inner in ops[:12]:
+        for index, inner in enumerate(ops, 1):
             if not isinstance(inner, dict):
                 raise InvalidOperation("operations must be objects", field="action_details")
-            if inner.get("op") not in self.PROPOSABLE_OPS or "waive_acceptance" in inner:
-                raise InvalidOperation(f"operation {inner.get('op')!r} cannot be proposed", field="action_details")
-            tid = inner.get("task_id")
-            title_row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
-                                       (self.ws, tid)).fetchone() if isinstance(tid, str) else None
-            target = title_row["title"][:30] if title_row else (inner.get("title") or tid or "")
-            what = inner.get("to") or ",".join(sorted((inner.get("fields") or {}).keys())) or ""
-            lines.append(f"· {inner.get('op')} {target} {what}".rstrip())
-        more = f"\n…共 {len(ops)} 条" if len(ops) > 12 else ""
-        return "\n将执行：\n" + "\n".join(lines) + more
+            name = inner.get("op")
+            if name not in self.PROPOSABLE_OPS or "waive_acceptance" in inner:
+                raise InvalidOperation(f"operation {name!r} cannot be proposed", field="action_details")
+            extras = {k: v for k, v in inner.items()
+                      if k not in ("op", "task_id", "expected_version", "reason", "evidence_type", "source_ref")}
+            args = " ".join(f"{k}={short(v)}" for k, v in sorted(extras.items()))
+            why = f"（{short(inner['reason'], 40)}）" if inner.get("reason") else ""
+            lines.append(f"{index}. {name} {title_of(inner.get('task_id'))} {args}{why}".replace("  ", " ").rstrip())
+        return "\n将执行（共 " + str(len(ops)) + " 条）：\n" + "\n".join(lines)
 
     def op_executor_request_approval(self, op: dict, evidence: str) -> dict:
         """Pause an agent Run for explicit owner approval on a high-risk action; auto-resumes on decision."""
@@ -2001,6 +2026,8 @@ class _Batch:
         summary = _text(op.get("summary"), "summary", required=True)
         tool_name = _text(op.get("tool_name"), "tool_name") or "agent_action"
         action_details = op.get("action_details")
+        # Validate and render a proposed batch before anything else is written.
+        ops_text = self._render_proposed_ops(action_details) if tool_name == self.APPLY_OPS_TOOL else ""
         expires_hours = op.get("expires_hours", 24)
         if type(expires_hours) is not int or not 1 <= expires_hours <= 168:
             raise InvalidOperation("expires_hours must be an integer 1..168", field="expires_hours")
@@ -2032,14 +2059,14 @@ class _Batch:
         deferred_ref = f"executor:{self.actor.principal_id}:{job['id']}:{dep_id}"
         self.c.execute(
             """INSERT INTO approval_requests(id,workspace_id,wake_event_id,task_id,requested_by,approver_id,
-                 request_summary,host_deferred_ref,created_at,tool_name,action_fingerprint,expires_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 request_summary,host_deferred_ref,created_at,tool_name,action_fingerprint,expires_at,details_text)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (approval_id, self.ws, job["id"], task["id"], self.actor.principal_id, self.owner_id,
              summary[:400], deferred_ref, self.now, tool_name[:120],
-             fingerprint(tool_name, action_details if action_details is not None else summary), expires_at))
+             fingerprint(tool_name, action_details if action_details is not None else summary), expires_at,
+             ops_text.strip() or None))
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
-        ops_text = self._render_proposed_ops(action_details) if tool_name == self.APPLY_OPS_TOOL else ""
         self._enqueue_owner_notice(
             task["id"],
             f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}{ops_text}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
@@ -2061,8 +2088,8 @@ class _Batch:
     # What an Agent may change in WorkBench data once the owner has approved the exact batch. Accepting
     # deliverables, waiving acceptance, delegation and responsibility stay with people.
     PROPOSABLE_OPS = frozenset({"create_task", "patch_task", "transition", "append_progress", "link_inbox",
-                                "add_dependency", "resolve_dependency", "merge_tasks", "register_deliverable",
-                                "set_focus"})
+                                "add_dependency", "resolve_dependency", "register_deliverable"})
+    MAX_PROPOSED_OPS = 40
     APPLY_OPS_TOOL = "workbench.apply_ops"
 
     def op_executor_apply_approved_ops(self, op: dict, evidence: str) -> dict:
@@ -2076,9 +2103,9 @@ class _Batch:
             raise InvalidOperation("approved batches cannot nest")
         approval_id = _text(op.get("approval_id"), "approval_id", required=True)
         operations = op.get("operations")
-        if not isinstance(operations, list) or not 1 <= len(operations) <= 40 or not all(
+        if not isinstance(operations, list) or not 1 <= len(operations) <= self.MAX_PROPOSED_OPS or not all(
                 isinstance(o, dict) for o in operations):
-            raise InvalidOperation("operations must be 1 to 40 objects", field="operations")
+            raise InvalidOperation(f"operations must be 1 to {self.MAX_PROPOSED_OPS} objects", field="operations")
         row = self.c.execute(
             """SELECT * FROM approval_requests WHERE workspace_id=? AND id=? AND requested_by=?""",
             (self.ws, approval_id, self.actor.principal_id)).fetchone()

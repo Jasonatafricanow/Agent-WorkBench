@@ -16,3 +16,7 @@ CREATE TABLE IF NOT EXISTS executor_grants (
   revoked_at TEXT,
   PRIMARY KEY (workspace_id, principal_id, capability)
 );
+
+-- What an approval would really do, rendered by the server from the exact action details (e.g. every
+-- operation of a workbench.apply_ops batch), so every approval surface shows it, not only the requester's summary.
+ALTER TABLE approval_requests ADD COLUMN details_text TEXT;

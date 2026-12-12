@@ -386,12 +386,18 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
-                            *, task_state: str = "") -> str:
+                            *, task_state: str = "", draft: bool = False) -> str:
     done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
                 if task_state != "DONE" else "")
     accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                    f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
                    f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
+    if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
+        discard = (f"<form method=post action='{_ops_action()}' class=inline-act>"
+                   f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REJECTED')}"
+                   "<input type=text name=reason placeholder='作废原因' required maxlength=500>"
+                   "<button class=danger>作废草稿</button></form>")
+        return accept_only + discard
     rework = (f"<form method=post action='{_ops_action()}' class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
               "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"

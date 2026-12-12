@@ -183,7 +183,7 @@ TIMELINE_KIND_GROUPS = {
     "deliverable": ("deliverable_submitted", "deliverable_acknowledged", "deliverable_accepted",
                     "deliverable_rejected", "deliverable_review_required", "deliverable_registered"),
     "waiting": ("dependency_added", "dependency_resolved", "approval_requested", "approval_decided",
-                "reminder_set", "reminder_cancelled"),
+                "approved_ops_applied", "reminder_set", "reminder_cancelled"),
     "run": (),  # agent runs are a separate table; handled below
 }
 

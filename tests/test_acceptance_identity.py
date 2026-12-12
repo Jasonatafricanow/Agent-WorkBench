@@ -91,6 +91,47 @@ class AcceptanceGateTests(Base):
         t = self.task()
         self.assertEqual(self.q("SELECT DISTINCT channel FROM task_events WHERE task_id=?", t), [("cli",)])
 
+    def test_waiver_must_be_a_reason_not_a_flag(self):
+        t, _, version = self._task_with_submitted_deliverable()
+        owner_web = ActorContext("ws", "owner", "owner", "owner")
+        with self.assertRaises(InvalidOperation):
+            self.done(owner_web, "close", t, version, waive_acceptance=True)
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", t), [("DOING",)])
+
+    def test_owner_may_accept_their_own_draft_and_then_close(self):
+        t = self.task()
+        self.apply(self.owner, "reg", {"op": "register_deliverable", "task_id": t, "expected_version": 1,
+                                       "title": "Notes", "artifact_ref": "doc:1", "evidence_type": "explicit_user"})
+        did, = self.q("SELECT id FROM deliverables WHERE task_id=?", t)[0]
+        owner_web = ActorContext("ws", "owner", "owner", "owner")
+        self.apply(owner_web, "acc", {"op": "update_deliverable", "deliverable_id": did, "task_id": t,
+                                      "expected_version": 2, "status": "ACCEPTED", "evidence_type": "explicit_user",
+                                      "source_ref": "owner-web:acc", "reason": "ok"},
+                   {"op": "transition", "task_id": t, "to": "DONE", "evidence_type": "explicit_user",
+                    "source_ref": "owner-web:acc", "reason": "ok"})
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", t), [("DONE",)])
+
+    def test_a_chat_host_cannot_accept_a_draft(self):
+        t = self.task()
+        self.apply(self.owner, "reg", {"op": "register_deliverable", "task_id": t, "expected_version": 1,
+                                       "title": "Notes", "artifact_ref": "doc:1", "evidence_type": "explicit_user"})
+        did, = self.q("SELECT id FROM deliverables WHERE task_id=?", t)[0]
+        with self.assertRaises(InvalidOperation):
+            self.apply(ActorContext("ws", "owner", "owner", "telegram"), "acc",
+                       {"op": "update_deliverable", "deliverable_id": did, "task_id": t, "expected_version": 2,
+                        "status": "ACCEPTED", "evidence_type": "explicit_user",
+                        "source_ref": self.inbox_from("owner"), "reason": "ok"})
+
+    def test_merging_unaccepted_deliverables_into_a_done_task_is_refused(self):
+        source, _, version = self._task_with_submitted_deliverable("src")
+        target = self.task("tgt")
+        self.done(self.owner, "close-tgt", target, 1)
+        with self.assertRaises(InvalidOperation):
+            self.apply(self.owner, "merge", {"op": "merge_tasks", "task_id": source, "expected_version": version,
+                                             "target_task_id": target, "evidence_type": "explicit_user",
+                                             "source_ref": "owner-web:m", "reason": "dup"})
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", source), [("DOING",)])
+
 
 class ExecutorAuditAndProposalTests(Base):
     def setUp(self):
@@ -155,6 +196,9 @@ class ExecutorAuditAndProposalTests(Base):
         with self.assertRaises(Forbidden):
             grant(self.db, workspace="ws", principal="agent", capability="audit_read", granted_by="agent",
                   source_ref="test", now=NOW)
+        with self.assertRaises(InvalidOperation):  # a typo / a human is not an executor
+            grant(self.db, workspace="ws", principal="gao", capability="audit_read", granted_by="owner",
+                  source_ref="test", now=NOW)
 
     # ---------------------------------------------------------- propose / apply
     def _propose(self, item, ops, key="p1"):
@@ -215,3 +259,58 @@ class ExecutorAuditAndProposalTests(Base):
         self._approve(proposal["approval_id"])
         self.assertEqual(self.call_status("helper", "apply_approved_ops", idempotency_key="h1",
                                           approval_id=proposal["approval_id"], operations=ops)[0], 404)
+
+    def test_owner_sees_every_proposed_operation_and_hidden_tail_ops_are_refused(self):
+        tasks = [self.owner_task(f"Old {i}") for i in range(13)]
+        item = self.assignment()
+        ops = [{"op": "transition", "task_id": t, "expected_version": 1, "to": "READY", "reason": "stale"}
+               for t in tasks]
+        sneaky = ops[:12] + [{"op": "assign_responsibility", "task_id": tasks[12]}]
+        self.assertEqual(self.call_status("agent", "request_approval", assignment_id=item["assignment_id"],
+                                          idempotency_key="sneak", summary="tidy", tool_name="workbench.apply_ops",
+                                          action_details={"operations": sneaky})[0], 422)
+        too_many = ops * 4  # 52 > 40
+        self.assertEqual(self.call_status("agent", "request_approval", assignment_id=item["assignment_id"],
+                                          idempotency_key="many", summary="tidy", tool_name="workbench.apply_ops",
+                                          action_details={"operations": too_many})[0], 422)
+        proposal = self._propose(item, ops, key="all13")
+        details, = self.q("SELECT details_text FROM approval_requests WHERE id=?", proposal["approval_id"])[0]
+        self.assertIn("共 13 条", details)
+        self.assertIn("13. transition 「Old 12」 to=READY", details)
+        home = self.fixture.get("/", self.fixture.owner_auth)
+        self.assertIn("13. transition 「Old 12」 to=READY", home)
+
+    def test_approved_done_is_still_stopped_by_the_acceptance_gate(self):
+        t = self.owner_task("Has deliverable")
+        self.fixture.apply(self.fixture.owner, "reg", {"op": "register_deliverable", "task_id": t,
+                                                     "expected_version": 1, "title": "R", "artifact_ref": "x",
+                                                     "evidence_type": "explicit_user"})
+        item = self.assignment()
+        ops = [{"op": "transition", "task_id": t, "expected_version": 2, "to": "DONE", "reason": "looks done"}]
+        proposal = self._propose(item, ops, key="done")
+        self._approve(proposal["approval_id"])
+        status, error = self.call_status("agent", "apply_approved_ops", idempotency_key="d1",
+                                         approval_id=proposal["approval_id"], operations=ops)
+        self.assertEqual(status, 422)
+        self.assertEqual(error["field"], "waive_acceptance")
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", t), [("DOING",)])
+
+    def test_expired_approval_cannot_be_applied(self):
+        stale = self.owner_task("Stale3")
+        item = self.assignment()
+        ops = [{"op": "transition", "task_id": stale, "expected_version": 1, "to": "READY", "reason": "x"}]
+        proposal = self.call("agent", "request_approval", assignment_id=item["assignment_id"], idempotency_key="exp",
+                             summary="x", tool_name="workbench.apply_ops", action_details={"operations": ops},
+                             expires_hours=1)
+        self._approve(proposal["approval_id"])
+        self.fixture.clock.now = "2026-11-18T09:30:00Z"  # 90 minutes later
+        self.assertEqual(self.call_status("agent", "apply_approved_ops", idempotency_key="e1",
+                                          approval_id=proposal["approval_id"], operations=ops)[0], 403)
+
+    def test_approval_decision_records_the_owner_channel(self):
+        stale = self.owner_task("Stale4")
+        item = self.assignment()
+        ops = [{"op": "transition", "task_id": stale, "expected_version": 1, "to": "READY", "reason": "x"}]
+        proposal = self._propose(item, ops, key="ch")
+        self._approve(proposal["approval_id"])
+        self.assertEqual(self.q("SELECT channel FROM task_events WHERE kind='approval_decided'"), [("owner",)])

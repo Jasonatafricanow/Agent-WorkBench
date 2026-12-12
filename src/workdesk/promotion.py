@@ -99,11 +99,11 @@ def review_delegations(database: str | Path, *, now: str) -> list[dict]:
                      f"auto-promotion pre-authorized in profile v{r['profile_version']}", evidence_json, now, now))
                 conn.execute(
                     """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,after_json,reason,evidence_type,
-                         occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                         occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                     (f"evt-{uuid.uuid4().hex}", r["workspace_id"], r["task_id"], r["approved_by_principal_id"],
                      "responsibility_changed", json.dumps({"autonomy_level": level, "auto_promotion": True,
                                                            "evidence": json.loads(evidence_json)}),
-                     "auto-promotion pre-authorized by the owner's profile", "system", now, now))
+                     "auto-promotion pre-authorized by the owner's profile", "system", now, now, "system"))
                 conn.execute("UPDATE tasks SET version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
                              (now, r["workspace_id"], r["task_id"]))
                 conn.execute(

@@ -18,21 +18,26 @@ An audit of the tasks closed on 2026-12-12 found:
 
 1. **Acceptance gate.** `transition -> DONE` fails while any deliverable of the task is not
    `ACCEPTED` or `REJECTED`. Only the owner in person (owner console / phone, or the operator CLI,
-   i.e. `direct`) may close anyway with `waive_acceptance` = reason; the waiver and the pending
-   deliverables are written into the `state_changed` event.
+   i.e. `direct`) may close anyway with `waive_acceptance` = reason (a non-empty string); the waiver
+   and the pending deliverables are written into the `state_changed` event. Merging a task with
+   unaccepted deliverables into a DONE task is refused. The owner in person may accept or discard
+   (`REJECTED`) their own `DRAFT` deliverable, which has no delivery receipt.
 2. **Write provenance.** `task_events.channel` records the authenticated transport that wrote each
-   event (`owner`, `cli`, `telegram`, `executor`, `requester`, ...).
+   event (`owner`, `cli`, `telegram`, `executor`, `requester`, `system`, ...), on every write path.
 3. **Audit reads.** `/v1/executor/task_query` (kinds `get_task`, `list_tasks`, `events`,
    `deliverables`) serves read-only queries to an executor that holds the owner's `audit_read`
    grant (`workdesk grant-executor`). Row limits apply; nothing is written.
 4. **Owner-approved Agent batches.** An Agent proposes changes outside its own assignment with
-   `request_approval(tool_name="workbench.apply_ops", action_details={"operations": [...]})`. The
-   owner sees the rendered operations, not only the Agent's summary. After approval the Agent calls
+   `request_approval(tool_name="workbench.apply_ops", action_details={"operations": [...]})` (1-40
+   operations, every one validated). The server renders every operation with its arguments into
+   `approval_requests.details_text`, shown on the web console and in the notice, so the owner never
+   approves only the Agent's summary. After approval the Agent calls
    `/v1/executor/apply_approved_ops` with the identical operations: fingerprint-checked, single use,
    unexpired, requester-bound. Operations run as the Agent (`channel=executor`,
-   `evidence=verified_tool`, `source_ref=<approval id>`) and are limited to `PROPOSABLE_OPS`;
-   accepting deliverables, waiving acceptance, delegation and responsibility are excluded. The
-   acceptance gate still applies.
+   `evidence=verified_tool`, `source_ref=<approval id>`) and are limited to `PROPOSABLE_OPS`
+   (create/patch/transition/progress/link/dependencies/register deliverable); accepting deliverables,
+   waiving acceptance, focus, merging, delegation and responsibility are excluded. The acceptance gate
+   still applies.
 
 ## Consequences
 

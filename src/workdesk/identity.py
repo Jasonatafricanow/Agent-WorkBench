@@ -194,10 +194,10 @@ def record_edit(database: str | Path, *, workspace_id: str, platform: str, bot_i
         for task_id in tasks:
             conn.execute(
                 """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,after_json,reason,evidence_type,
-                     source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                     source_ref,occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (f"evt-{uuid.uuid4().hex}", workspace_id, task_id, original["sender_principal_id"], "source_edited",
                  f'{{"inbox_id":"{original["id"]}","revision":{revision}}}', "source message was edited",
-                 "explicit_user", raw_source_ref, now, now))
+                 "explicit_user", raw_source_ref, now, now, platform))
             conn.execute("UPDATE tasks SET version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
                          (now, workspace_id, task_id))
         wake_id = f"wake-{uuid.uuid4().hex}"
@@ -255,9 +255,9 @@ def record_retract(database: str | Path, *, workspace_id: str, platform: str, bo
         for task_id in tasks:
             conn.execute(
                 """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,after_json,reason,evidence_type,
-                     source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                     source_ref,occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (f"evt-{uuid.uuid4().hex}", workspace_id, task_id, actor_id, "source_retracted", payload,
-                 "source message was retracted or deleted", "system", raw_source_ref, now, now))
+                 "source message was retracted or deleted", "system", raw_source_ref, now, now, platform))
             conn.execute("UPDATE tasks SET version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
                          (now, workspace_id, task_id))
         # One wake per affected task: each task's follow-up is its own piece of work.

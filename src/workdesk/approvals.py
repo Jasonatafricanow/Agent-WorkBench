@@ -129,12 +129,12 @@ class ApprovalService:
                 label = {"approved": "已批准", "denied": "已拒绝", "expired": "已过期"}.get(status, status)
                 conn.execute(
                     """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
-                         reason,evidence_type,source_ref,occurred_at,recorded_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         reason,evidence_type,source_ref,occurred_at,recorded_at,channel)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (f"evt-{uuid.uuid4().hex}", approver.workspace_id, row["task_id"], approver.principal_id,
                      "approval_decided", json.dumps({"status": "pending"}, ensure_ascii=False),
                      json.dumps({"approval_id": approval_id, "status": status, "summary": row["request_summary"]}, ensure_ascii=False),
-                     f"审批{label}：{row['request_summary']}", "explicit_user", source_ref, now, now))
+                     f"审批{label}：{row['request_summary']}", "explicit_user", source_ref, now, now, approver.source))
                 has_exec = conn.execute(
                     """SELECT r.current_executor_id FROM task_responsibilities r
                        JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id

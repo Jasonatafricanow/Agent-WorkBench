@@ -19,6 +19,7 @@ from .storage import connect
 AUDIT_READ = "audit_read"
 MAX_ROWS = 200
 TASK_STATES = ("INBOX", "READY", "DOING", "WAITING", "BLOCKED", "DONE", "CANCELLED")
+DELIVERABLE_STATUSES = ("DRAFT", "SUBMITTED", "ACKNOWLEDGED", "REVIEW_REQUIRED", "ACCEPTED", "REJECTED")
 
 
 def has_grant(conn, actor: ActorContext, capability: str) -> bool:
@@ -42,6 +43,13 @@ def grant(database: str | Path, *, workspace: str, principal: str, capability: s
                 conn.execute("""UPDATE executor_grants SET revoked_at=? WHERE workspace_id=? AND principal_id=?
                                 AND capability=? AND revoked_at IS NULL""", (now, workspace, principal, capability))
             else:
+                member = conn.execute(
+                    """SELECT 1 FROM memberships m JOIN executor_bindings b
+                         ON b.workspace_id=m.workspace_id AND b.principal_id=m.principal_id
+                       WHERE m.workspace_id=? AND m.principal_id=? AND m.active=1""", (workspace, principal)).fetchone()
+                if member is None:
+                    raise InvalidOperation(f"{principal!r} is not a registered executor of this workspace",
+                                           field="principal")
                 conn.execute(
                     """INSERT INTO executor_grants(workspace_id,principal_id,capability,granted_by,grant_source_ref,
                          created_at,revoked_at) VALUES(?,?,?,?,?,?,NULL)
@@ -79,6 +87,9 @@ def _event(row) -> dict:
             out[key[:-5]] = json.loads(out.pop(key) or "{}")
         except ValueError:
             out[key[:-5]] = {}
+    if out.get("redacted_at"):
+        # The owner deleted this record's content; an auditor sees that it existed, not what it said.
+        out["before"], out["after"], out["reason"] = {}, {}, ""
     return out
 
 
@@ -151,8 +162,9 @@ def query(database: str | Path, tasks, actor: ActorContext, body: dict) -> dict:
             where, args = ["d.workspace_id=?"], [ws]
             statuses = body.get("statuses")
             if statuses is not None:
-                if not isinstance(statuses, list) or not statuses:
-                    raise InvalidOperation("statuses must be a non-empty list", field="statuses")
+                if not isinstance(statuses, list) or not statuses or any(s not in DELIVERABLE_STATUSES for s in statuses):
+                    raise InvalidOperation(f"statuses must be a list of {', '.join(DELIVERABLE_STATUSES)}",
+                                           field="statuses")
                 where.append(f"d.status IN ({','.join('?' * len(statuses))})")
                 args += statuses
             if since:

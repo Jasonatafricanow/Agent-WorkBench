@@ -747,7 +747,10 @@ class WorkbenchApp:
         elif action == "done":
             op = {"op": "transition", "task_id": tid, "expected_version": ver, "to": "DONE",
                   **base, "reason": reason or "手机端一键完成"}
-            waiver = str(body.get("waive_acceptance") or "").strip()[:300]
+            raw_waiver = body.get("waive_acceptance")
+            if raw_waiver is not None and not isinstance(raw_waiver, str):
+                raise InvalidOperation("waive_acceptance must be the reason text", field="waive_acceptance")
+            waiver = (raw_waiver or "").strip()[:300]
             if waiver:  # the owner closes it in person although deliverables are not accepted
                 op["waive_acceptance"] = waiver
             ops = [op]
@@ -1158,7 +1161,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     return self._send(200, res)
                 except WorkbenchError as exc:
                     status = 404 if exc.code == "NOT_FOUND" else 409 if exc.code == "VERSION_CONFLICT" else 400
-                    return self._send(status, {"ok": False, "code": exc.code, "message": str(exc)})
+                    return self._send(status, {"ok": False, "code": exc.code, "message": str(exc),
+                                               "details": exc.details})
                 except (ValueError, TypeError) as exc:
                     return self._send(400, {"ok": False, "code": "INVALID_JSON", "message": str(exc)[:200]})
             if not host_api:

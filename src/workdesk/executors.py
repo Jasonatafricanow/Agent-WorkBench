@@ -544,11 +544,11 @@ def issue_run_control(
                 (stamp,))
         conn.execute(
             """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
-                 reason,evidence_type,source_ref,occurred_at,recorded_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 reason,evidence_type,source_ref,occurred_at,recorded_at,channel)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (f"evt-{uuid.uuid4().hex}", workspace, wake["task_id"], actor_id, "run_control_requested",
              "{}", json.dumps({"assignment_id": clean_aid, "executor_id": executor_id, "action": clean_action}),
-             clean_reason or f"coordinator requested {clean_action}", "system", clean_aid, stamp, stamp))
+             clean_reason or f"coordinator requested {clean_action}", "system", clean_aid, stamp, stamp, "system"))
 
     return {
         "workspace_id": workspace,
