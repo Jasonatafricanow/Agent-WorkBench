@@ -1,16 +1,16 @@
 {
-  "id": "Xiyue",
+  "id": "Companion",
   "meta": {
-    "name": "溪月状态",
+    "name": "伴侣助手状态",
     "version": "1.0",
     "author": "Agent-WorkBench",
-    "description": "只读显示溪月现在是执行中还是空闲、排队几条、用的模型、最近一小时有没有报错（xiyue.status.v1）。不含聊天内容。",
+    "description": "只读显示伴侣助手现在是执行中还是空闲、排队几条、用的模型、最近一小时有没有报错（companion.status.v1）。不含聊天内容。",
     "url": "https://github.com/Jasonatafricanow/Agent-WorkBench"
   },
   "inputs": [
     {
       "key": "base_url",
-      "label": "溪月状态地址",
+      "label": "伴侣助手状态地址",
       "type": "text",
       "default": "http://127.0.0.1:8892",
       "placeholder": "http://<NAS>:8892",
@@ -21,7 +21,7 @@
       "label": "只读状态 Token",
       "type": "password",
       "default": "",
-      "placeholder": "XIYUE_STATUS_TOKEN",
+      "placeholder": "COMPANION_STATUS_TOKEN",
       "scope": "global"
     }
   ],
@@ -49,8 +49,8 @@
   "outputs": [
     {
       "key": "state",
-      "label": "溪月",
-      "short_label": "溪月",
+      "label": "伴侣助手",
+      "short_label": "伴侣",
       "format_val": "{{line}}",
       "color": "{{level}}",
       "unit": ""

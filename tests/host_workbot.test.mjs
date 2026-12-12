@@ -94,8 +94,8 @@ test('retryMemoryWrites handles 200 ok, 403 revoked grant, 4xx drop, and 5xx ret
   }
 });
 
-test('xiyue-companion workbench.mjs forwards reply_to_message_id and returns reply_context', async () => {
-  const { createWorkbench } = await import('../host/xiyue-companion/workbench.mjs');
+test('mind-runtime-companion workbench.mjs forwards reply_to_message_id and returns reply_context', async () => {
+  const { createWorkbench } = await import('../host/mind-runtime-companion/workbench.mjs');
   const seen = [];
   const srv = http.createServer((req, res) => {
     let raw = '';
@@ -124,7 +124,7 @@ test('xiyue-companion workbench.mjs forwards reply_to_message_id and returns rep
   process.env.WORKBENCH_URL = `http://127.0.0.1:${srv.address().port}`;
   process.env.WORKBENCH_COMPANION_TOKEN = 'test-companion-tok';
   process.env.WORKBENCH_WORKSPACE = 'work';
-  process.env.WORKBENCH_COMPANION_BOT_ID = 'xiyue';
+  process.env.WORKBENCH_COMPANION_BOT_ID = 'companion';
   try {
     const DummyType = {
       Object: () => ({}), Optional: () => ({}), Integer: () => ({}),

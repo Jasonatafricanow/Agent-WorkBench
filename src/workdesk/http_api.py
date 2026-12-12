@@ -88,7 +88,7 @@ class WorkbenchApp:
     def __init__(self, database: str | Path, *, host_token: str, dashboard_token: str | None = None,
                  dashboard_workspace: str | None = None, dashboard_principal: str | None = None,
                  clock: Callable[[], str] = utc_now, life_adapter=None, status_token: str | None = None,
-                 owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "xiyue",
+                 owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "companion",
                  requester_tokens: dict[str, str] | None = None,
                  mrmem_url: str | None = None, mrmem_token: str | None = None):
         if not host_token or len(host_token) < 16:
@@ -112,7 +112,7 @@ class WorkbenchApp:
             for pid, tok in (requester_tokens or {}).items()
             if pid and pid.strip() and tok and len(tok.strip()) >= 16
         }
-        # A companion agent of the owner (Xiyue): task tools and inbound recording only, under its own bot id,
+        # A companion agent of the owner: task tools and inbound recording only, under its own bot id,
         # never the Host's wake/approval/delivery routes, and it does not count as the work bot being online.
         self.companion_token = companion_token if companion_token and len(companion_token) >= 24 else None
         self.companion_bot_id = companion_bot_id

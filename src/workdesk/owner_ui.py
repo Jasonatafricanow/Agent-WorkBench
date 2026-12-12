@@ -442,7 +442,7 @@ def _post(csrf: str, back: str, inner: str, **fields) -> str:
 
 def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> str:
     """Moves allowed from the task's state (WAITING is left out: it needs a dependency, which the work bot
-    or Xiyue records), focus slots, editing and a progress note. Closing, reopening and blocking ask for a reason."""
+    or the companion records), focus slots, editing and a progress note. Closing, reopening and blocking ask for a reason."""
     tid, version, state = task["id"], task["version"], task["state"]
     back = f"/task/{tid}"
     common = {"task_id": tid, "version": version}

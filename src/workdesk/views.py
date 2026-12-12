@@ -531,7 +531,7 @@ def projects(database: str | Path, *, actor: ActorContext, project_id: str | Non
 
 def companion_pending(database: str | Path, *, actor: ActorContext, bot_id: str, now: str | None = None,
                       since_days: int = 7, limit: int = 20) -> list[dict]:
-    """Owner's own messages that the companion (Xiyue) recorded but did not link to a task.
+    """Owner's own messages that the companion recorded but did not link to a task.
 
     The companion answers inline, so when it should have written a change and didn't, the trail
     stops at the inbox: the message is on record, and no task_link ties it to anything. This view

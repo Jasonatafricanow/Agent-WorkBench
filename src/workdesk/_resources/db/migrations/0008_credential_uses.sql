@@ -1,4 +1,4 @@
--- 0008 (O52, 11-27): every time Xiyue's gateway puts a vault value into a web page. Audit only: no value, just which
+-- 0008 (O52, 11-27): every time the companion gateway puts a vault value into a web page. Audit only: no value, just which
 -- item (handle, kind, last 4, whose), where (host), which field, and the owner approval it relied on (cards; logins
 -- need none, decided 11-27). Written before the value is filled: no record, no fill.
 CREATE TABLE IF NOT EXISTS credential_uses (

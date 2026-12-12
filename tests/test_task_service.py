@@ -136,7 +136,7 @@ class EvidenceTests(Fixture):
         self.assertEqual(done[0]["version"], 2)
 
     def test_inbox_item_can_be_closed_directly_with_the_owners_word(self):
-        # 11-20: "that one is done" about an inbox item; Xiyue was refused INBOX -> DONE.
+        # 11-20: "that one is done" about an inbox item; Companion was refused INBOX -> DONE.
         task = self.create(state="INBOX")["task_id"]
         with self.assertRaises(EvidenceRequired):
             self.apply(self.agent, "i1", {"op": "transition", "task_id": task, "expected_version": 1,
