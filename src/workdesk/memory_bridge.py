@@ -176,7 +176,7 @@ class MemoryBridge:
         scope: str | None = None,
         api_mode: str | None = None,
         clock: Callable[[], str] = utc_now,
-        timeout_seconds: float = 8.0,
+        timeout_seconds: float | None = None,
     ):
         self._db = str(database)
         raw_mode = (api_mode if api_mode is not None else os.environ.get("WORKBENCH_MRMEM_API_MODE", "v2")).strip().lower()
@@ -212,7 +212,14 @@ class MemoryBridge:
         self._token = resolved_token.strip()
         self._scope = (scope or os.environ.get("WORKBENCH_MEMORY_SCOPE") or "workbench").strip()
         self._clock = clock
-        self._timeout = timeout_seconds
+        if timeout_seconds is not None:
+            self._timeout = float(timeout_seconds)
+        else:
+            raw_to = (os.environ.get("WORKBENCH_MRMEM_TIMEOUT_SECONDS") or "").strip()
+            if raw_to:
+                self._timeout = float(raw_to)
+            else:
+                self._timeout = 30.0 if self._api_mode == "truespan_v41" else 8.0
         self._grants = SqlMemoryGrantChecker(self._db)
         self._writes_since_sleep = 0
 

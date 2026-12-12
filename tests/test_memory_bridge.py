@@ -450,12 +450,14 @@ class MemoryBridgeTests(unittest.TestCase):
             self.assertEqual(b_ts._api_mode, "truespan_v41")
             self.assertEqual(b_ts._url, "http://mrmem-truespan-v41:8765")
             self.assertEqual(b_ts._token, "truespan-tok-8882")
+            self.assertEqual(b_ts._timeout, 30.0)
 
         with patch.dict(os.environ, {**env_both, "WORKBENCH_MRMEM_API_MODE": "legacy"}, clear=False):
             b_leg = MemoryBridge(self.db)
             self.assertEqual(b_leg._api_mode, "legacy")
             self.assertEqual(b_leg._url, "http://127.0.0.1:8880")
             self.assertEqual(b_leg._token, "legacy-tok-8880")
+            self.assertEqual(b_leg._timeout, 8.0)
 
 
 if __name__ == "__main__":
