@@ -198,11 +198,18 @@ class MemoryBridge:
         else:
             resolved_url = os.environ.get("MRMEM_URL", "http://127.0.0.1:8880")
         self._url = resolved_url.rstrip("/")
-        self._token = (
-            mrmem_token
-            if mrmem_token is not None
-            else (os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN") or "")
-        ).strip()
+        if mrmem_token is not None:
+            resolved_token = mrmem_token
+        elif self._api_mode == "truespan_v41":
+            resolved_token = (
+                os.environ.get("MRMEM_TRUESPAN_TOKEN")
+                or os.environ.get("MRMEM_TOKEN")
+                or os.environ.get("VECTOR_TOKEN")
+                or ""
+            )
+        else:
+            resolved_token = os.environ.get("MRMEM_TOKEN") or os.environ.get("VECTOR_TOKEN") or ""
+        self._token = resolved_token.strip()
         self._scope = (scope or os.environ.get("WORKBENCH_MEMORY_SCOPE") or "workbench").strip()
         self._clock = clock
         self._timeout = timeout_seconds
