@@ -768,8 +768,11 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
     # a crowded group when scanning for the next thing to start; the list height is capped by CSS so
     # the rail fits the screen on a laptop instead of flooding it on a wide monitor.
     groups: list[tuple[str, str, list[str], bool]] = []
-    doing_rows = keep(ov["doing"])
-    ready_rows = keep(ov["ready"])
+    all_doing = keep(ov["doing"])
+    all_ready = keep(ov["ready"])
+    standing_rows = [t for t in all_doing + all_ready if str(t.get("title") or "").endswith(" 开发进度")]
+    doing_rows = [t for t in all_doing if not str(t.get("title") or "").endswith(" 开发进度")]
+    ready_rows = [t for t in all_ready if not str(t.get("title") or "").endswith(" 开发进度")]
     groups.append(("进行中", "", [item(t, f"{STATE_LABELS.get(t['state'], '')} · {due_or_age(t)}") for t in doing_rows], True))
     groups.append(("待开工（挑一个起点）", "", [item(t, f"{STATE_LABELS.get(t['state'], '')} · {due_or_age(t)}") for t in ready_rows], True))
     by_person: dict[str, list[str]] = {}
@@ -794,6 +797,8 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
         groups.append(("逾期", " bad", [item(t, due_or_age(t), " b") for t in overdue], True))
     inbox = keep(ov["inbox"])
     groups.append(("收件箱", "", [item(t, due_or_age(t)) for t in inbox], False))
+    if standing_rows:
+        groups.append(("开发进度卡", "", [item(t, due_or_age(t)) for t in standing_rows], False))
 
     proj_opts = "".join(
         f"<option value='{e(pid)}'{' selected' if project == pid else ''}>{e(ptitle)}</option>"
@@ -1041,7 +1046,19 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         rev = f" · 已编辑 v{m.get('revision')}" if (m.get("revision") or 1) > 1 else ""
         meta = f"消息编号 {e(m.get('message_id'))} <span class=sep>·</span> 来源 {e(m.get('raw_source_ref'))}{e(rev)}"
         detail = "<div class=wd-m>同伴接下了这条但没写进任务——打开收件箱消息对账，或新建任务时填入该来源。</div>"
-        return _row("warn", f"{e(sender)} 于 {e(when)} 的消息", meta, "", detail)
+        act = ""
+        if owner_csrf and m.get("inbox_id"):
+            import uuid as _uuid
+            act = (
+                f"<form method=post action='{e(url_for('/owner/ops'))}' class=inline-act>"
+                f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+                f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+                f"<input type=hidden name=back value='{e(back)}'>"
+                f"<input type=hidden name=action value=retract_source>"
+                f"<input type=hidden name=inbox_id value='{e(m['inbox_id'])}'>"
+                "<button type=submit>忽略（非任务）</button></form>"
+            )
+        return _row("warn", f"{e(sender)} 于 {e(when)} 的消息", meta, act, detail)
 
     def doing_stale_item(d):
         last = _local(d.get("last_moved_at"), tz)
@@ -1150,12 +1167,71 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     alerts = "".join(_render_section(t, h, items, r, sev) for t, h, items, r, sev in full)
     calm = f"<p class=wd-quiet>今天没有：{e('、'.join(quiet))}。</p>" if quiet else ""
 
+    def _recent_note(ev) -> str:
+        kind = ev.get("kind") or ""
+        reason = (ev.get("reason") or "").strip()
+        if kind == "state_changed":
+            to_st = STATE_LABELS.get(ev.get("to_state") or "", ev.get("to_state") or "")
+            parts = [f"→ {to_st}" if to_st else "", reason]
+            return " · ".join(p for p in parts if p)[:120]
+        if kind == "progress":
+            handin = ev.get("handin") or {}
+            if handin:
+                return (handin.get("done") or handin.get("did") or reason)[:120]
+            pr = ev.get("progress")
+            if isinstance(pr, dict) and pr.get("text"):
+                return pr["text"].strip()[:120]
+            return (ev.get("summary") or reason).strip()[:120]
+        if kind.startswith("deliverable_") or kind in ("dependency_added", "dependency_resolved"):
+            return " · ".join(p for p in (ev.get("awaited") or "", reason) if p)[:120]
+        if kind == "responsibility_changed":
+            who_to = _clean_display_name(names.get(ev.get("to_actor"), ev.get("to_actor") or ""))
+            head = f"派给 {who_to}" if who_to else ""
+            return " · ".join(p for p in (head, reason) if p)[:120]
+        if kind == "handoff":
+            f_who = _clean_display_name(names.get(ev.get("from_actor"), ev.get("from_actor") or ""))
+            t_who = _clean_display_name(names.get(ev.get("to_actor"), ev.get("to_actor") or ""))
+            head = f"{f_who} → {t_who}" if (f_who or t_who) else ""
+            return " · ".join(p for p in (head, reason) if p)[:120]
+        return (reason or (ev.get("summary") or "")).strip()[:120]
+
+    # Deduplicate by task_id and suppress noisy housekeeping events so Today's recent feed stays crisp.
+    _recent_skip = _TL_NOISE_KINDS | {"checkpoint_saved"}
+    filtered_recent: list[dict] = []
+    seen_recent_tasks: set[str] = set()
+    for ev in recent:
+        if ev.get("kind") in _recent_skip:
+            continue
+        if str(ev.get("title") or "").endswith(" 开发进度"):
+            continue
+        tid = ev.get("task_id") or ""
+        if tid and tid in seen_recent_tasks:
+            continue
+        if tid:
+            seen_recent_tasks.add(tid)
+        filtered_recent.append(ev)
+        if len(filtered_recent) >= 12:
+            break
+    if not filtered_recent and recent:
+        for ev in recent:
+            if str(ev.get("title") or "").endswith(" 开发进度"):
+                continue
+            tid = ev.get("task_id") or ""
+            if tid and tid in seen_recent_tasks:
+                continue
+            if tid:
+                seen_recent_tasks.add(tid)
+            filtered_recent.append(ev)
+            if len(filtered_recent) >= 12:
+                break
+
     def _recent_row(ev):
         kind_label = KIND_LABELS.get(ev["kind"], ev["kind"])
-        meta = _local(ev['at'], tz) + (f" <span class=sep>·</span> {e(ev['reason'])}" if ev.get("reason") else "")
+        note = _recent_note(ev)
+        meta = _local(ev['at'], tz) + (f" <span class=sep>·</span> {e(note)}" if note else "")
         return _row("", f"<a href='{_task_href(ev['task_id'])}'>{e(ev['title'])}</a> <span class=wd-chip>{e(kind_label)}</span>", meta)
-    recent_n = min(len(recent), 12)
-    changes_body = "".join(_recent_row(ev) for ev in recent[:12]) if recent else "<p class=wd-empty>三天里没有新变化</p>"
+    recent_n = len(filtered_recent)
+    changes_body = "".join(_recent_row(ev) for ev in filtered_recent) if filtered_recent else "<p class=wd-empty>三天里没有新变化</p>"
     changes_html = (f"<section class=wd-section><div class=wd-sec-head>"
                     f"<span class='wd-n{' zero' if not recent_n else ''}'>{recent_n:02d}</span>"
                     f"<h3>最近三天的变化</h3></div>{changes_body}</section>")
@@ -1457,7 +1533,8 @@ def render_dashboard(tasks, actor, database: str, now: str, *, owner_html: str =
                            back=back_url, is_standing=is_standing, database=database)
     else:
         since = (datetime.fromisoformat(now[:-1]) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        recent = [i for i in views.timeline(database, actor=actor, start=since, end=_plus_seconds(now, 1), limit=40)["items"]
+        recent = [i for i in views.timeline(database, actor=actor, start=since, end=_plus_seconds(now, 1),
+                                            limit=60, exclude_standing=True)["items"]
                   if i["type"] == "task_event"]
         load = schedule_load(database, actor=actor, now=now)
         need_ids = ({s["task_id"] for s in load.get("suggestions", [])}

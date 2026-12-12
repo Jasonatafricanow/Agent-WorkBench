@@ -372,6 +372,11 @@ class SqliteTaskService:
                  LEFT JOIN task_focus f ON f.workspace_id=t.workspace_id AND f.task_id=t.id
                  LEFT JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id
                  WHERE t.workspace_id=? AND t.state IN ('INBOX','READY','DOING')
+                   AND t.title NOT LIKE '% 开发进度'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM coding_device_clients c
+                     WHERE c.workspace_id=t.workspace_id AND c.card_id=t.id
+                   )
                    AND COALESCE(CASE WHEN r.status='active' THEN r.current_executor_id END, t.assignee_id, ?)=?
                    AND (f.slot IS NULL OR f.slot!='NOW') AND (? IS NULL OR t.id!=?)
                ) SELECT * FROM candidates
@@ -441,8 +446,12 @@ class SqliteTaskService:
                        WHERE workspace_id=? AND status='open' ORDER BY due_at IS NULL, due_at LIMIT ?""",
                     (ws, limit))],
                 "deliverables_pending": [dict(r) for r in conn.execute(
-                    """SELECT id,task_id,title,artifact_ref,status,revision,submitted_at FROM deliverables
-                       WHERE workspace_id=? AND status NOT IN ('ACCEPTED') ORDER BY updated_at DESC LIMIT ?""",
+                    """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at
+                       FROM deliverables d
+                       JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                       WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED')
+                         AND t.state NOT IN ('DONE','CANCELLED')
+                       ORDER BY d.updated_at DESC LIMIT ?""",
                     (ws, limit))],
                 "my_approvals": [dict(r) for r in conn.execute(
                     """SELECT id,task_id,requested_by,tool_name,request_summary,host_deferred_ref,created_at,expires_at FROM approval_requests
@@ -684,13 +693,31 @@ class _Batch:
               before: dict | None = None, after: dict | None = None) -> str:
         event_id = self.s._new_id("evt")
         occurred = _opt_utc(op.get("occurred_at"), "occurred_at") or self.now
+        source_ref = op.get("source_ref")
         self.c.execute(
             """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
                  reason,evidence_type,source_ref,occurred_at,recorded_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, self.ws, task_id, self.actor.principal_id, kind, _dumps(before or {}),
              _dumps(after or {}), _text(op.get("reason"), "reason"), evidence,
-             op.get("source_ref"), occurred, self.now))
+             source_ref, occurred, self.now))
+        if source_ref:
+            inbox = self.c.execute(
+                """SELECT i.id FROM inbox_messages i
+                   WHERE i.workspace_id=? AND (
+                     i.raw_source_ref=? OR EXISTS (
+                       SELECT 1 FROM inbox_revisions r
+                       WHERE r.inbox_id=i.id AND r.raw_source_ref=?
+                     )
+                   ) LIMIT 1""",
+                (self.ws, source_ref, source_ref),
+            ).fetchone()
+            if inbox is not None:
+                rel = "request" if kind == "created" else "context"
+                self.c.execute(
+                    "INSERT OR IGNORE INTO message_links(workspace_id,inbox_id,task_id,relation) VALUES(?,?,?,?)",
+                    (self.ws, inbox["id"], task_id, rel),
+                )
         return event_id
 
     def strong(self, op: dict, evidence: str, what: str, task: Any = None) -> None:
