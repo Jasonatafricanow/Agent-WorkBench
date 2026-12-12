@@ -116,6 +116,99 @@ export async function runPulseOnce(companion, env = process.env, fetchFn = globa
   return { ok: !isPulseFailure(res), res };
 }
 
+/**
+ * Configurable idle slow-path consolidation hook for TrueSpan v4.1.1 (`/v1/memory/sleep`).
+ * - Active ONLY when `WORKBENCH_MRMEM_API_MODE=truespan_v41` (no-op in `legacy` / `v2`).
+ * - Triggers at most once per write window after `MR_SLEEP_IDLE_MS` (default 15m) of inactivity.
+ * - Never throws or blocks the main message loop: failures emit a structured warning log only.
+ */
+export function createIdleMemorySleepHook(
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  logger = console,
+) {
+  const apiMode = String(env.WORKBENCH_MRMEM_API_MODE || 'legacy').trim().toLowerCase();
+  const enabled = ['truespan_v41', 'truespan', 'v4.1', 'v41'].includes(apiMode);
+  const baseUrl = normalizeBaseUrl(
+    env.MRMEM_TRUESPAN_URL || env.MRMEM_URL || (enabled ? 'http://127.0.0.1:8882' : ''),
+  );
+  const token = String(env.MRMEM_TOKEN || env.VECTOR_TOKEN || '').trim();
+  const idleThresholdMs = Math.max(
+    0,
+    Number.parseInt(env.MR_SLEEP_IDLE_MS || '900000', 10) || 900000,
+  );
+  const timeoutMs = Math.max(
+    500,
+    Number.parseInt(env.MR_SLEEP_TIMEOUT_MS || '15000', 10) || 15000,
+  );
+
+  let pendingWrites = Number.parseInt(env.MR_SLEEP_INITIAL_PENDING_WRITES || '0', 10) || 0;
+  let lastActivityMs = 0;
+
+  return {
+    enabled,
+    noteWrite(nowMs = Date.now()) {
+      pendingWrites += 1;
+      lastActivityMs = nowMs;
+    },
+    getState() {
+      return { enabled, pendingWrites, lastActivityMs, idleThresholdMs, baseUrl };
+    },
+    async maybeRunIdleSleep(nowMs = Date.now()) {
+      if (!enabled) {
+        return { triggered: false, ok: true, reason: 'mode_not_truespan_v41' };
+      }
+      if (!baseUrl) {
+        return { triggered: false, ok: true, reason: 'mrmem_url_unconfigured' };
+      }
+      if (pendingWrites <= 0) {
+        return { triggered: false, ok: true, reason: 'no_new_writes' };
+      }
+      const idleForMs = lastActivityMs > 0 ? Math.max(0, nowMs - lastActivityMs) : idleThresholdMs;
+      if (idleForMs < idleThresholdMs) {
+        return { triggered: false, ok: true, reason: 'not_idle_enough', idleForMs };
+      }
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      try {
+        const resp = await fetchFn(`${baseUrl}/v1/memory/sleep`, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers,
+          body: JSON.stringify({}),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          logger.warn(
+            JSON.stringify({
+              level: 'warn',
+              event: 'mrmem_idle_sleep_failed',
+              status: resp.status,
+              error: body?.error || `HTTP ${resp.status}`,
+              ts: new Date(nowMs).toISOString(),
+            }),
+          );
+          return { triggered: true, ok: false, status: resp.status, error: body?.error || `HTTP ${resp.status}` };
+        }
+        pendingWrites = 0;
+        return { triggered: true, ok: true, result: body };
+      } catch (err) {
+        const message = String(err?.message || err);
+        logger.warn(
+          JSON.stringify({
+            level: 'warn',
+            event: 'mrmem_idle_sleep_failed',
+            error: message,
+            ts: new Date(nowMs).toISOString(),
+          }),
+        );
+        return { triggered: true, ok: false, error: message };
+      }
+    },
+  };
+}
+
 async function main() {
   const intervalMs = Math.max(
     1000,
@@ -159,12 +252,14 @@ async function main() {
 
   let stopping = false;
   let timer = null;
+  const idleSleepHook = createIdleMemorySleepHook(process.env, globalThis.fetch, console);
 
   async function pulse() {
     if (stopping) return { ok: true, res: { triggered: false, reason: 'stopping' } };
     try {
       const outcome = await runPulseOnce(companion, process.env, globalThis.fetch);
       if (outcome.res?.enqueued || outcome.res?.wakeId || outcome.res?.triggered) {
+        idleSleepHook.noteWrite(Date.now());
         console.log(JSON.stringify({ ts: new Date().toISOString(), ...outcome.res }));
       }
       if (!outcome.ok) {
@@ -172,6 +267,7 @@ async function main() {
           `[wb-mr-companion] pulse failed: ${outcome.res?.reason || 'unknown'} ${outcome.res?.error || ''}`.trim(),
         );
       }
+      await idleSleepHook.maybeRunIdleSleep(Date.now());
       return outcome;
     } catch (err) {
       console.error(`[wb-mr-companion] pulse error: ${err?.message || err}`);
