@@ -89,9 +89,9 @@ def _task_event(conn, ws: str, task_id: str, actor: str, kind: str, after: dict,
                 evidence: str, source_ref: str | None, now: str) -> None:
     conn.execute(
         """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,after_json,reason,evidence_type,
-             source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+             source_ref,occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         (_new("evt"), ws, task_id, actor, kind, json.dumps(after, ensure_ascii=False, sort_keys=True),
-         reason, evidence, source_ref, now, now))
+         reason, evidence, source_ref, now, now, "system"))
 
 
 def _bump(conn, ws: str, task_id: str, now: str) -> None:
@@ -116,10 +116,10 @@ def _strand_expired_runs(conn, wake_ids: list[str], now: str) -> None:
                          (now, r["workspace_id"], r["task_id"]))
             conn.execute(
                 """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
-                     reason,evidence_type,source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     reason,evidence_type,source_ref,occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (f"evt-{uuid.uuid4().hex}", r["workspace_id"], r["task_id"], SYSTEM_PRINCIPAL, "state_changed",
                  json.dumps({"state": "DOING"}), json.dumps({"state": "READY"}),
-                 "Agent 自动执行超时未汇报，待人工核对", "system", r["id"], now, now))
+                 "Agent 自动执行超时未汇报，待人工核对", "system", r["id"], now, now, "system"))
         conn.execute(
             """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
                  dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",

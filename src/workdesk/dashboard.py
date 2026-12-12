@@ -355,8 +355,18 @@ KIND_LABELS = {
     "deliverable_review_required": "交付需修改", "checkpoint_saved": "工作书签", "watch_added": "外部监控",
     "watch_cancelled": "取消监控", "external_change": "外部变化", "requester_note": "请求方备注", "handoff": "交接",
     "approval_requested": "申请审批", "approval_decided": "审批结论", "rework_requested": "退回返工",
-    "event_redacted": "记录删除", "event_revised": "记录编辑",
+    "event_redacted": "记录删除", "event_revised": "记录编辑", "approved_ops_applied": "执行已批准的修改",
 }
+
+
+def _approval_details(a: dict) -> str:
+    """What the approval would really do, rendered by the server from the exact action (ADR-0005): shown in
+    full next to the requester's own summary so the owner never approves blind."""
+    text = (a.get("details_text") or "").strip()
+    if not text:
+        return ""
+    return ("<pre class=apr-details style='white-space:pre-wrap;margin:6px 0 0;font:inherit;font-size:var(--pb-fs-sm)'>"
+            f"{escape(text)}</pre>")
 DLV_STATUS_LABELS = {
     "DRAFT": ("草稿", ""), "SUBMITTED": ("待验收", "warn"), "ACKNOWLEDGED": ("已收到", "do"),
     "REVIEW_REQUIRED": ("待返工", "bad"), "ACCEPTED": ("已验收", "ok"), "REJECTED": ("已退回", "bad"),
@@ -1250,7 +1260,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         meta = " <span class=sep>·</span> ".join(e(x) for x in filter(None, [a.get("tool_name") or "action", who_req, exp])) + (
             (" <span class=sep>·</span> " + tlink) if tlink else "")
         act = approval_buttons(owner_csrf, a["id"], back=back) if owner_csrf else ""
-        return _row("warn", f"{e(a['request_summary'])}{auto}", meta, act)
+        return _row("warn", f"{e(a['request_summary'])}{auto}{_approval_details(a)}", meta, act)
 
     def human_item(h):
         try:
@@ -1278,8 +1288,8 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                     if ref_str.startswith(("http://", "https://")) else e(ref_str))
         meta = task_meta.get(d["task_id"])
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
-                                       task_state=meta.get("state", ""))
-               if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
+                                       task_state=meta.get("state", ""), draft=d["status"] == "DRAFT")
+               if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
         atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
                  f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>")
@@ -1576,7 +1586,8 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
             who_r = names.get(a.get("requested_by"), a.get("requested_by") or "")
             auto_t = " <span class='chip do'>⚡ 决定后自动唤醒 Agent</span>" if str(a.get("host_deferred_ref") or "").startswith("executor:") else ""
             act = approval_buttons(owner_csrf, a["id"], back=back) if owner_csrf else ""
-            return f"<b>{e(a['request_summary'])}</b>{auto_t}<div class=meta>申请方 {e(who_r)} · {e(a.get('tool_name') or 'action')}</div>{act}"
+            return (f"<b>{e(a['request_summary'])}</b>{auto_t}{_approval_details(a)}"
+                    f"<div class=meta>申请方 {e(who_r)} · {e(a.get('tool_name') or 'action')}</div>{act}")
         hitl_html += f"<section class=alert><h3>🔐 待你审批</h3>{_list(pending_aprs, _apr_row)}</section>"
     if pending_hums:
         def _hum_row(h):
@@ -1633,8 +1644,9 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
             ref_str = d.get("artifact_ref") or ""
             ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                         if ref_str.startswith(("http://", "https://")) else e(ref_str))
-            act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"])
-                   if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED") else "")
+            act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"],
+                                           draft=d["status"] == "DRAFT")
+                   if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
             atts_html = render_inline_attachments(dlv_atts.get(d["id"]))
             return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
                     f"<span class=meta>v{d['revision']}</span><div class=meta>{ref_html}</div>{atts_html}{act}</div>")

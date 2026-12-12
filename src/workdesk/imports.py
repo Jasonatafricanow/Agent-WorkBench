@@ -72,9 +72,9 @@ def import_rows(database: str | Path, *, actor: ActorContext, source_name: str, 
         def event(task_id, kind, after, reason, key):
             conn.execute(
                 """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,after_json,reason,evidence_type,
-                     source_ref,occurred_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                     source_ref,occurred_at,recorded_at,channel) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (f"evt-{uuid.uuid4().hex}", ws, task_id, actor.principal_id, kind, _dumps(after), reason,
-                 "verified_tool", f"import://{source_name}/{period}/{key}", now, now))
+                 "verified_tool", f"import://{source_name}/{period}/{key}", now, now, actor.source))
 
         def ask(task_id, title, request):
             conn.execute(
