@@ -31,6 +31,18 @@ DISPATCH_ROWS = """FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace
     AND m.active=1 AND m.role='editor' AND p.active=1 AND p.kind='agent'
     AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))"""
 
+REVIEW_DISPATCH_ROWS = """FROM wake_events w
+    JOIN deliverables d ON d.workspace_id=w.workspace_id AND d.id=w.deferred_ref
+    JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+    JOIN executor_bindings b ON b.workspace_id=d.workspace_id AND b.principal_id=d.review_executor_id
+    JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
+    JOIN principals p ON p.id=m.principal_id
+    WHERE w.workspace_id=? AND b.principal_id=? AND w.origin='workbench.review'
+    AND d.status IN ('SUBMITTED','ACKNOWLEDGED') AND d.review_status='in_review'
+    AND t.state NOT IN ('DONE','CANCELLED')
+    AND m.active=1 AND m.role='editor' AND p.active=1 AND p.kind='agent'
+    AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))"""
+
 
 def register(database, workspace, principal, name, token):
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
@@ -702,7 +714,9 @@ def inbox(database, actor):
                 resume_ctx["deliverables"] = dlvs
             rework_ev = conn.execute(
                 """SELECT kind, actor_id, reason, occurred_at FROM task_events
-                   WHERE workspace_id=? AND task_id=? AND kind IN ('deliverable_rejected','deliverable_review_required','rework_requested')
+                   WHERE workspace_id=? AND task_id=?
+                     AND kind IN ('deliverable_rejected','deliverable_review_required','rework_requested')
+                     AND COALESCE(json_extract(before_json, '$.status'), '') != 'DRAFT'
                    ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
                 (actor.workspace_id, tid)).fetchone()
             if rework_ev:
@@ -725,7 +739,66 @@ def inbox(database, actor):
                 resume_ctx["delegated_results"] = delegated
             item["resume_context"] = resume_ctx or None
             out.append(item)
+
+        # Independent deliverable review assignments (separate from task responsibility).
+        from .reviews import deliverable_submitter, parse_review_row, select_review_model
+        rev_rows = conn.execute(
+            """SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
+                      t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
+                      t.priority, t.state, w.status, w.created_at, pr.title AS project_title,
+                      d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
+                      d.revision AS deliverable_revision, d.kind AS deliverable_kind,
+                      d.executor_model, d.status AS deliverable_status, d.review_status
+               """ + REVIEW_DISPATCH_ROWS.replace(
+                   "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id",
+                   "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id"
+               ) + " ORDER BY (w.status='leased') DESC, t.priority, w.created_at, w.id",
+            (actor.workspace_id, actor.principal_id)).fetchall()
+        for row in rev_rows:
+            r = dict(row)
+            did = r.pop("deliverable_id")
+            submitter = deliverable_submitter(conn, actor.workspace_id, did, r["task_id"])
+            if submitter and submitter == actor.principal_id:
+                continue  # separation of duties: never surface self-produced deliverables to the submitter
+            prev = [parse_review_row(x) for x in conn.execute(
+                """SELECT * FROM deliverable_reviews WHERE workspace_id=? AND deliverable_id=?
+                   ORDER BY deliverable_revision DESC, created_at DESC LIMIT 3""",
+                (actor.workspace_id, did))]
+            r["latest_checkpoint"] = None
+            r["resume_context"] = None
+            r["review_context"] = {
+                "deliverable_id": did,
+                "deliverable_title": r.pop("deliverable_title"),
+                "artifact_ref": r.pop("artifact_ref"),
+                "deliverable_revision": r.pop("deliverable_revision"),
+                "deliverable_kind": r.pop("deliverable_kind"),
+                "deliverable_status": r.pop("deliverable_status"),
+                "review_status": r.pop("review_status"),
+                "submitter_id": submitter,
+                "executor_model": r.pop("executor_model"),
+                "recommended_model": select_review_model(row["executor_model"]),
+                "previous_reviews": prev,
+            }
+            out.append(r)
         return {"executor_id": actor.principal_id, "assignments": out}
+
+
+def review_assignment(conn, actor, assignment_id):
+    """Look up a pending/leased/unknown workbench.review wake event assigned to `actor`."""
+    rows_sql = REVIEW_DISPATCH_ROWS.replace(
+        "AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))",
+        "AND (w.status='pending' OR (w.status IN ('leased','unknown') AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))",
+    )
+    row = conn.execute(
+        """SELECT w.id, w.status, w.origin, t.id AS task_id, t.version,
+                  d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
+                  d.revision, d.kind AS deliverable_kind, d.executor_model,
+                  d.status AS deliverable_status, d.review_status, d.review_executor_id """ +
+        rows_sql + " AND w.id=?",
+        (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
+    if row is None:
+        raise NotFound("review assignment is no longer in this reviewer's inbox")
+    return row
 
 
 def assignment(conn, actor, assignment_id):

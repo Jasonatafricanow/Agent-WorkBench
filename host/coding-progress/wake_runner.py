@@ -168,11 +168,22 @@ def _wrap_windows_cmd(cmd):
     return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
 
 
+def select_review_model(executor_model):
+    """Match server rule (workdesk.reviews): default carbon-medium; opus-5-5-high if carbon; neon-medium if unknown."""
+    raw = (executor_model or "").strip().lower()
+    if not raw:
+        return "gemini-4-neon-medium"
+    if "carbon" in raw:
+        return "claude-opus-5-5-high"
+    return "gemini-4-carbon-medium"
+
+
 def detect_executable(agent, runner_cfg=None):
     runner_cfg = runner_cfg or {}
     explicit = (runner_cfg.get("exe") or "").strip()
     if explicit and Path(explicit).is_file():
         return explicit
+    cli = (runner_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
     npm_root = Path.home() / "AppData/Roaming/npm"
     candidates = {
         "agy": [
@@ -193,13 +204,48 @@ def detect_executable(agent, runner_cfg=None):
             str(npm_root / "codex.cmd"),
         ],
     }
-    for cand in candidates.get(agent, []):
+    for cand in candidates.get(cli, []):
         if cand and Path(cand).is_file():
             return cand
     return None
 
 
+def build_review_prompt(agent, job):
+    rc = job.get("review_context") or {}
+    aid = job.get("assignment_id") or ""
+    rec_model = rc.get("recommended_model") or select_review_model(rc.get("executor_model"))
+    lines = [
+        f"你是 WorkBench 的独立代码/交付物审核 Agent（身份 `{agent}`，推荐审核模型 `{rec_model}`）。请以严格只读方式核验以下交付物并提交结构化结论：",
+        "",
+        f"- **Assignment ID**: `{aid}`",
+        f"- **Task ID**: `{job.get('task_id')}`",
+        f"- **任务标题**: {job.get('title', '')}",
+        f"- **交付物**: {rc.get('deliverable_title', '')} (v{rc.get('deliverable_revision', 1)}, kind={rc.get('deliverable_kind', 'general')})",
+        f"- **产物引用 (artifact_ref)**: `{rc.get('artifact_ref', '')}`",
+        f"- **提交方**: `{rc.get('submitter_id') or '未知'}`（执行模型：`{rc.get('executor_model') or '未知'}`）",
+    ]
+    if job.get("goal"):
+        lines.append(f"- **任务目标**: {job['goal']}")
+    if job.get("done_summary"):
+        lines.append(f"- **执行方自述摘要**: {sanitize_text(job['done_summary'], 1200)}")
+    prev = rc.get("previous_reviews") or []
+    if prev:
+        last = prev[0]
+        lines.append(f"- **上一轮审核（v{last.get('deliverable_revision')}）**: verdict={last.get('verdict')} — {sanitize_text(last.get('summary', ''), 300)}")
+    lines.extend([
+        "",
+        "【严格红线】",
+        "1. 全程只读：严禁修改任何代码/配置/文件，严禁 git commit/checkout/reset/stash，严禁部署或重启服务，严禁泄露任何密钥或 Token。",
+        "2. 跑测试时请加 `PYTHONDONTWRITEBYTECODE=1` 与 `-p no:cacheprovider`，不留缓存或临时文件；测试超过 5 分钟可跳过并注明。",
+        "3. 逐条核验：commit 是否存在且在分支上、测试是否真能通过、goal 的需求是否覆盖、安全性与边界条件、仓库有无未提交残留。",
+        f"4. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
+    ])
+    return "\n".join(lines)
+
+
 def build_prompt(agent, job, config):
+    if job.get("origin") == "workbench.review" or job.get("review_context"):
+        return build_review_prompt(agent, job)
     chk = job.get("latest_checkpoint") or {}
     lines = [
         f"你被 WorkBench 自动唤醒，接手一项指派/交接给本机 `{agent}` 的开发任务。请作为一个离散的 Always-On Run 独立完成并汇报：",
@@ -391,16 +437,26 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
     timeout_s = int(timeout_override) if timeout_override is not None else int(
         agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900
     )
-    if agent == "agy":
-        settings_file = state_dir() / "agy-wake-settings.json"
-        # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
-        # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
-        scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
-                  for tool in ("read_file", "write_file")]
+    cli = (agent_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    if cli == "agy":
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
-        allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
-        deny = agent_cfg.get("deny") or ["read_file(*.dpapi)", "write_file(*.dpapi)"]
+        if is_review:
+            settings_file = sd / "agy-review-settings.json"
+            scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
+            mcp_allow = "mcp(workbench-review:*)" if agent == "reviewer" else "mcp(workbench-dev:*)"
+            mcp_deny = ["mcp(workbench-dev:*)"] if agent == "reviewer" else []
+            allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
+            deny = agent_cfg.get("deny") or [*mcp_deny, "read_file(*.dpapi)", "write_file(*.dpapi)"]
+        else:
+            settings_file = sd / "agy-wake-settings.json"
+            # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
+            # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
+            scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
+                      for tool in ("read_file", "write_file")]
+            allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
+            deny = agent_cfg.get("deny") or ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         # Windows terminal sandbox in headless agy adds ~90s latency per run_command; disable by default unless opted in.
         sandbox_enabled = bool(agent_cfg.get("enable_terminal_sandbox", False))
         settings_file.write_text(
@@ -415,14 +471,19 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         mode = agent_cfg.get("mode", "accept-edits")
         if mode:
             cmd += ["--mode", mode]
-        model = agent_cfg.get("model")
+        if is_review:
+            rc = job.get("review_context") or {}
+            model = (agent_cfg.get("force_model") or rc.get("recommended_model")
+                     or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+        else:
+            model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
         add_dirs = [matched_repo] if (matched_repo and not agent_cfg.get("include_all_roots")) else roots[:4]
         for r in add_dirs:
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
-    if agent == "claude":
+    if cli == "claude":
         cmode = _normalize_claude_mode(agent_cfg.get("mode"))
         # Same scope as agy: headless -p cannot ask, so unlisted tools are denied. Edits stay inside cwd + the
         # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
@@ -440,7 +501,7 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             if mcp_cfg:
                 cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
         return _wrap_windows_cmd(cmd), cwd, timeout_s
-    if agent == "codex":
+    if cli == "codex":
         cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
         return cmd, cwd, timeout_s
     raise ValueError(f"unsupported wake runner agent: {agent}")
@@ -448,6 +509,18 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
 
 def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
     aid = job.get("assignment_id") or ""
+    if job.get("origin") == "workbench.review" or job.get("review_context"):
+        rc = job.get("review_context") or {}
+        rec_model = rc.get("recommended_model") or select_review_model(rc.get("executor_model"))
+        lines = [
+            f"【审核收尾回合 · 仅剩 {grace_seconds}s】",
+            f"你的审核回合因 `{stop_reason}` 被暂停（assignment_id=`{aid}`，交付物=`{rc.get('deliverable_title', '')}`）。",
+            "严禁再跑测试或命令！请立刻根据目前已核验的证据调用 `submit_review` 提交阶段性结论（未核验项标为 `unknown`）：",
+            f"`submit_review(assignment_id='{aid}', verdict='conditional'|'failed', summary='...', checks=[...], issues=[...], reviewer_model='{rec_model}')`",
+        ]
+        if log_tail:
+            lines.extend(["", "最近输出摘录：", sanitize_text(log_tail, 600)])
+        return "\n".join(lines)
     lines = [
         f"【收尾保存回合 · 仅剩 {grace_seconds}s】",
         f"你的主执行回合因 `{stop_reason}` 被暂停（assignment_id=`{aid}`，task=`{job.get('title') or job.get('task_id')}`）。",
@@ -464,13 +537,19 @@ def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
 def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd, grace_seconds, session_id=None):
     """Build a strictly read-only + workbench-dev MCP command for the short wrap-up grace turn."""
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
-    if agent == "agy":
-        settings_file = state_dir() / "agy-wrapup-settings.json"
+    cli = (agent_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    if cli == "agy":
+        settings_file = state_dir() / ("agy-review-wrapup-settings.json" if is_review else "agy-wrapup-settings.json")
         scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
-        allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read, *sd_reads]
-        deny = ["read_file(*.dpapi)", "write_file(*.dpapi)"]
+        if is_review and agent == "reviewer":
+            allow = ["mcp(workbench-review:*)", *scoped_read, *sd_reads]
+            deny = ["mcp(workbench-dev:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+        else:
+            allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read, *sd_reads]
+            deny = ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         settings_file.write_text(
             json.dumps(
                 {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
@@ -483,7 +562,12 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
                "--print-timeout", f"{grace_seconds}s", "--settings", str(settings_file)]
         if session_id:
             cmd += ["--resume", str(session_id)]
-        model = agent_cfg.get("model")
+        if is_review:
+            rc = job.get("review_context") or {}
+            model = (agent_cfg.get("force_model") or rc.get("recommended_model")
+                     or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+        else:
+            model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
         if cwd and Path(cwd).is_dir():
@@ -503,7 +587,7 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
             if mcp_cfg:
                 cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
         return _wrap_windows_cmd(cmd), resume_cwd
-    if agent == "codex":
+    if cli == "codex":
         return _wrap_windows_cmd([exe, "exec", "-C", cwd, wrapup_prompt]), cwd
     raise ValueError(f"unsupported wake runner agent: {agent}")
 

@@ -1223,7 +1223,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
-                "/v1/executor/submit_deliverable", "/v1/executor/memory_search", "/v1/executor/memory_write",
+                "/v1/executor/submit_deliverable", "/v1/executor/submit_review",
+                "/v1/executor/memory_search", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
@@ -1313,9 +1314,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "submit_deliverable":
                             op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
-                                                          "deliverable_id") if k in body}}
+                                                          "deliverable_id", "kind", "executor_model") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
+                        elif action == "submit_review":
+                            op = {"op": "executor_submit_review", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "verdict", "summary", "checks",
+                                                          "issues", "report_ref", "reviewer_model") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})
