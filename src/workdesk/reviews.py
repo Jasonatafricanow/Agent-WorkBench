@@ -38,21 +38,34 @@ def select_review_model(executor_model: str | None) -> str:
     return REVIEW_MODEL_DEFAULT
 
 
-def deliverable_submitter(conn, workspace_id: str, deliverable_id: str, task_id: str) -> str | None:
-    """Who submitted this deliverable (latest deliverable_submitted event, else active executor)."""
+def deliverable_submitter(conn, workspace_id: str, deliverable_id: str, task_id: str | None = None) -> str | None:
+    """Who submitted this deliverable (latest deliverable_submitted event across workspace — survives
+    task merges — falling back to the current task's active executor)."""
     row = conn.execute(
         """SELECT actor_id FROM task_events
-           WHERE workspace_id=? AND task_id=? AND kind='deliverable_submitted'
+           WHERE workspace_id=? AND kind='deliverable_submitted'
              AND json_extract(after_json, '$.deliverable_id')=?
            ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
-        (workspace_id, task_id, deliverable_id)).fetchone()
+        (workspace_id, deliverable_id)).fetchone()
     if row is not None:
         return row["actor_id"]
+    if not task_id:
+        return None
     resp = conn.execute(
         """SELECT current_executor_id FROM task_responsibilities
            WHERE workspace_id=? AND task_id=? AND status='active'""",
         (workspace_id, task_id)).fetchone()
     return resp["current_executor_id"] if resp else None
+
+
+def latest_verdict_or_none(conn, workspace_id: str, deliverable_id: str) -> str:
+    """Return the most recent recorded review verdict for `deliverable_id`, or 'none' if unreviewed."""
+    row = conn.execute(
+        """SELECT verdict FROM deliverable_reviews
+           WHERE workspace_id=? AND deliverable_id=?
+           ORDER BY deliverable_revision DESC, created_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, deliverable_id)).fetchone()
+    return row["verdict"] if row is not None else "none"
 
 
 def _active_executor_exists(conn, workspace_id: str, principal_id: str) -> bool:

@@ -168,6 +168,10 @@ def _wrap_windows_cmd(cmd):
     return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
 
 
+def _cli_for(agent, runner_cfg=None):
+    return ((runner_cfg or {}).get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+
+
 def select_review_model(executor_model):
     """Match server rule (workdesk.reviews): default carbon-medium; opus-5-5-high if carbon; neon-medium if unknown."""
     raw = (executor_model or "").strip().lower()
@@ -183,7 +187,7 @@ def detect_executable(agent, runner_cfg=None):
     explicit = (runner_cfg.get("exe") or "").strip()
     if explicit and Path(explicit).is_file():
         return explicit
-    cli = (runner_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+    cli = _cli_for(agent, runner_cfg)
     npm_root = Path.home() / "AppData/Roaming/npm"
     candidates = {
         "agy": [
@@ -437,13 +441,13 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
     timeout_s = int(timeout_override) if timeout_override is not None else int(
         agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900
     )
-    cli = (agent_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+    cli = _cli_for(agent, agent_cfg)
     is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
     if cli == "agy":
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
         if is_review:
-            settings_file = sd / "agy-review-settings.json"
+            settings_file = sd / f"agy-review-{agent}-settings.json"
             scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
             mcp_allow = "mcp(workbench-review:*)" if agent == "reviewer" else "mcp(workbench-dev:*)"
             mcp_deny = ["mcp(workbench-dev:*)"] if agent == "reviewer" else []
@@ -468,7 +472,7 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             encoding="utf-8",
         )
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
-        mode = agent_cfg.get("mode", "accept-edits")
+        mode = agent_cfg.get("mode") if is_review else agent_cfg.get("mode", "accept-edits")
         if mode:
             cmd += ["--mode", mode]
         if is_review:
@@ -487,13 +491,20 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         cmode = _normalize_claude_mode(agent_cfg.get("mode"))
         # Same scope as agy: headless -p cannot ask, so unlisted tools are denied. Edits stay inside cwd + the
         # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
-        allow = agent_cfg.get("allow") or ["mcp__workbench-dev", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
+        if is_review:
+            mcp_tool = "mcp__workbench-review" if agent == "reviewer" else "mcp__workbench-dev"
+            allow = agent_cfg.get("allow") or [mcp_tool, "Bash", "Read", "Glob", "Grep"]
+            rc = job.get("review_context") or {}
+            model = (agent_cfg.get("force_model") or rc.get("recommended_model")
+                     or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+        else:
+            allow = agent_cfg.get("allow") or ["mcp__workbench-dev", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
+            model = agent_cfg.get("model")
         cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
         session_args, cwd = _claude_session(job.get("task_id"), cwd)
         cmd += session_args
         for r in roots[:4]:
             cmd += ["--add-dir", r]
-        model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
         if agent_cfg.get("strict_mcp", True):
@@ -502,8 +513,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
                 cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
         return _wrap_windows_cmd(cmd), cwd, timeout_s
     if cli == "codex":
-        cmd = _wrap_windows_cmd([exe, "exec", "--full-auto", "-C", cwd, prompt])
-        return cmd, cwd, timeout_s
+        cmd = [exe, "exec", "-C", cwd, prompt] if is_review else [exe, "exec", "--full-auto", "-C", cwd, prompt]
+        return _wrap_windows_cmd(cmd), cwd, timeout_s
     raise ValueError(f"unsupported wake runner agent: {agent}")
 
 
@@ -537,10 +548,10 @@ def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
 def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd, grace_seconds, session_id=None):
     """Build a strictly read-only + workbench-dev MCP command for the short wrap-up grace turn."""
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
-    cli = (agent_cfg.get("cli") or ("agy" if agent == "reviewer" else agent)).strip()
+    cli = _cli_for(agent, agent_cfg)
     is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
     if cli == "agy":
-        settings_file = state_dir() / ("agy-review-wrapup-settings.json" if is_review else "agy-wrapup-settings.json")
+        settings_file = state_dir() / (f"agy-review-{agent}-wrapup-settings.json" if is_review else "agy-wrapup-settings.json")
         scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
@@ -573,8 +584,9 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
         if cwd and Path(cwd).is_dir():
             cmd += ["--add-dir", cwd]
         return cmd, cwd
-    if agent == "claude":
-        allow = ["mcp__workbench-dev", "Read", "Glob", "Grep"]
+    if cli == "claude":
+        mcp_tool = "mcp__workbench-review" if (is_review and agent == "reviewer") else "mcp__workbench-dev"
+        allow = [mcp_tool, "Read", "Glob", "Grep"]
         cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
                "--permission-mode", "acceptEdits", "--allowedTools", *allow]
         session_args, resume_cwd = _claude_session(job.get("task_id"), cwd)
@@ -690,7 +702,8 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
     repeat_count = int(state.get("repeat_count") or 0)
     subproc_active = False
 
-    if agent == "agy":
+    cli = str(state.get("cli") or ("agy" if agent == "reviewer" else agent))
+    if cli == "agy":
         if not transcript_path:
             sid, tr = _discover_agy_session(started_epoch, assignment_id=assignment_id)
             if sid:
@@ -838,6 +851,7 @@ def _run_monitored_process(
     inspector = progress_inspector or _inspect_run_progress
     watch_state = {
         "assignment_id": assignment_id,
+        "cli": _cli_for(agent, ((config or {}).get("wake_runner", {}).get("agents") or {}).get(agent)),
         "last_progress_mono": started_mono,
         "log_size": 0,
         "step_count": 0,

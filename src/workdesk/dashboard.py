@@ -378,11 +378,14 @@ def _review_badge(d: dict, chip_cls: str = "wd-chip") -> str:
 def _review_summary_card(d: dict, names: dict) -> str:
     """Owner-facing summary of the independent Agent review so the owner can confirm without reading raw code."""
     rev = d.get("latest_review")
+    in_review = d.get("review_status") == "in_review"
+    cur_rev = int(d.get("revision") or 1)
+    in_review_html = ""
+    if in_review:
+        who_wait = names.get(d.get("review_executor_id"), d.get("review_executor_id") or "审核 Agent")
+        in_review_html = f"<div class=meta style='margin-top:4px'>🔍 当前 v{cur_rev} 已派给 {escape(str(who_wait))} 独立核验，完成后通知确认</div>"
     if not rev:
-        if d.get("review_status") == "in_review":
-            who = names.get(d.get("review_executor_id"), d.get("review_executor_id") or "审核 Agent")
-            return f"<div class=meta style='margin-top:4px'>🔍 已派给 {escape(str(who))} 独立核验，完成后通知确认</div>"
-        return ""
+        return in_review_html
     who = rev.get("reviewer_name") or names.get(rev.get("reviewer_principal_id"), rev.get("reviewer_principal_id") or "审核 Agent")
     model = f" ({escape(str(rev['reviewer_model']))})" if rev.get("reviewer_model") else ""
     c = rev.get("counts") or {}
@@ -397,13 +400,19 @@ def _review_summary_card(d: dict, names: dict) -> str:
         more = f"<li>…共 {len(issues)} 条问题</li>" if len(issues) > 5 else ""
         issues_html = f"<ul style='margin:4px 0 0 18px;padding:0'>{items}{more}</ul>"
     rep = f"<div class=meta>报告：{escape(str(rev['report_ref']))}</div>" if rev.get("report_ref") else ""
-    return (
+    rev_num = int(rev.get("deliverable_revision") or cur_rev)
+    stale = rev_num < cur_rev
+    prefix = f"历史版本 v{rev_num} 审核记录 · " if stale else ""
+    card = (
         "<div class=rev-summary style='margin:6px 0 4px;padding:8px 10px;border-left:3px solid var(--pb-accent);"
         "background:var(--pb-surface-alt);border-radius:var(--pb-r);font-size:var(--pb-fs-sm)'>"
-        f"<div><b>审核：{escape(str(who))}{model}</b> · {counts_str} · v{rev.get('deliverable_revision', d.get('revision', 1))}</div>"
+        f"<div><b>{prefix}审核：{escape(str(who))}{model}</b> · {counts_str} · v{rev_num}</div>"
         f"<div style='margin-top:3px'>{escape(str(rev.get('summary', '')))}</div>"
         f"{issues_html}{rep}</div>"
     )
+    if stale and in_review:
+        return in_review_html + f"<details class=meta style='margin-top:4px'><summary>查看上一版本 v{rev_num} 审核记录</summary>{card}</details>"
+    return in_review_html + card
 
 
 def _approval_details(a: dict) -> str:

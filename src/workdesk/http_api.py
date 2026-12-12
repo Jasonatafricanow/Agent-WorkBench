@@ -481,7 +481,7 @@ class WorkbenchApp:
                 raise InvalidOperation("status must be completed, failed or rewake", field="status")
             event_id = (form.get("event_id") or "").strip()
             with closing(connect(self.db)) as conn:
-                row = conn.execute("SELECT status, task_id FROM wake_events WHERE workspace_id=? AND id=?",
+                row = conn.execute("SELECT status, task_id, origin, deferred_ref FROM wake_events WHERE workspace_id=? AND id=?",
                                    (ws, event_id)).fetchone()
             if row is None:
                 raise NotFound("wake event not found")
@@ -497,6 +497,14 @@ class WorkbenchApp:
                 if trow is None:
                     raise NotFound("task not found")
                 feedback = (form.get("reason") or "").strip() or "主人核对异常运行后手动重新唤醒继续执行"
+                if row["origin"] == "workbench.review" and row["deferred_ref"]:
+                    self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-rewake:{form.get('nonce', '')}", operations=[{
+                        "op": "request_deliverable_review", "task_id": row["task_id"],
+                        "deliverable_id": row["deferred_ref"], "expected_version": trow["version"],
+                        "evidence_type": "explicit_user",
+                        "source_ref": f"owner-web:{form.get('nonce', '')}", "reason": feedback,
+                    }])
+                    return "已标记旧审核异常并重新派给审核 Agent"
                 self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-rewake:{form.get('nonce', '')}", operations=[{
                     "op": "rework_task", "task_id": row["task_id"], "expected_version": trow["version"],
                     "feedback": feedback, "evidence_type": "explicit_user",

@@ -42,12 +42,15 @@ class Dispatcher:
             # whole-database write lock (e.g. PostgreSQL READ COMMITTED, where two claimers can both
             # see "no live lease" here).
             if conn.execute("""SELECT 1 FROM wake_events WHERE workspace_id=? AND status='leased'
-                               AND COALESCE(host_run_ref,'')!='inline' AND COALESCE(host_run_ref,'') NOT LIKE 'executor:%'""",
+                               AND COALESCE(host_run_ref,'')!='inline'
+                               AND COALESCE(host_run_ref,'') NOT LIKE 'executor:%'
+                               AND COALESCE(host_run_ref,'') NOT LIKE 'review:%'""",
                             (workspace_id,)).fetchone():
                 return None
             for row in conn.execute(
                     """SELECT workspace_id,id,origin,origin_event_id,kind,source_ref,created_at,task_id
                        FROM wake_events w WHERE workspace_id=? AND status='pending'
+                       AND w.origin != 'workbench.review'
                        AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume') AND EXISTS (
                            SELECT 1 FROM task_responsibilities r JOIN executor_bindings b
                            ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
