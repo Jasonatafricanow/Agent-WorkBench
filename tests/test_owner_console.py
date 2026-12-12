@@ -1,5 +1,5 @@
 """DEV_LOG rule 9 (11-18): the owner manages their own work directly — on the web console with the owner
-token, or through their companion agent (Xiyue) with a companion token — while requesters come in through
+token, or through their companion agent (Companion) with a companion token — while requesters come in through
 the work bot. The read-only dashboard password stays read-only."""
 import base64
 import json
@@ -32,7 +32,7 @@ class OwnerConsoleTests(Base):
         super().setUp()
         self.app = WorkbenchApp(self.db, host_token="t" * 32, dashboard_token="d" * 20, dashboard_workspace="ws",
                                 dashboard_principal="owner", clock=self.clock, owner_token=OWNER_TOKEN,
-                                companion_token=COMPANION_TOKEN, companion_bot_id="xiyue")
+                                companion_token=COMPANION_TOKEN, companion_bot_id="companion")
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -127,11 +127,11 @@ class OwnerConsoleTests(Base):
             return exc.code, None
 
     def test_companion_writes_as_the_owner_citing_the_owners_message(self):
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="42", principal_id="owner")
-        ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "42"}
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="42", principal_id="owner")
+        ident = {"provider": "telegram", "bot_id": "companion", "external_user_id": "42"}
         status, inbound = self.companion("/v1/companion/message", {
-            "workspace_id": "ws", "platform": "telegram", "bot_id": "xiyue", "update_id": "u1", "chat_id": "42",
-            "message_id": "7", "external_user_id": "42", "raw_source_ref": "tg://xiyue/42/7"})
+            "workspace_id": "ws", "platform": "telegram", "bot_id": "companion", "update_id": "u1", "chat_id": "42",
+            "message_id": "7", "external_user_id": "42", "raw_source_ref": "tg://companion/42/7"})
         self.assertEqual(status, 200)
         # Answered inline by the companion: nothing left for the work bot, nothing "unknown".
         self.assertEqual(self.q("SELECT status FROM wake_events"), [("completed",)])
@@ -140,44 +140,44 @@ class OwnerConsoleTests(Base):
         status, result = self.companion("/v1/tools/change_tasks", {
             "workspace_id": "ws", "identity": ident, "idempotency_key": "x1",
             "operations": [{"op": "transition", "task_id": task, "expected_version": 1, "to": "DONE",
-                            "evidence_type": "explicit_user", "source_ref": "tg://xiyue/42/7", "reason": "我说完成了"}]})
+                            "evidence_type": "explicit_user", "source_ref": "tg://companion/42/7", "reason": "我说完成了"}]})
         self.assertEqual(status, 200, result)
         self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", task), [("DONE",)])
         self.assertIsNone(self.app.host_seen_at)  # the companion is not the work bot coming online
 
     def test_companion_records_an_owner_approval_once_citing_the_owners_message(self):
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="42", principal_id="owner")
-        ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "42"}
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="42", principal_id="owner")
+        ident = {"provider": "telegram", "bot_id": "companion", "external_user_id": "42"}
         body = {"workspace_id": "ws", "identity": ident, "system": "facetide", "action": "review_confirm",
-                "subject_ref": "draft-1", "payload_digest": "ab" * 16, "source_ref": "tg://xiyue/42/9",
+                "subject_ref": "draft-1", "payload_digest": "ab" * 16, "source_ref": "tg://companion/42/9",
                 "decided_at": "2026-11-19T10:00:00Z", "issued_at": "2026-11-19T09:55:00Z"}
         # Not a message the owner sent: refused.
         self.assertEqual(self.companion("/v1/tools/record_approval", body)[0], 422)
         self.companion("/v1/companion/message", {
-            "workspace_id": "ws", "platform": "telegram", "bot_id": "xiyue", "update_id": "u9", "chat_id": "42",
-            "message_id": "9", "external_user_id": "42", "raw_source_ref": "tg://xiyue/42/9"})
+            "workspace_id": "ws", "platform": "telegram", "bot_id": "companion", "update_id": "u9", "chat_id": "42",
+            "message_id": "9", "external_user_id": "42", "raw_source_ref": "tg://companion/42/9"})
         status, first = self.companion("/v1/tools/record_approval", body)
         self.assertEqual(status, 200, first)
         status, again = self.companion("/v1/tools/record_approval", body)
         self.assertEqual((again["result"]["duplicate"], again["result"]["external_approval_id"]),
                          (True, first["result"]["external_approval_id"]))
         self.assertEqual(self.q("SELECT system,subject_ref,approver_id,recorded_by FROM external_approvals"),
-                         [("facetide", "draft-1", "owner", "xiyue")])
+                         [("facetide", "draft-1", "owner", "companion")])
 
     def test_companion_records_vault_uses_cards_only_on_a_recorded_approval(self):
         # O52: a card fill must cite the owner's recorded approval; a login fill needs none; no value is stored.
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="42", principal_id="owner")
-        ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "42"}
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="42", principal_id="owner")
+        ident = {"provider": "telegram", "bot_id": "companion", "external_user_id": "42"}
         use = {"workspace_id": "ws", "identity": ident, "item_ref": "card-1a2b3c4d", "item_kind": "card",
                "item_tail": "4242", "item_owner": "self", "host": "jd.com", "field": "number"}
         self.assertEqual(self.companion("/v1/tools/record_credential_use", use)[0], 422)
         self.assertEqual(self.companion("/v1/tools/record_credential_use", {**use, "approval_ref": "xap-nope"})[0], 422)
         self.companion("/v1/companion/message", {
-            "workspace_id": "ws", "platform": "telegram", "bot_id": "xiyue", "update_id": "u7", "chat_id": "42",
-            "message_id": "7", "external_user_id": "42", "raw_source_ref": "tg://xiyue/42/7"})
+            "workspace_id": "ws", "platform": "telegram", "bot_id": "companion", "update_id": "u7", "chat_id": "42",
+            "message_id": "7", "external_user_id": "42", "raw_source_ref": "tg://companion/42/7"})
         status, approval = self.companion("/v1/tools/record_approval", {
-            "workspace_id": "ws", "identity": ident, "system": "xiyue-vault", "action": "card_fill",
-            "subject_ref": "card-1a2b3c4d@jd.com", "payload_digest": "cd" * 16, "source_ref": "tg://xiyue/42/7",
+            "workspace_id": "ws", "identity": ident, "system": "companion-vault", "action": "card_fill",
+            "subject_ref": "card-1a2b3c4d@jd.com", "payload_digest": "cd" * 16, "source_ref": "tg://companion/42/7",
             "decided_at": "2026-11-27T03:00:00Z"})
         self.assertEqual(status, 200, approval)
         ref = approval["result"]["external_approval_id"]
@@ -188,13 +188,13 @@ class OwnerConsoleTests(Base):
         self.assertEqual(status, 200, login)
         self.assertEqual(self.q("SELECT item_ref,item_kind,item_tail,host,field,approval_ref IS NOT NULL,recorded_by "
                                 "FROM credential_uses ORDER BY item_kind"),
-                         [("card-1a2b3c4d", "card", "4242", "jd.com", "number", 1, "xiyue"),
-                          ("login-9z", "login", None, "jd.com", "password", 0, "xiyue")])
+                         [("card-1a2b3c4d", "card", "4242", "jd.com", "number", 1, "companion"),
+                          ("login-9z", "login", None, "jd.com", "password", 0, "companion")])
 
     def test_companion_token_reaches_only_its_routes_and_its_own_bot(self):
         bind_identity(self.db, provider="telegram", bot_id="workbot", external_user_id="42", principal_id="owner")
         other_bot = {"provider": "telegram", "bot_id": "workbot", "external_user_id": "42"}
         self.assertEqual(self.companion("/v1/tools/list_tasks", {"workspace_id": "ws", "identity": other_bot})[0], 403)
         self.assertEqual(self.companion("/v1/wake/claim", {"workspace_id": "ws"})[0], 403)
-        self.assertEqual(self.companion("/v1/intake/inbound", {"workspace_id": "ws", "bot_id": "xiyue"})[0], 403)
+        self.assertEqual(self.companion("/v1/intake/inbound", {"workspace_id": "ws", "bot_id": "companion"})[0], 403)
         self.assertEqual(self.companion("/v1/tools/list_tasks", {"workspace_id": "ws"}, token="z" * 32)[0], 401)

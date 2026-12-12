@@ -14,7 +14,15 @@ FORBIDDEN_PATTERNS = (
     "/opt/xiyue-runtime",
     "XIYUE_BOT_TOKEN",
     "127.0.0.1:7890",
+    "192.168.5.198",
     "家里的面板",
+)
+
+FORBIDDEN_BRAND_PATTERNS = (
+    "xiyue",
+    "溪月",
+    "高老师",
+    "kayla",
 )
 
 TEXT_SUFFIXES = {
@@ -44,7 +52,7 @@ def _iter_scan_files() -> list[Path]:
     for p in sorted(ROOT.glob("Dockerfile*")):
         if p.is_file():
             files.append(p)
-    for rel in ("deploy", "src", "host", "docs"):
+    for rel in ("deploy", "src", "host", "docs", "design-demos", "db"):
         base = ROOT / rel
         if not base.exists():
             continue
@@ -64,10 +72,15 @@ class DeployPackagingHygieneTests(unittest.TestCase):
         for path in _iter_scan_files():
             text = path.read_text(encoding="utf-8", errors="replace")
             for idx, line in enumerate(text.splitlines(), start=1):
+                low = line.lower()
                 for needle in FORBIDDEN_PATTERNS:
                     if needle in line:
                         rel = path.relative_to(ROOT).as_posix()
                         hits.append(f"{rel}:{idx}: matched {needle!r}")
+                for brand in FORBIDDEN_BRAND_PATTERNS:
+                    if brand in low:
+                        rel = path.relative_to(ROOT).as_posix()
+                        hits.append(f"{rel}:{idx}: matched brand {brand!r}")
         self.assertEqual(hits, [], "Private deployment leftovers found:\n" + "\n".join(hits))
 
     def test_deprecated_mrmem_docker_relay_removed(self) -> None:

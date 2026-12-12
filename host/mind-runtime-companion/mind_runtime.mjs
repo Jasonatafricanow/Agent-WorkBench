@@ -1,4 +1,4 @@
-// Cache-friendly Mind-Runtime bridge for Xiyue (Pi Agent companion on NAS):
+// Cache-friendly Mind-Runtime bridge for the companion agent:
 // - Pulls the static <mr_ir> prompt contract once and caches it in memory for prefix-cache stability.
 // - Per-turn begin/commit/abort stay fail-soft and always strip <mr_ir> locally if Mind-Runtime is unreachable.
 // - 20-minute proactive pulse chains /v1/ticks -> /v1/proactive/begin -> host draft -> /v1/proactive/guard
@@ -37,7 +37,7 @@ export function createMindRuntimeCompanion(options = {}) {
   const env = options.env || process.env;
   const mrUrl = normalizeUrl(options.mrUrl ?? env.MR_HTTP_URL ?? '');
   const mrToken = String(options.mrToken ?? env.MR_HTTP_TOKEN ?? '').trim();
-  const agentId = String(options.agentId ?? env.MR_AGENT_ID ?? 'xiyue').trim() || 'xiyue';
+  const agentId = String(options.agentId ?? env.MR_AGENT_ID ?? 'assistant').trim() || 'assistant';
   const workbenchUrl = normalizeUrl(options.workbenchUrl ?? env.WORKBENCH_URL ?? 'http://127.0.0.1:8790');
   const workbenchHostToken = String(options.workbenchHostToken ?? env.WORKBENCH_HOST_TOKEN ?? '').trim();
   const workbenchWorkspace = String(options.workbenchWorkspace ?? env.WORKBENCH_WORKSPACE ?? 'work').trim() || 'work';

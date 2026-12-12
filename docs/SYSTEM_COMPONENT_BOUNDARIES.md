@@ -19,7 +19,7 @@
 没有一个统一的"多 Agent Host"服务，现状是几个各自独立的宿主进程：
 
 - `host/pi-workbot`（本仓库内）：工作 bot 网关，WorkBench 的 Host 参考实现。
-- NAS 上的 `xiyue-pi`（溪月）、`Kayla-Home`：各自的 Pi 网关，与工作台无关。
+- NAS 上的 `companion-pi`（伴侣助手）、`Second-Gateway`：各自的 Pi 网关，与工作台无关。
 
 本次**不新建**统一 Host。多个工作 Agent 的运行已由 `pi-workbot` 支持（`WORKBOT_AGENTS`，交接后以新执行 Agent 的身份运行）。等真的需要统一调度多个宿主时，再按 [HOST_RUN_PROTOCOL.md](HOST_RUN_PROTOCOL.md) 抽出 Host，而不是现在先造。
 

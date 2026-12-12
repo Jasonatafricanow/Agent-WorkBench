@@ -32,7 +32,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.now = "2026-12-03T01:00:00Z"
         with write_transaction(self.db) as c:
             c.execute("INSERT INTO principals VALUES('owner','主人','human',1,?)", (self.now,))
-            c.execute("INSERT INTO principals VALUES('gao','高老师','human',1,?)", (self.now,))
+            c.execute("INSERT INTO principals VALUES('gao','请求人','human',1,?)", (self.now,))
             c.execute("INSERT INTO workspaces VALUES('work','工作','owner','Asia/Shanghai',?)", (self.now,))
             c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
             c.execute("INSERT INTO memberships VALUES('work','gao','requester',1)")
@@ -50,12 +50,12 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.host_tok = "host-secret-token-1234567890"
         self.comp_tok = "C" * 32
         from workdesk.identity import bind_identity
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="777001", principal_id="owner")
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="777001", principal_id="owner")
         self.app = WorkbenchApp(
             self.db, host_token=self.host_tok,
             dashboard_token=self.dash_tok, dashboard_workspace="work", dashboard_principal="owner",
             owner_token=self.owner_tok, requester_tokens={"gao": self.gao_tok},
-            companion_token=self.comp_tok, companion_bot_id="xiyue",
+            companion_token=self.comp_tok, companion_bot_id="companion",
             clock=lambda: self.now,
         )
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
@@ -159,7 +159,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertEqual(job["resume_context"]["latest_approval"]["status"], "approved")
 
     def test_ask_human_requester_and_auto_resume(self):
-        tid, aid = self._assign_task_to_agy("核对高老师合同条款", requester_id="gao")
+        tid, aid = self._assign_task_to_agy("核对请求人合同条款", requester_id="gao")
         self._exec(self.tok_agy, "claim", {"idempotency_key": "c2", "assignment_id": aid})
 
         # Agent asks requester (gao) for clarification
@@ -322,7 +322,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
             self.assertNotIn("项目池", txt)
 
         # 2. Requester mobile has-sel & details collapse when a task is selected
-        tid_gao, _ = self._assign_task_to_agy("高老师协作核对单", requester_id="gao")
+        tid_gao, _ = self._assign_task_to_agy("请求人协作核对单", requester_id="gao")
         st, _, g_home = self._req("GET", "/", headers={"Authorization": self._basic("gao", self.gao_tok)})
         self.assertEqual(st, 200)
         self.assertIn("<details open>", g_home.decode("utf-8"))
@@ -511,14 +511,14 @@ class AlwaysOnP0Tests(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
             body=json.dumps({
                 "workspace_id": "work",
-                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "777001"},
-                "approval_id": apr_id, "approve": True, "source_ref": "tg://xiyue/777001/999999",
+                "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "777001"},
+                "approval_id": apr_id, "approve": True, "source_ref": "tg://companion/777001/999999",
             }).encode(),
         )
         self.assertEqual(st_bad, 422)
 
-        # 3. Exercise Xiyue workbench.mjs directly via Node (or HTTP fallback if node unavailable)
-        wb_mjs = Path(__file__).resolve().parents[1] / "host/xiyue-companion/workbench.mjs"
+        # 3. Exercise Companion workbench.mjs directly via Node (or HTTP fallback if node unavailable)
+        wb_mjs = Path(__file__).resolve().parents[1] / "host/mind-runtime-companion/workbench.mjs"
         node_bin = shutil.which("node")
         if node_bin and wb_mjs.is_file():
             env = os.environ.copy()
@@ -526,7 +526,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
                 "WORKBENCH_URL": f"http://127.0.0.1:{self.port}",
                 "WORKBENCH_COMPANION_TOKEN": self.comp_tok,
                 "WORKBENCH_WORKSPACE": "work",
-                "WORKBENCH_COMPANION_BOT_ID": "xiyue",
+                "WORKBENCH_COMPANION_BOT_ID": "companion",
             })
             DummyType = "const Type={Object:()=>({}),Optional:()=>({}),Integer:()=>({}),String:()=>({}),Array:()=>({}),Record:()=>({}),Any:()=>({})};"
             script = (
@@ -546,16 +546,16 @@ class AlwaysOnP0Tests(unittest.TestCase):
             self._req("POST", "/v1/companion/message",
                       headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
                       body=json.dumps({
-                          "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                          "workspace_id": "work", "platform": "telegram", "bot_id": "companion",
                           "update_id": "501", "chat_id": "777001", "message_id": "801",
-                          "external_user_id": "777001", "raw_source_ref": "tg://xiyue/777001/801",
+                          "external_user_id": "777001", "raw_source_ref": "tg://companion/777001/801",
                       }).encode())
             self._req("POST", "/v1/approvals/decide",
                       headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
                       body=json.dumps({
                           "workspace_id": "work",
-                          "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "777001"},
-                          "approval_id": apr_id, "approve": True, "source_ref": "tg://xiyue/777001/801",
+                          "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "777001"},
+                          "approval_id": apr_id, "approve": True, "source_ref": "tg://companion/777001/801",
                       }).encode())
 
         # Agent immediately wakes with approved status!
@@ -713,7 +713,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
             "POST", "/v1/intake/outbound_card",
             headers={"Authorization": f"Bearer {self.host_tok}", "Content-Type": "application/json"},
             body=json.dumps({
-                "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                "workspace_id": "work", "platform": "telegram", "bot_id": "companion",
                 "chat_id": "777001", "message_id": "5501", "kind": "ask_human",
                 "task_id": tid, "human_request_id": hid, "assignment_id": aid,
             }).encode(),
@@ -725,9 +725,9 @@ class AlwaysOnP0Tests(unittest.TestCase):
             "POST", "/v1/companion/message",
             headers={"Authorization": f"Bearer {self.comp_tok}", "Content-Type": "application/json"},
             body=json.dumps({
-                "workspace_id": "work", "platform": "telegram", "bot_id": "xiyue",
+                "workspace_id": "work", "platform": "telegram", "bot_id": "companion",
                 "update_id": "9901", "chat_id": "777001", "message_id": "5502",
-                "external_user_id": "777001", "raw_source_ref": "tg://xiyue/777001/5502",
+                "external_user_id": "777001", "raw_source_ref": "tg://companion/777001/5502",
                 "reply_to_message_id": "5501",
             }).encode(),
         )
@@ -828,17 +828,17 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
         from deploy.outbox_dispatcher import build_outbound_card_payload
         c1 = build_outbound_card_payload(
             "work", {"delivery_id": "d1", "task_id": "t1"},
-            {"human_action_id": "hum-1", "assignment_id": "wk-1"}, "xiyue", "777", "900")
+            {"human_action_id": "hum-1", "assignment_id": "wk-1"}, "companion", "777", "900")
         self.assertEqual(c1["kind"], "ask_human")
         self.assertEqual(c1["human_request_id"], "hum-1")
         c2 = build_outbound_card_payload(
             "work", {"delivery_id": "d2", "task_id": "t1"},
-            {"approval_id": "apr-1"}, "xiyue", "777", "901")
+            {"approval_id": "apr-1"}, "companion", "777", "901")
         self.assertEqual(c2["kind"], "approval")
         self.assertEqual(c2["approval_id"], "apr-1")
         c3 = build_outbound_card_payload(
             "work", {"delivery_id": "d3", "task_id": "t1"},
-            {"kind": "deliverable_submitted"}, "xiyue", "777", "902")
+            {"kind": "deliverable_submitted"}, "companion", "777", "902")
         self.assertEqual(c3["kind"], "report")
 
     def test_format_telegram_text_omits_prefix_for_mr_proactive(self):
@@ -896,25 +896,25 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
                 "https_proxy": "http://127.0.0.1:1",
             }):
                 # Missing url / missing keys are silent no-ops
-                od.notify_mind_runtime_receipt("", "tok", {"agent_id": "xiyue", "wake_id": "w0"}, ok=True, receipt_id="r0")
-                od.notify_mind_runtime_receipt(mr_url, "tok", {"agent_id": "xiyue"}, ok=True, receipt_id="r0")
+                od.notify_mind_runtime_receipt("", "tok", {"agent_id": "companion", "wake_id": "w0"}, ok=True, receipt_id="r0")
+                od.notify_mind_runtime_receipt(mr_url, "tok", {"agent_id": "companion"}, ok=True, receipt_id="r0")
                 self.assertEqual(len(received), 0)
 
                 # Commit on successful delivery
                 od.notify_mind_runtime_receipt(
-                    mr_url, "mr-secret", {"agent_id": "xiyue", "wake_id": "wake-42"},
+                    mr_url, "mr-secret", {"agent_id": "companion", "wake_id": "wake-42"},
                     ok=True, receipt_id="wb:dlv-9:tg:777001:321",
                 )
                 # Abort on permanent failure
                 od.notify_mind_runtime_receipt(
-                    mr_url, "mr-secret", {"agent_id": "xiyue", "wake_id": "wake-43"},
+                    mr_url, "mr-secret", {"agent_id": "companion", "wake_id": "wake-43"},
                     ok=False, fail_reason="telegram_http_403",
                 )
 
             self.assertEqual(len(received), 2)
             self.assertEqual(received[0]["path"], "/v1/proactive/commit")
             self.assertEqual(received[0]["auth"], "Bearer mr-secret")
-            self.assertEqual(received[0]["body"]["agent_id"], "xiyue")
+            self.assertEqual(received[0]["body"]["agent_id"], "companion")
             self.assertEqual(received[0]["body"]["wake_id"], "wake-42")
             self.assertEqual(received[0]["body"]["delivery_receipt_id"], "wb:dlv-9:tg:777001:321")
             self.assertEqual(received[0]["body"]["channel"], "telegram")
@@ -922,7 +922,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
             self.assertEqual(received[1]["path"], "/v1/proactive/abort")
             self.assertEqual(received[1]["auth"], "Bearer mr-secret")
             self.assertEqual(received[1]["body"], {
-                "agent_id": "xiyue",
+                "agent_id": "companion",
                 "wake_id": "wake-43",
                 "reason": "telegram_http_403",
             })
@@ -937,7 +937,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
             def _fake_wb_post(wb_url, token, path, payload):
                 wb_calls.append((path, payload))
                 if path == "/v1/delivery/claim":
-                    binding = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "777001"}
+                    binding = {"provider": "telegram", "bot_id": "companion", "external_user_id": "777001"}
                     return {
                         "result": [
                             {
@@ -948,7 +948,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
                                 "payload": {
                                     "kind": "mr_proactive",
                                     "text": "雨停了，记得早点休息呀",
-                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-ok"},
+                                    "mr_proactive": {"agent_id": "companion", "wake_id": "wk-ok"},
                                 },
                             },
                             {
@@ -959,7 +959,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
                                 "payload": {
                                     "kind": "mr_proactive",
                                     "text": "会被 403 拦截",
-                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-403"},
+                                    "mr_proactive": {"agent_id": "companion", "wake_id": "wk-403"},
                                 },
                             },
                             {
@@ -970,7 +970,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
                                 "payload": {
                                     "kind": "mr_proactive",
                                     "text": "   ",
-                                    "mr_proactive": {"agent_id": "xiyue", "wake_id": "wk-empty"},
+                                    "mr_proactive": {"agent_id": "companion", "wake_id": "wk-empty"},
                                 },
                             },
                         ]
@@ -991,14 +991,14 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
                     wb_url="http://127.0.0.1:8790",
                     wb_token="wb-host-tok",
                     workspace="work",
-                    bot_tokens={"xiyue": "xiyue-tg-tok", "default": "workbot-tg-tok"},
+                    bot_tokens={"companion": "companion-tg-tok", "default": "workbot-tg-tok"},
                     mr_url=mr_url,
                     mr_token="mr-secret",
                 )
             self.assertEqual(res["sent"], 1)
             self.assertEqual(res["failed"], 2)
-            # Sent via xiyue token without [WorkBench] header
-            self.assertEqual(tg_calls[0], ("xiyue-tg-tok", "777001", "雨停了，记得早点休息呀"))
+            # Sent via companion token without [WorkBench] header
+            self.assertEqual(tg_calls[0], ("companion-tg-tok", "777001", "雨停了，记得早点休息呀"))
             self.assertFalse(any(p == "/v1/intake/outbound_card" for p, _ in wb_calls))
             settle_calls = [pl for p, pl in wb_calls if p == "/v1/delivery/settle"]
             self.assertEqual(len(settle_calls), 3)

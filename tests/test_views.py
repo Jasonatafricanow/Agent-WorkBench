@@ -242,7 +242,7 @@ class EventRedactionAndRevision(Base):
 
 class CompanionPending(Base):
     """Owner messages the companion recorded but never linked to a task show up for triage."""
-    def _record(self, inbox_id: str, bot: str = "xiyue", linked_task: str | None = None):
+    def _record(self, inbox_id: str, bot: str = "companion", linked_task: str | None = None):
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
                 """INSERT INTO inbox_messages(id,workspace_id,platform,bot_id,update_id,chat_id,message_id,
@@ -260,7 +260,7 @@ class CompanionPending(Base):
         self._record("linked", linked_task=t)
         self._record("orphan")
         self._record("work-bot", bot="workbot")  # from the work bot, not the companion
-        out = views.companion_pending(self.db, actor=self.owner, bot_id="xiyue", now=NOW)
+        out = views.companion_pending(self.db, actor=self.owner, bot_id="companion", now=NOW)
         ids = {r["inbox_id"] for r in out}
         self.assertEqual(ids, {"orphan"})
 
@@ -272,7 +272,7 @@ class CompanionPending(Base):
         from workdesk.errors import Forbidden
         gao = ActorContext("ws", "gao", "requester", "telegram")
         with self.assertRaises(Forbidden):
-            views.companion_pending(self.db, actor=gao, bot_id="xiyue", now=NOW)
+            views.companion_pending(self.db, actor=gao, bot_id="companion", now=NOW)
 
 
 class ProjectPool(ViewFixture):

@@ -8,7 +8,7 @@
 
 真实需求（用户原话整理）：
 
-- 高老师等人通过 Telegram 提需求，Agent 能答的直接答，答不了的记进工作台，让我按顺序处理。
+- 请求人等人通过 Telegram 提需求，Agent 能答的直接答，答不了的记进工作台，让我按顺序处理。
 - 我自己也有增量任务：准备做什么、做了什么、什么没做、为什么延期、什么在等结果、到时间要去催。
 - 每月底要从内部系统拉一张表，和工作台里的任务对账。
 - 这是真实需求，使用场景和习惯都很明确，**不先做 MVP 验证**。
@@ -24,8 +24,8 @@ WorkBench 管工作，MR-Mem 管记忆，Agent Host 管 Agent 的运行，Mind R
 ### 2.2 总体结构
 
 ```
- 我（主人，以我为主）                                        高老师等请求人
-   │ 网页工作台（主人口令）     │ 溪月（伴侣令牌）                   │ Telegram
+ 我（主人，以我为主）                                        请求人等请求人
+   │ 网页工作台（主人口令）     │ 伴侣助手（伴侣令牌）                   │ Telegram
    │ 直接写，操作即证据         │ 只能调任务工具，引用我那轮消息     ▼
    │                            │                         ┌── 工作 bot（host/pi-workbot）──────────┐
    │                            │                         │ 入站暂存 → 落 WorkBench 入站 → Pi Run    │
@@ -56,8 +56,8 @@ WorkBench 管工作，MR-Mem 管记忆，Agent Host 管 Agent 的运行，Mind R
 6. **Progressive Delegation 是产品核心（ADR-0003）。** 按工作类别定委托档案（上限），任务级只能收窄；没有全局"自主分"；升级要凭验收证据，默认只提建议、等 owner 批。业务上"能不能做"由 WorkBench 判定，Host 在工具调用那一刻执行。
 7. **对外动作必须可审批、只放行一次。** 审批绑定"工具 + 参数指纹 + 会话 + 任务"，批准后只在原会话放行一次。
 8. **记忆由干活的 Agent 收尾时写，像交接便条。** 只记有人明确说了的、确实发生了的事，带来源；规律留给 MR-Mem 的编译层去归纳。
-9. **以主人为主：主人直接管自己的任务，请求人经工作 bot 进来。** 主人有两个直接入口：网页工作台（单独的主人口令，和看板密码分开）和溪月（单独的伴侣令牌，只能调任务工具）。主人的直接操作本身就是证据，不必再引用一条"主人说过"的消息；经溪月写入时引用主人那一轮的消息编号（只登记编号，不存聊天内容）。看板密码仍然只读；工作 bot 只负责高老师等请求人的需求接入、跟进和催办。
-   *原因*：11-18 纠正。原记录把"我 / 高老师"都画成经工作 bot 进来，并定为"看板只读"，结果工作 bot 没上线时主人自己的任务无处可挂，与本意"我这边以我为主"相反。
+9. **以主人为主：主人直接管自己的任务，请求人经工作 bot 进来。** 主人有两个直接入口：网页工作台（单独的主人口令，和看板密码分开）和伴侣助手（单独的伴侣令牌，只能调任务工具）。主人的直接操作本身就是证据，不必再引用一条"主人说过"的消息；经伴侣助手写入时引用主人那一轮的消息编号（只登记编号，不存聊天内容）。看板密码仍然只读；工作 bot 只负责请求人等请求人的需求接入、跟进和催办。
+   *原因*：11-18 纠正。原记录把"我 / 请求人"都画成经工作 bot 进来，并定为"看板只读"，结果工作 bot 没上线时主人自己的任务无处可挂，与本意"我这边以我为主"相反。
 10. **Pi 能力不够的地方由 Host 层补。** 账本、守卫、会话重开、合并窗口、入站暂存、回复补发都在 Host 层，不改 Pi 本身。
 
 ## 三、开发时间线
@@ -106,7 +106,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 | 结果 | 条目 |
 |---|---|
 | ✅ 有自动化测试覆盖 | A03 A04 A05 A06 A07 A08 A09 A10 A11 A14 A15 A16 A17 A19 A20 A22 A23 A24 A25 A26 A27 A28 A29 A30 A31 A32 A33 A34 |
-| ✅ 真模型 CLI 实测过 | A02（高老师提需求→任务+请求人+待决）、A08/A09（等老板反馈→依赖解除）、A10（处理中杀进程→重启重放、只写一次）、A12（MR-Mem 不可用时任务照常、记忆写入进重试队列，恢复后补写；Host 侧重试逻辑没有单元测试） |
+| ✅ 真模型 CLI 实测过 | A02（请求人提需求→任务+请求人+待决）、A08/A09（等老板反馈→依赖解除）、A10（处理中杀进程→重启重放、只写一次）、A12（MR-Mem 不可用时任务照常、记忆写入进重试队列，恢复后补写；Host 侧重试逻辑没有单元测试） |
 | 🟡 依赖模型行为、未专门实测 | A01（纯信息问题不建任务）、A13（DB 不可用时如实告知，代码路径存在） |
 | ❌ 未完成 | A18 的"上传补充资料"：消息附件还不处理（文字追问可以） |
 
@@ -171,19 +171,19 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 
 ## 九、会话管理前端（2026-11-17 提出并实现，11-18 管理页部署到 NAS）
 
-**NAS 部署（11-18）**：`<nas-apps-root>/pi-web`（`src/` 为 manage-console 分支 5036c32 的源码，`compose.yaml`，`.env` 存登录密码和 MR-Mem 令牌，`state/` 存保留标记）。镜像 `pi-web-manage:5036c32`，容器 `pi-web-manage`，局域网 `http://<nas-lan-ip>:30141/manage`。只管理模式开启；pi-web 自己的 agent 目录独立（`agent/`），只把溪月的 `sessions/` 挂进去，所以不会往溪月的 agent 目录写设置；MR-Mem 走 `mrmem-vector_default` 网络，用只限 `xiyue-pi/memory` 的令牌。上线检查：启动前后溪月会话目录没有变化；删除预览的记忆数与库里按会话号统计一致。注意：溪月有 10 条记忆的来源会话号是 `xiyue-user`，不对应任何会话文件，删会话不会删到它们。
+**NAS 部署（11-18）**：`<nas-apps-root>/pi-web`（`src/` 为 manage-console 分支 5036c32 的源码，`compose.yaml`，`.env` 存登录密码和 MR-Mem 令牌，`state/` 存保留标记）。镜像 `pi-web-manage:5036c32`，容器 `pi-web-manage`，局域网 `http://<nas-lan-ip>:30141/manage`。只管理模式开启；pi-web 自己的 agent 目录独立（`agent/`），只把伴侣助手的 `sessions/` 挂进去，所以不会往伴侣助手的 agent 目录写设置；MR-Mem 走 `mrmem-vector_default` 网络，用只限 `companion-pi/memory` 的令牌。上线检查：启动前后伴侣助手会话目录没有变化；删除预览的记忆数与库里按会话号统计一致。注意：伴侣助手有 10 条记忆的来源会话号是 `companion-user`，不对应任何会话文件，删会话不会删到它们。
 
-**对话里显示生图 + 挂载与调用（11-18，pi-web 04818ce，已部署）**：溪月生图/发图在会话里只留一行带路径的 JSON，原来只显示文字；现在按路径把图片显示在工具卡片下（只放行 `/xiyue/workspace` 里的位图）。管理页加"挂载与调用"：调用次数/出错/最近时间从会话记录统计（真实数据）；挂载情况只认网关写的运行时清单（`manage-export/xiyue-mounts.json`），不拿 settings 文件猜——溪月的工具按条件挂、skill 按 loadout 过滤、MCP 读环境变量，配置文件说明不了实际挂了什么。网关补丁在 pi-web `deploy/xiyue-gateway/`，11-18 03:41 部署（等溪月空闲后替换并重启 xiyue-pi；备份 `*.bak_20261118_mounts`）。首份清单：46 个工具（powershell 已挂未启用）、2 个扩展无报错、7 个 skill 挂载 / 150 个被过滤、MCP 只有 nutrition（放行 execute、query）。
+**对话里显示生图 + 挂载与调用（11-18，pi-web 04818ce，已部署）**：伴侣助手生图/发图在会话里只留一行带路径的 JSON，原来只显示文字；现在按路径把图片显示在工具卡片下（只放行 `/companion/workspace` 里的位图）。管理页加"挂载与调用"：调用次数/出错/最近时间从会话记录统计（真实数据）；挂载情况只认网关写的运行时清单（`manage-export/companion-mounts.json`），不拿 settings 文件猜——伴侣助手的工具按条件挂、skill 按 loadout 过滤、MCP 读环境变量，配置文件说明不了实际挂了什么。网关补丁在 pi-web `deploy/companion-gateway/`，11-18 03:41 部署（等伴侣助手空闲后替换并重启 companion-pi；备份 `*.bak_20261118_mounts`）。首份清单：46 个工具（powershell 已挂未启用）、2 个扩展无报错、7 个 skill 挂载 / 150 个被过滤、MCP 只有 nutrition（放行 execute、query）。
 
-**只管理模式改成"老实的控制台"（11-18，pi-web caeaed2，已部署；网关清单第二版 05:06 上线）**：用户指出 pi-web 原生的技能/MCP/模型/设置面板全是空的——它们读的是 pi-web 自己的空 agent 目录，即使接上溪月目录也只是配置、不是实际挂载。处理：后端写操作改白名单（管理页、删会话、UI 状态、登录，其余 403）；界面去掉输入框、新建/分支/改名、终端、上传、自动标题、Agents，设置只留界面偏好；原入口换成"管理 › 内核"，显示网关清单里的当前/默认/后台模型和思考等级、各 provider 与模型（凭据只记有无）、基础系统提示词、每个工具的说明和参数。网关清单第二版在切模型/思考等级后重写。上线清单：6 个 provider 都有凭据，当前 token-plan/qwen4-max-preview，默认 xiyue-model/deepseek-flash，46 个工具都带参数定义。NAS 构建时 Docker 镜像源拉不到 `# syntax=docker/dockerfile:1`，构建副本里删掉了这一行（仓库未改）。
+**只管理模式改成"老实的控制台"（11-18，pi-web caeaed2，已部署；网关清单第二版 05:06 上线）**：用户指出 pi-web 原生的技能/MCP/模型/设置面板全是空的——它们读的是 pi-web 自己的空 agent 目录，即使接上伴侣助手目录也只是配置、不是实际挂载。处理：后端写操作改白名单（管理页、删会话、UI 状态、登录，其余 403）；界面去掉输入框、新建/分支/改名、终端、上传、自动标题、Agents，设置只留界面偏好；原入口换成"管理 › 内核"，显示网关清单里的当前/默认/后台模型和思考等级、各 provider 与模型（凭据只记有无）、基础系统提示词、每个工具的说明和参数。网关清单第二版在切模型/思考等级后重写。上线清单：6 个 provider 都有凭据，当前 token-plan/qwen4-max-preview，默认 companion-model/deepseek-flash，46 个工具都带参数定义。NAS 构建时 Docker 镜像源拉不到 `# syntax=docker/dockerfile:1`，构建副本里删掉了这一行（仓库未改）。
 
-**内核页整合（11-18，pi-web af8afe8，已部署；网关第三版 05:38 上线）**：用户指出 skill/入口管理、人设与 AGENTS.md、工具详情显示、StateBar/营养的运行情况和入口都还缺，并希望整合到一起，WorkBench 也进来。查清：溪月模型直接看到 7 个入口 skill（xiyue-image 等），148 个专项工作流按入口归在 `skill-catalog.json`，由 `xiyue_skill_reference` 按编号或关键词调出；人设不是 AGENTS.md，而是 `xiyue.ts` 在 before_agent_start 把 溪月晶体详细版.md + SOUL.md + ADAPTATION.md + 记忆说明 + 状态快照 拼进提示词，Pi 没加载任何 AGENTS.md——所以之前页面上的"系统提示词"只是 6633 字的基础部分，不含人设。改动：内核页分区（概览/人设与提示词/模型/工具/Skill 与入口/服务/扩展）；工具改成列表 + 详情面板，参数逐行；Skill 按入口列工作流和打开/候选次数；服务区直接只读打开 StateBar 和营养的 SQLite（只读挂载），配上对应工具调用统计和营养观察窗链接（http://<nas-lan-ip>:3456/）；WorkBench 读它的只读 status/v1（未部署，暂显示未配置）。网关第三版在每轮 agent_start 时记下实际提示词（无痕不记）和各人设文件位置，05:38 等溪月空闲后替换并重启（备份 `*.bak_20261118_mounts_v2`），实际提示词在下一轮回复时才写入。
+**内核页整合（11-18，pi-web af8afe8，已部署；网关第三版 05:38 上线）**：用户指出 skill/入口管理、人设与 AGENTS.md、工具详情显示、StateBar/营养的运行情况和入口都还缺，并希望整合到一起，WorkBench 也进来。查清：伴侣助手模型直接看到 7 个入口 skill（companion-image 等），148 个专项工作流按入口归在 `skill-catalog.json`，由 `companion_skill_reference` 按编号或关键词调出；人设不是 AGENTS.md，而是 `companion.ts` 在 before_agent_start 把 PERSONA.md + SOUL.md + ADAPTATION.md + 记忆说明 + 状态快照 拼进提示词，Pi 没加载任何 AGENTS.md——所以之前页面上的"系统提示词"只是 6633 字的基础部分，不含人设。改动：内核页分区（概览/人设与提示词/模型/工具/Skill 与入口/服务/扩展）；工具改成列表 + 详情面板，参数逐行；Skill 按入口列工作流和打开/候选次数；服务区直接只读打开 StateBar 和营养的 SQLite（只读挂载），配上对应工具调用统计和营养观察窗链接（http://<nas-lan-ip>:3456/）；WorkBench 读它的只读 status/v1（未部署，暂显示未配置）。网关第三版在每轮 agent_start 时记下实际提示词（无痕不记）和各人设文件位置，05:38 等伴侣助手空闲后替换并重启（备份 `*.bak_20261118_mounts_v2`），实际提示词在下一轮回复时才写入。
 
-**管理页布局重构 + MR-Mem 记忆列表（11-18，pi-web e99aba2，已部署）**：用户反馈页面太长、手机上要么缩放显示不全要么字超小。根因是 pi-web 全局把 html/body 锁成一屏高并 overflow hidden，管理页没有自己的滚动容器，超出部分被裁掉。改为页面自滚动、顶栏单行固定；交互产物每页 30、会话每页 20、表格超过 15 行分页；窄屏表格改成每行一张卡片；画廊手机上三列小图。服务区新增 MR-Mem：只读打开向量库，仅读 `xiyue-pi/memory`（34 条），可搜索、分页、跳来源会话。
+**管理页布局重构 + MR-Mem 记忆列表（11-18，pi-web e99aba2，已部署）**：用户反馈页面太长、手机上要么缩放显示不全要么字超小。根因是 pi-web 全局把 html/body 锁成一屏高并 overflow hidden，管理页没有自己的滚动容器，超出部分被裁掉。改为页面自滚动、顶栏单行固定；交互产物每页 30、会话每页 20、表格超过 15 行分页；窄屏表格改成每行一张卡片；画廊手机上三列小图。服务区新增 MR-Mem：只读打开向量库，仅读 `companion-pi/memory`（34 条），可搜索、分页、跳来源会话。
 
-**WorkBench 部署到 NAS（11-18）**：`<nas-apps-root>/workbench`（`src/` 为 feat/session-console 9a865d9，`data/workbench.sqlite` 新库，`workbench.env` 存三个随机令牌），容器 `workbench`，镜像 `workbench:9a865d9`，以 1000:1001 运行。主接口 8790 只绑 NAS 本机；只读看板和状态 8791 开放给局域网（http://<nas-lan-ip>:8791/，Basic 认证，密码是 `WORKBENCH_DASHBOARD_TOKEN`）。定时器和备份（`/data/backups`）由 serve 进程自带。bootstrap：工作区 work/工作，owner/主人，agent/工作bot；高老师未加，工作 bot 未部署（缺正式 Telegram token），所以状态显示"Host离线"。pi-web 经 `workbench_default` 网络读 `/status/v1`，状态令牌已复制进 pi-web 的 `.env`。坑：NAS 默认 umask 让解包的源码只有属主可读，镜像里 root 所有、容器以 1000 运行读不到，`python -m workdesk` 报找不到 `__main__`；构建前 `chmod -R a+rX src` 解决。Facetide 生活视图未接（需要 `FACETIDE_SUMMARY_URL/TOKEN`）。
+**WorkBench 部署到 NAS（11-18）**：`<nas-apps-root>/workbench`（`src/` 为 feat/session-console 9a865d9，`data/workbench.sqlite` 新库，`workbench.env` 存三个随机令牌），容器 `workbench`，镜像 `workbench:9a865d9`，以 1000:1001 运行。主接口 8790 只绑 NAS 本机；只读看板和状态 8791 开放给局域网（http://<nas-lan-ip>:8791/，Basic 认证，密码是 `WORKBENCH_DASHBOARD_TOKEN`）。定时器和备份（`/data/backups`）由 serve 进程自带。bootstrap：工作区 work/工作，owner/主人，agent/工作bot；请求人未加，工作 bot 未部署（缺正式 Telegram token），所以状态显示"Host离线"。pi-web 经 `workbench_default` 网络读 `/status/v1`，状态令牌已复制进 pi-web 的 `.env`。坑：NAS 默认 umask 让解包的源码只有属主可读，镜像里 root 所有、容器以 1000 运行读不到，`python -m workdesk` 报找不到 `__main__`；构建前 `chmod -R a+rX src` 解决。Facetide 生活视图未接（需要 `FACETIDE_SUMMARY_URL/TOKEN`）。
 
-**以主人为主（11-18 纠正需求后实现，WorkBench eb58530 已部署；溪月工具 06:46 上线）**：见 §2.2 结构图与 §2.3 第 9 条。WorkBench：主人口令（`WORKBENCH_OWNER_TOKEN`）登录看板出现写表单（`owner_ui.py`，POST `/owner/ops`，防伪值 + 同源检查，nonce 作幂等键）；主人本人的操作 actor source 为 `owner`，与 CLI 一样免引用消息，但结案/取消/阻塞/重开仍要写原因；看板密码仍只读。伴侣令牌（`WORKBENCH_COMPANION_TOKEN`，bot id `xiyue`）只能用四个任务工具和 `/v1/companion/message`（登记主人那一轮消息的编号并当场结掉，不留给工作 bot、不出现结果不明），不算工作 bot 在线。NAS 上已用 `XIYUE_OWNER_ID` 把 telegram/xiyue 绑定为 owner。溪月侧 `service/workbench.mjs` + 网关 v4 于 11-18 06:44 上线；第一次重启工具没挂上——网关在 import 之后才加载 `connections.env`，模块在 import 时读令牌读到空值；改为建工具时再读配置，06:46 再次重启后四个工具都在（备份 `gateway-1.5.mjs.bak_20261118_mounts_v3`、`workbench.mjs.bak_20261118_v1`）。测试：WorkBench 155 项通过（新增 7 项）；本地端到端模拟溪月两轮对话，事件引用对应轮的消息，无主人消息时结案被拒。
+**以主人为主（11-18 纠正需求后实现，WorkBench eb58530 已部署；伴侣助手工具 06:46 上线）**：见 §2.2 结构图与 §2.3 第 9 条。WorkBench：主人口令（`WORKBENCH_OWNER_TOKEN`）登录看板出现写表单（`owner_ui.py`，POST `/owner/ops`，防伪值 + 同源检查，nonce 作幂等键）；主人本人的操作 actor source 为 `owner`，与 CLI 一样免引用消息，但结案/取消/阻塞/重开仍要写原因；看板密码仍只读。伴侣令牌（`WORKBENCH_COMPANION_TOKEN`，bot id `companion`）只能用四个任务工具和 `/v1/companion/message`（登记主人那一轮消息的编号并当场结掉，不留给工作 bot、不出现结果不明），不算工作 bot 在线。NAS 上已用 `COMPANION_OWNER_ID` 把 telegram/companion 绑定为 owner。伴侣助手侧 `service/workbench.mjs` + 网关 v4 于 11-18 06:44 上线；第一次重启工具没挂上——网关在 import 之后才加载 `connections.env`，模块在 import 时读令牌读到空值；改为建工具时再读配置，06:46 再次重启后四个工具都在（备份 `gateway-1.5.mjs.bak_20261118_mounts_v3`、`workbench.mjs.bak_20261118_v1`）。测试：WorkBench 155 项通过（新增 7 项）；本地端到端模拟伴侣助手两轮对话，事件引用对应轮的消息，无主人消息时结案被拒。
 
 **需求贴纸（pi-web 0867011，已部署）**：管理台右上角 📌 需求，读 NAS 上 `MR-MEM前端配合体验文档.md` 的"四、待优化项清单"表（`PI_WEB_ROADMAP_FILE`），每次打开重新解析；文档里注明了 agent 更新时保持五列格式。当前 28 项，未完成 18 项。首次统计：nutrition_execute 50 次调用 20 次出错，值得单独查。
 
@@ -197,7 +197,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 |---|---|
 | 删会话联动删记忆（`lib/memory-forget.ts`，接进 `lib/session-delete.ts`） | 删会话（含子会话）前先调 MR-Mem `/forget`，按 `session_id` 删掉引用它的记忆。**先删记忆再删文件**：MR-Mem 配了却连不上时，整个删除被拒绝，会话留着，不会出现"会话没了、记忆还在" |
 | 管理模式 `PI_WEB_MANAGE_ONLY=1`（`lib/manage-only.ts`，在 `proxy.ts` 拦截） | 拒绝在网页里起 Agent、发消息、开终端、自动起标题。Agent 只走各自的网关（带网关的工具、拦截和记忆钩子），网页只做管理 |
-| 交互产物画廊（`/manage` 页面 + `/api/manage/artifacts`） | 把配置的目录（溪月的 `workspace/generated`、`workspace/inbox`）里的文件集中显示，可按日期或会话分组。每个文件出自哪个会话是**推出来的**：会话原文里出现 `generated/<文件名>` 就算关联，不用改溪月生成文件的代码 |
+| 交互产物画廊（`/manage` 页面 + `/api/manage/artifacts`） | 把配置的目录（伴侣助手的 `workspace/generated`、`workspace/inbox`）里的文件集中显示，可按日期或会话分组。每个文件出自哪个会话是**推出来的**：会话原文里出现 `generated/<文件名>` 就算关联，不用改伴侣助手生成文件的代码 |
 | 保留 / 删除 / 待清理 | "保留"只是索引文件里的标记，**不移动文件**，会话和记忆里引用的路径不会失效；保留的文件不能删，要先取消保留。"待清理"列出没保留、并且没有会话再引用或超过 14 天的文件，**只列不删**，勾选后才删 |
 | 删会话的预览（`/api/manage/sessions/[id]/delete-preview`） | 删之前列出：连带的子会话、会删掉的记忆（`/forget` 的 dry_run）、只有这个会话引用且没保留的文件（默认勾选，可去掉） |
 
@@ -207,7 +207,7 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 - `/incognito`：无痕会话。会话只在内存里，不落会话文件；`work_memory_write` 在工具里直接跳过；回复不写进宿主账本，入站暂存处理完立刻压缩掉原文。模式写在 `chat-modes.json`，网关重启后仍是无痕。发 `/new` 退出。
 - 入站暂存 `inbound.jsonl` 启动时压缩，只留没处理完的消息（以前只追加不清理）。
 
-**实测**（全部用合成数据，没碰溪月的真实会话和文件；第二轮换成打了补丁的真向量服务代码和同结构的检查点仓库）：
+**实测**（全部用合成数据，没碰伴侣助手的真实会话和文件；第二轮换成打了补丁的真向量服务代码和同结构的检查点仓库）：
 
 - pi-web：本地起服务，配假的 MR-Mem（同样的 `/forget` 请求和返回格式）。点"保留"、删孤立文件、删会话（预览显示 1 条记忆和 2 个只属于它的文件，去掉其中一个的勾）——结果：会话文件删了、对应记忆删了、勾上的文件删了、没勾的和保留的都还在。把假 MR-Mem 停掉再删：预览提示读不到 MR-Mem、删除被拒绝、会话还在。管理模式下 `POST /api/agent/new` 和给会话发消息都返回 403。新增测试 9 项 + 上游删除/鉴权测试，共 22 项通过；类型检查只剩上游原有的 mermaid 类型声明报错。
 - 工作 bot：CLI 跑 `/new → 记一件事 → /incognito → 记一件事 → /new → 问这两件事`。无痕那条没写记忆、没有会话文件、不在入站暂存和记忆重试队列里；它建的任务照常在工作台，所以新会话能从任务里答出来。
@@ -217,20 +217,20 @@ PR：Agent-WorkBench#1（框架，草稿）← #2（WB-LIFE-01，叠在 #1 上�
 | 取舍 | 选了什么 | 没选什么 | 为什么 |
 |---|---|---|---|
 | 前端 | 改 pi-web，加一个管理页 | 自己写前端 / 塞进 WorkBench 看板 | pi-web 已有会话浏览和删除；看板要保持只读 |
-| 产物来源 | 扫会话原文里的路径推出关联 | 让生成文件的代码写元数据 | 不改溪月的生成代码；路径本来就在原文里 |
+| 产物来源 | 扫会话原文里的路径推出关联 | 让生成文件的代码写元数据 | 不改伴侣助手的生成代码；路径本来就在原文里 |
 | 保留 | 索引里打标记，文件原地不动 | 移进"收藏"目录 | 一移动，会话和记忆里的路径就失效 |
 | 清理 | 只列候选，人勾选后删 | 定时自动删 | 只认人主动删除 |
 | 删除顺序 | 先删记忆，失败就整个不删 | 先删文件、记忆失败再补 | 不留"会话没了记忆还在"的中间态，也不用补偿队列 |
 | 多来源记忆 | 还有别的会话支撑就保留，只去掉被删会话这个来源 | 整条删除 | 不能矫枉过正：删一个会话不该带走别的会话也记得的事（用户 11-17 定） |
-| 检查点对齐 | 删文件时改写溪月检查点历史、只删这些文件的内容对象 | 留在历史里 / 整库 `gc --prune=now` | 删了的文件不能再被 restore 回来；整库清理会和溪月自己的快照抢写入 |
+| 检查点对齐 | 删文件时改写伴侣助手检查点历史、只删这些文件的内容对象 | 留在历史里 / 整库 `gc --prune=now` | 删了的文件不能再被 restore 回来；整库清理会和伴侣助手自己的快照抢写入 |
 | 无痕会话里的任务 | 照常进工作台 | 一并丢弃 | 任务是工作事实不是记忆；要撤销就单独取消那个任务 |
 
 **还没做 / 要注意**：
 
-1. **没部署**。部署到 NAS 要你授权：pi-web 需要 Node ≥ 22.19；`PI_CODING_AGENT_DIR` 指向溪月的 agent 目录时，pi-web 可能会改写那里的 `settings.json` 等文件，部署前要先确认或给它一份独立的目录副本只读会话。
+1. **没部署**。部署到 NAS 要你授权：pi-web 需要 Node ≥ 22.19；`PI_CODING_AGENT_DIR` 指向伴侣助手的 agent 目录时，pi-web 可能会改写那里的 `settings.json` 等文件，部署前要先确认或给它一份独立的目录副本只读会话。
 2. **多来源记忆（已部署 2026-11-18）**：MR-Mem `/forget` 改成"只由这个会话支撑的记忆删除；还有别的会话支撑的保留，只去掉这个来源"。预览分两栏列出。改动是 NAS 向量服务的补丁（pi-web `deploy/mrmem-vector/`），本地用真服务代码 + 临时库测过。11-18 部署到 NAS `mrmem-vector`：原文件备份为 `service.py.bak-20261118-forget-keep-shared`，重启后 healthy，dry_run 返回带 `detached` 的新格式。回滚：把备份拷回 `service.py` 再重启容器。
-3. **检查点对齐（已做）**：从画廊删文件时，同时改写溪月 `.workspace-checkpoints.git` 的历史：从第一个含这些文件的快照起逐个重建（提交信息、作者、时间不变），分支用比较交换更新（溪月同时存快照就重试），从索引去掉，再只删除这些文件、且没有别处再用到的内容对象。失败的留在待办里，下次删除时重试。之后的快照 id 会变，溪月以前给过的旧 id 无法再 restore。本地用同结构的仓库测过（`git fsck` 无损坏），NAS 上溪月现有 108 个快照，未实测。
+3. **检查点对齐（已做）**：从画廊删文件时，同时改写伴侣助手 `.workspace-checkpoints.git` 的历史：从第一个含这些文件的快照起逐个重建（提交信息、作者、时间不变），分支用比较交换更新（伴侣助手同时存快照就重试），从索引去掉，再只删除这些文件、且没有别处再用到的内容对象。失败的留在待办里，下次删除时重试。之后的快照 id 会变，伴侣助手以前给过的旧 id 无法再 restore。本地用同结构的仓库测过（`git fsck` 无损坏），NAS 上伴侣助手现有 108 个快照，未实测。
    - 还没处理：快照的提交信息里带着用户原话的前 60 个字（`用户：…`），删会话时不会改写这些提交信息。
-4. 删会话后，如果溪月网关还有这个会话的记忆写入在排队，可能会在 `/forget` 之后又写回来。
+4. 删会话后，如果伴侣助手网关还有这个会话的记忆写入在排队，可能会在 `/forget` 之后又写回来。
 5. pi-web 侧边栏原有的删除按钮也会联动删记忆，但没有预览；需要预览就从 `/manage` 删。
-6. 溪月那边的无痕会话已有（`SessionManager.inMemory`），这次没动溪月网关。
+6. 伴侣助手那边的无痕会话已有（`SessionManager.inMemory`），这次没动伴侣助手网关。

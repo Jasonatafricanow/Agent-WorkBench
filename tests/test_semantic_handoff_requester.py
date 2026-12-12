@@ -25,7 +25,7 @@ class SemanticHandoffAndRequesterTests(unittest.TestCase):
         self.now = "2026-12-02T12:00:00Z"
         with write_transaction(self.db) as c:
             c.execute("INSERT INTO principals VALUES('owner','主人','human',1,?)", (self.now,))
-            c.execute("INSERT INTO principals VALUES('gao','高老师','human',1,?)", (self.now,))
+            c.execute("INSERT INTO principals VALUES('gao','请求人','human',1,?)", (self.now,))
             c.execute("INSERT INTO workspaces VALUES('work','工作','owner','Asia/Shanghai',?)", (self.now,))
             c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
             c.execute("INSERT INTO memberships VALUES('work','gao','requester',1)")

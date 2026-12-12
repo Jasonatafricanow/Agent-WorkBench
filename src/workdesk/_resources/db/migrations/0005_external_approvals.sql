@@ -1,4 +1,4 @@
--- 0005: approvals the owner gave in another system's flow (e.g. a Facetide review passphrase in Xiyue).
+-- 0005: approvals the owner gave in another system's flow (e.g. a Facetide review passphrase via the companion).
 -- Audit only: the record says who approved what payload, citing the owner's own message; it grants nothing.
 CREATE TABLE IF NOT EXISTS external_approvals (
   id TEXT PRIMARY KEY,

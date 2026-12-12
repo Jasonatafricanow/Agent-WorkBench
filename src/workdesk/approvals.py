@@ -236,7 +236,7 @@ class ApprovalService:
         with write_transaction(self._db) as conn:
             if item_kind == "card":
                 if not approval_ref or not conn.execute(
-                        "SELECT 1 FROM external_approvals WHERE workspace_id=? AND id=? AND system='xiyue-vault'",
+                        "SELECT 1 FROM external_approvals WHERE workspace_id=? AND id=? AND system IN ('companion-vault', 'vault')",
                         (owner.workspace_id, approval_ref)).fetchone():
                     raise EvidenceRequired("a card use must cite the owner's recorded approval")
             use_id = f"cru-{uuid.uuid4().hex}"

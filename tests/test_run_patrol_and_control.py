@@ -270,21 +270,21 @@ class RunControlAndPatrolTests(unittest.TestCase):
         from workdesk.identity import bind_identity
 
         now = "2026-12-10T10:00:00Z"
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="owner-tg-1", principal_id="owner")
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="owner-tg-1", principal_id="owner")
         with closing(connect(self.db)) as conn, conn:
             conn.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('req1','Req','human',?)", (now,))
             conn.execute("INSERT INTO memberships(workspace_id,principal_id,role) VALUES('work','req1','requester')")
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="req-tg-1", principal_id="req1")
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="req-tg-1", principal_id="req1")
 
         app = WorkbenchApp(
             self.db,
             host_token="h" * 32,
             companion_token="c" * 32,
-            companion_bot_id="xiyue",
+            companion_bot_id="companion",
             clock=lambda: now,
         )
-        owner_ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "owner-tg-1"}
-        req_ident = {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "req-tg-1"}
+        owner_ident = {"provider": "telegram", "bot_id": "companion", "external_user_id": "owner-tg-1"}
+        req_ident = {"provider": "telegram", "bot_id": "companion", "external_user_id": "req-tg-1"}
 
         self.assertTrue(app.check_companion("Bearer " + "c" * 32, "/v1/executor/runs", {"identity": owner_ident}))
         self.assertTrue(app.check_companion("Bearer " + "c" * 32, "/v1/executor/control", {"identity": owner_ident}))
@@ -299,27 +299,27 @@ class RunControlAndPatrolTests(unittest.TestCase):
         msg_ref = app.handle("/v1/companion/message", {
             "workspace_id": "work",
             "platform": "telegram",
-            "bot_id": "xiyue",
+            "bot_id": "companion",
             "update_id": "upd-delegate-1",
             "chat_id": "owner-tg-1",
             "message_id": "m-del-1",
             "external_user_id": "owner-tg-1",
-            "raw_source_ref": "tg://xiyue/owner-tg-1/m-del-1",
+            "raw_source_ref": "tg://companion/owner-tg-1/m-del-1",
         })["source_ref"]
         delegated = app.handle("/v1/tools/change_tasks", {
             "workspace_id": "work",
             "identity": owner_ident,
-            "idempotency_key": "xiyue:delegate-test-1",
+            "idempotency_key": "companion:delegate-test-1",
             "operations": [
                 {
                     "op": "create_task",
                     "ref": "t",
-                    "title": "Xiyue delegated task",
+                    "title": "Companion delegated task",
                     "state": "READY",
                     "priority": 1,
                     "evidence_type": "explicit_user",
                     "source_ref": msg_ref,
-                    "reason": "owner asked xiyue to delegate to agy",
+                    "reason": "owner asked companion to delegate to agy",
                 },
                 {
                     "op": "assign_responsibility",
@@ -341,10 +341,10 @@ class RunControlAndPatrolTests(unittest.TestCase):
             "identity": owner_ident,
             "assignment_id": self.assignment_id,
             "action": "wrap_up",
-            "reason": "xiyue companion patrol",
+            "reason": "companion companion patrol",
         })
         self.assertEqual(ctrl["action"], "wrap_up")
-        self.assertEqual(ctrl["requested_by"], "companion:xiyue:owner")
+        self.assertEqual(ctrl["requested_by"], "companion:companion:owner")
 
         with self.assertRaises(Forbidden):
             app.handle("/v1/executor/runs", {"workspace_id": "work", "identity": req_ident})

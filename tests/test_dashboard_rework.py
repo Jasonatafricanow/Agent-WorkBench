@@ -255,7 +255,7 @@ class PublicPagesCarryMastheadTests(Fixture):
         self.assertNotIn("text/html", bad_render)
 
         with closing(sqlite3.connect(self.db)) as c, c:
-            c.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('gao','高老师','human',?)", (NOW,))
+            c.execute("INSERT INTO principals(id,display_name,kind,created_at) VALUES('gao','请求人','human',?)", (NOW,))
             c.execute("INSERT INTO memberships(workspace_id,principal_id,role) VALUES('ws','gao','requester')")
         DelegationProfileAdmin(self.db).publish(
             owner=self.actor, work_class=executors.REPORT_WORK_CLASS,

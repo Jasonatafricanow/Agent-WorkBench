@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createMindRuntimeCompanion, stripMrIrFallback } from '../host/xiyue-companion/mind_runtime.mjs';
+import { createMindRuntimeCompanion, stripMrIrFallback } from '../host/mind-runtime-companion/mind_runtime.mjs';
 
 function startJsonServer(handler) {
   const srv = http.createServer((req, res) => {
@@ -94,7 +94,7 @@ test('getStaticPromptContract caches in memory and beginTurn/commitTurn/abortTur
     const companion = createMindRuntimeCompanion({
       mrUrl: mr.url,
       mrToken: 'mr-tok-1',
-      agentId: 'xiyue',
+      agentId: 'companion',
     });
 
     // 1. Static prompt contract fetched once and memoized
@@ -136,7 +136,7 @@ test('getStaticPromptContract caches in memory and beginTurn/commitTurn/abortTur
     assert.deepEqual(aborted, { ok: true });
     const abortCall = calls.find(c => c.url === '/v1/turns/abort');
     assert.deepEqual(abortCall.body, {
-      agent_id: 'xiyue',
+      agent_id: 'companion',
       interaction_id: 'ix-101',
       reason: 'llm_timeout',
     });
@@ -202,7 +202,7 @@ test('runProactivePulse handles rewrite -> accept -> WorkBench enqueue full loop
       return {
         body: {
           ok: true,
-          agent_id: 'xiyue',
+          agent_id: 'companion',
           wake: {
             wake_id: 'wake-77',
             runtime_id: 'rt-1',
@@ -212,7 +212,7 @@ test('runProactivePulse handles rewrite -> accept -> WorkBench enqueue full loop
             interaction_id: 'ix-p1',
             woken_at: '2026-12-09T09:00:00Z',
           },
-          workbench_dedupe_key: 'mr-proactive:xiyue:wake-77',
+          workbench_dedupe_key: 'mr-proactive:companion:wake-77',
         },
       };
     }
@@ -263,7 +263,7 @@ test('runProactivePulse handles rewrite -> accept -> WorkBench enqueue full loop
     const companion = createMindRuntimeCompanion({
       mrUrl: mr.url,
       mrToken: 'mr-secret',
-      agentId: 'xiyue',
+      agentId: 'companion',
       workbenchUrl: wb.url,
       workbenchHostToken: 'wb-host-secret',
       workbenchWorkspace: 'work',
@@ -282,7 +282,7 @@ test('runProactivePulse handles rewrite -> accept -> WorkBench enqueue full loop
     assert.equal(out.triggered, true);
     assert.equal(out.wakeId, 'wake-77');
     assert.equal(out.prose, '外面刚下了点小雨，你那边忙完没？');
-    assert.equal(out.dedupeKey, 'mr-proactive:xiyue:wake-77');
+    assert.equal(out.dedupeKey, 'mr-proactive:companion:wake-77');
     assert.deepEqual(out.delivery, { delivery_id: 'dlv-out-77', status: 'pending' });
 
     // Verify 2 generation attempts with violations forwarded on attempt 2
@@ -308,12 +308,12 @@ test('runProactivePulse handles rewrite -> accept -> WorkBench enqueue full loop
       workspace_id: 'work',
       recipient_id: 'owner',
       channel: 'telegram',
-      dedupe_key: 'mr-proactive:xiyue:wake-77',
+      dedupe_key: 'mr-proactive:companion:wake-77',
       payload: {
         kind: 'mr_proactive',
         text: '外面刚下了点小雨，你那边忙完没？',
         mr_proactive: {
-          agent_id: 'xiyue',
+          agent_id: 'companion',
           wake_id: 'wake-77',
         },
       },
@@ -332,12 +332,12 @@ test('runProactivePulse aborts wake when rewrite is exhausted or WorkBench enque
   const mr = await startJsonServer(({ url, body }) => {
     if (url === '/v1/ticks') {
       if (mode === 'no_wake') {
-        return { body: { ok: true, agent_id: 'xiyue', wake: null, workbench_dedupe_key: null } };
+        return { body: { ok: true, agent_id: 'assistant', wake: null, workbench_dedupe_key: null } };
       }
       return {
         body: {
           ok: true,
-          agent_id: 'xiyue',
+          agent_id: 'assistant',
           wake: {
             wake_id: `wake-${mode}`,
             runtime_id: 'rt-1',
@@ -347,7 +347,7 @@ test('runProactivePulse aborts wake when rewrite is exhausted or WorkBench enque
             interaction_id: 'ix-p2',
             woken_at: '2026-12-09T09:00:00Z',
           },
-          workbench_dedupe_key: `mr-proactive:xiyue:wake-${mode}`,
+          workbench_dedupe_key: `mr-proactive:assistant:wake-${mode}`,
         },
       };
     }
@@ -391,7 +391,7 @@ test('runProactivePulse aborts wake when rewrite is exhausted or WorkBench enque
     assert.equal(r1.triggered, false);
     assert.equal(r1.reason, 'guard_blocked');
     assert.deepEqual(aborts[0], {
-      agent_id: 'xiyue',
+      agent_id: 'assistant',
       wake_id: 'wake-rewrite_exhausted',
       reason: 'guard_rewrite_exhausted',
     });
@@ -402,7 +402,7 @@ test('runProactivePulse aborts wake when rewrite is exhausted or WorkBench enque
     assert.equal(r2.triggered, false);
     assert.equal(r2.reason, 'workbench_enqueue_failed');
     assert.deepEqual(aborts[1], {
-      agent_id: 'xiyue',
+      agent_id: 'assistant',
       wake_id: 'wake-wb_fail',
       reason: 'workbench_enqueue_failed',
     });

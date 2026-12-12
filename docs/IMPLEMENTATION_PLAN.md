@@ -7,7 +7,7 @@
 - 固定项目为独立仓库 `agent-workbench`；MR-Mem/主体 MR 作为外部依赖，**不要新业务代码进入 MR-Mem 内核**。
 - 核查 NAS 实际部署环境、容器卷、备份方式、Tailscale 入口和目前承载 Telegram 的 Agent Runtime；锁定可用 Python、MR-Mem commit、真实宿主 RawSource/SourceRef 接口。
 - 做 adapter capability inventory：MR-Mem 的 `SemanticAdmissionService`、`SourceRefReader`、`PathAReader` 是否实际可接；哪些需要在 Host 层补一个薄适配器，哪些完全不用碰。
-- 定稿真实用户 ID、workspace 划分、Owner/高老师及其他 Agent 权限；密钥在 secret store，不进配置示例/Git。
+- 定稿真实用户 ID、workspace 划分、Owner/请求人及其他 Agent 权限；密钥在 secret store，不进配置示例/Git。
 
 **Gate**：部署拓扑、真实连接端点和权限模型都已在配置表落地；不得假设 AML HTTP 就是宿主接口。
 
@@ -72,7 +72,7 @@
 ## Phase 6 — 时间调度与通知
 
 - scheduler 从 reminders 原子领取 due 触发，按租约/退避/最大重试处理；离线后恢复补扫 overdue。
-- 默认“提醒 owner 去催”，自动给高老师催促需显式授权；阻塞解除或等待结果到达自动取消相应提醒。
+- 默认“提醒 owner 去催”，自动给请求人催促需显式授权；阻塞解除或等待结果到达自动取消相应提醒。
 - 发送通过 delivery_outbox，保存 provider_message_id 和失败原因；网络模糊结果单独归 `unknown`，不胡乱无限重试。
 - 提供静默时段、时区、节流和失败通知；以消息标记“提醒已发送/待核验”，不把已发当已读。
 

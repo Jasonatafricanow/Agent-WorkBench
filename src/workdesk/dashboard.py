@@ -1163,10 +1163,10 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     return f"{mob_quick}{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}"
 
 
-# The xiyue-* prefixes are fixed source ids written by the household assistant's gateway; the label uses
-# whatever the household calls that assistant (panel_base.assistant_name), not a name in the code.
+# The companion-* prefixes are fixed source ids written by the companion assistant's gateway; the label uses
+# whatever the workspace calls that assistant (panel_base.assistant_name), not a hardcoded name in code.
 SOURCE_WORDS = (("tg://", "Telegram"), ("owner-web:", "网页工作台"), ("claude-code:", "Claude Code"),
-                ("xiyue-automation:", "{assistant}定时任务"), ("xiyue_todo", "{assistant}旧待办"))
+                ("companion-automation:", "{assistant}定时任务"), ("companion_todo", "{assistant}旧待办"))
 
 
 def _source_word(ref: str | None) -> str:

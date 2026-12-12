@@ -52,7 +52,7 @@ WAITING 与 BLOCKED 有差别：等待反馈本身是一项可追踪的承诺，
 
 任务统一支持：`official_due_at`、`soft_due_at`、`planned_start_at`、`completed_at`，并在日历动作中维护 `follow_up_at`（更准确的实现放在 Reminder/Dependency）。进度不要滥用百分比；`done_summary` 记录已做事项，`next_action` 记录可执行的下一步；日期变更和延期理由要写 task_event。延期原因类型 `external_wait | reprioritized | underestimated | blocked | unavailable | scope_changed | other`，同时保留原话摘要，切忌模型擅自归因。
 
-例：“先不做了，等高老师回复；周三没反馈提醒我” => 任务可能变成 WAITING，创建 `external_response` 依赖，将 follow_up 安排为该用户时区的指定周三；如果“周三”有歧义，按消息发生时间的下一次周三提出具体日期，并在确认后生效。若完成通知需要发送给高老师，必须确认消息已被外部传输层接受，不能因为模型说“已发送”就置为完成。
+例：“先不做了，等请求人回复；周三没反馈提醒我” => 任务可能变成 WAITING，创建 `external_response` 依赖，将 follow_up 安排为该用户时区的指定周三；如果“周三”有歧义，按消息发生时间的下一次周三提出具体日期，并在确认后生效。若完成通知需要发送给请求人，必须确认消息已被外部传输层接受，不能因为模型说“已发送”就置为完成。
 
 ## 4. 最小 Agent 工具面
 
@@ -75,10 +75,10 @@ WAITING 与 BLOCKED 有差别：等待反馈本身是一项可追踪的承诺，
   "idempotency_key": "tg:bot-A:chat-55:message-391:extract-v1",
   "operations": [
     {"op":"transition","task_id":"task-123","expected_version":5,
-     "to":"WAITING","reason":"初稿已交，等待高老师反馈",
+     "to":"WAITING","reason":"初稿已交，等待请求人反馈",
      "evidence_type":"explicit_user","source_ref":"tg://bot-A/55/391"},
     {"op":"add_dependency","task_id":"task-123","kind":"external_response",
-     "awaited_outcome":"高老师反馈初稿","responsible_principal_id":"principal-gao"},
+     "awaited_outcome":"请求人反馈初稿","responsible_principal_id":"principal-req"},
     {"op":"set_reminder","task_id":"task-123","local_at":"2026-11-18T10:00:00",
      "timezone":"Asia/Shanghai","recipient_principal_id":"principal-owner",
      "condition":"if_still_waiting","action":"remind_owner_to_follow_up"}
@@ -86,7 +86,7 @@ WAITING 与 BLOCKED 有差别：等待反馈本身是一项可追踪的承诺，
 }
 ```
 
-对外 Agent 不开放任意 `set_focus`/修改 owner 私人任务的权能；高老师请求只允许创建属于可见 shared 范围的任务或查询自己有权访问的状态。
+对外 Agent 不开放任意 `set_focus`/修改 owner 私人任务的权能；请求人请求只允许创建属于可见 shared 范围的任务或查询自己有权访问的状态。
 
 ## 4.1 责任与渐进式自主权
 
@@ -124,7 +124,7 @@ Telegram update -> verify bot/secret/user/chat -> durable inbox receipt
 
 ## 6. Scheduler 的具体语义
 
-每个 reminder 维护 `scheduled_for`、`condition`、`recipient`、`channel`、`status`、`attempts`、`lease_until`、`dedupe_key`。cron/定时 worker 根据 UTC 领取 due 项；在领取和发送前确认任务状态与依赖仍满足触发条件。`if_still_waiting` 在已解决/取消时关闭而不发送。默认向 owner 提醒“应该跟进谁”，**不在缺少明确授权时主动向高老师发送催促**。用户可逐项授权自动催促、提醒窗口、重复上限和静默时段；静默期推迟但不清除提醒。
+每个 reminder 维护 `scheduled_for`、`condition`、`recipient`、`channel`、`status`、`attempts`、`lease_until`、`dedupe_key`。cron/定时 worker 根据 UTC 领取 due 项；在领取和发送前确认任务状态与依赖仍满足触发条件。`if_still_waiting` 在已解决/取消时关闭而不发送。默认向 owner 提醒“应该跟进谁”，**不在缺少明确授权时主动向请求人发送催促**。用户可逐项授权自动催促、提醒窗口、重复上限和静默时段；静默期推迟但不清除提醒。
 
 - 当天截止、提前 N 天、soft_due 到期、等待外部反馈逾期为不同提醒种类；避免一个日期重复轰炸。
 - 完成任务/依赖解决，取消相关提醒或重新计算下一轮；不能保留僵尸提醒。

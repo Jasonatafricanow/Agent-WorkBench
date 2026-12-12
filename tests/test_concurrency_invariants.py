@@ -243,7 +243,7 @@ class MigrationPreStepTests(unittest.TestCase):
                 c.execute("INSERT INTO workspaces VALUES('ws','W','o','UTC',?)", (NOW,))
                 c.execute("INSERT INTO tasks(id,workspace_id,title,created_at,updated_at) VALUES('t-keep','ws','Keep Me',?,?)", (NOW, NOW))
                 c.execute("""INSERT INTO credential_uses(id,workspace_id,item_ref,item_kind,host,field,recorded_by,used_at)
-                             VALUES('cu1','ws','ref1','login','example.com','user','xiyue',?)""", (NOW,))
+                             VALUES('cu1','ws','ref1','login','example.com','user','companion',?)""", (NOW,))
                 _wake(c, "ex1", "leased", "executor:exec-claude:1")
                 _wake(c, "ex2", "leased", "executor:exec-agy:1")
                 _wake(c, "bg-old", "leased", updated_at="2026-11-17T01:00:00Z")
