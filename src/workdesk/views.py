@@ -184,13 +184,24 @@ TIMELINE_KIND_GROUPS = {
 }
 
 
+_NON_STANDING_SQL = (
+    " AND t.title NOT LIKE '% 开发进度'"
+    " AND NOT EXISTS (SELECT 1 FROM coding_device_clients c"
+    " WHERE c.workspace_id=t.workspace_id AND c.card_id=t.id)"
+)
+
+
 def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
              project_id: str | None = None, requester_id: str | None = None,
-             kind_group: str | None = None, limit: int = 300) -> dict:
+             kind_group: str | None = None, limit: int = 300,
+             exclude_standing: bool = False) -> dict:
     """Task history (created, changed, delayed, delivered, done...) plus Agent runs, newest first.
 
     kind_group narrows to a broad bucket (progress/state/handoff/deliverable/waiting/run). "run" means
     only Agent execution records; the other groups suppress the agent_runs section.
+    When exclude_standing=True, standing coding-progress cards are excluded at the SQL layer so they
+    cannot crowd out business task changes. Even when exclude_standing=False, standing-card events are
+    capped separately so high-frequency coding heartbeats never starve real task history.
     """
     start, end = _window(start, end)
     if type(limit) is not int or not 1 <= limit <= 1000:
@@ -213,14 +224,32 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
         if kind_group == "run":  # skip the task_events query entirely
             rows = []
         else:
-            rows = conn.execute(
-                f"""SELECT e.id, e.task_id, t.title, t.state AS task_state, t.created_at AS task_created_at, e.kind,
-                           t.goal AS task_goal, t.next_action AS task_next,
-                           e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,
-                           e.occurred_at FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
-                    WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow} {kind_clause}
-                    ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?""",
-                (actor.workspace_id, start, end, *scope_args, *narrow_args, *kind_args, limit)).fetchall()
+            base_select = (
+                "SELECT e.id, e.task_id, t.title, t.state AS task_state, t.created_at AS task_created_at, e.kind,"
+                " t.goal AS task_goal, t.next_action AS task_next,"
+                " e.actor_id, e.reason, e.evidence_type, e.source_ref, e.after_json,"
+                " e.occurred_at, e.rowid AS _rowid"
+                " FROM task_events e JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id"
+                f" WHERE e.workspace_id=? AND e.occurred_at >= ? AND e.occurred_at < ? {scope} {narrow} {kind_clause}"
+            )
+            base_args = (actor.workspace_id, start, end, *scope_args, *narrow_args, *kind_args)
+            rows = list(conn.execute(
+                base_select + _NON_STANDING_SQL + " ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?",
+                (*base_args, limit)).fetchall())
+            if not exclude_standing:
+                standing_sql = (
+                    " AND (t.title LIKE '% 开发进度' OR EXISTS ("
+                    "SELECT 1 FROM coding_device_clients c"
+                    " WHERE c.workspace_id=t.workspace_id AND c.card_id=t.id))"
+                )
+                standing_cap = min(limit, 80)
+                standing_rows = list(conn.execute(
+                    base_select + standing_sql + " ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?",
+                    (*base_args, standing_cap)).fetchall())
+                if standing_rows:
+                    rows.extend(standing_rows)
+                    rows.sort(key=lambda r: (r["occurred_at"], r["_rowid"]), reverse=True)
+                    rows = rows[:limit]
         items = []
         for r in rows:
             after = json.loads(r["after_json"] or "{}") if r["after_json"] else {}
@@ -253,13 +282,14 @@ def timeline(database: str | Path, *, actor: ActorContext, start: str, end: str,
             items.append(item)
         skip_runs = kind_group is not None and kind_group != "run"
         if member and not skip_runs:  # Agent execution record: background Runs that touched a task
+            run_standing = _NON_STANDING_SQL if exclude_standing else ""
             for r in conn.execute(
                     f"""SELECT w.id, w.kind, w.status, w.host_run_ref, w.updated_at, t.id AS task_id, t.title,
                                t.state AS task_state, t.created_at AS task_created_at
                         FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
                         WHERE w.workspace_id=? AND w.status IN ('completed','failed','unknown')
                         AND COALESCE(w.host_run_ref,'') NOT IN ('inline','approval-command')
-                        AND w.updated_at >= ? AND w.updated_at < ? {where} LIMIT ?""",
+                        AND w.updated_at >= ? AND w.updated_at < ? {where} {run_standing} LIMIT ?""",
                     (actor.workspace_id, start, end, *args, limit)):
                 items.append({"type": "agent_run", "at": r["updated_at"], "local_date": _day(r["updated_at"], tz),
                               "wake_event_id": r["id"], "task_id": r["task_id"], "title": r["title"],
@@ -556,6 +586,13 @@ def companion_pending(database: str | Path, *, actor: ActorContext, bot_id: str,
                  AND NOT EXISTS (
                    SELECT 1 FROM message_links ml
                    WHERE ml.workspace_id=i.workspace_id AND ml.inbox_id=i.id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM task_events te
+                   WHERE te.workspace_id=i.workspace_id
+                     AND (te.source_ref = i.raw_source_ref
+                          OR EXISTS (SELECT 1 FROM inbox_revisions ir
+                                     WHERE ir.inbox_id=i.id AND ir.raw_source_ref=te.source_ref))
                  )
                ORDER BY i.received_at DESC LIMIT ?""",
             (actor.workspace_id, bot_id, cutoff, limit)).fetchall()

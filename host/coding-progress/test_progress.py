@@ -108,6 +108,43 @@ class CodingProgress(unittest.TestCase):
             self.assertEqual(calls, ["revoked", "feed"])
             self.assertEqual(db.execute("SELECT error FROM outbox WHERE id='revoked'").fetchone()[0], "404")
 
+    def test_standing_card_is_throttled_and_coalesced_while_business_tasks_flush_immediately(self):
+        config = {"assignments": {"codex": "feed"}, "standing_min_interval_seconds": 1800}
+        sent_reports = []
+        def endpoint(config, agent, action, data):
+            if action == "inbox":
+                return {"assignments": [
+                    {"assignment_id": "feed", "status": "leased"},
+                    {"assignment_id": "biz-1", "status": "leased"},
+                ]}
+            sent_reports.append(dict(data))
+            return {"assignment_id": data["assignment_id"], "event_id": f"evt-{len(sent_reports)}"}
+
+        with database(self.home / "queue.sqlite") as db:
+            # First standing push at t=1000 goes through immediately.
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body) VALUES('s1','codex','sess1','feed','【projA】会话 sess1\nstep 1')")
+            db.commit()
+            self.assertEqual(flush(db, config, endpoint, now=1000)["sent"], 1)
+            self.assertEqual(len(sent_reports), 1)
+
+            # Subsequent standing pushes within 1800s are held, while a business task flushes immediately.
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body) VALUES('s2','codex','sess1','feed','【projA】会话 sess1\nstep 2')")
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body) VALUES('s3','codex','sess1','feed','【projA】会话 sess1\nstep 3')")
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body) VALUES('b1','codex','sess2','biz-1','real task progress')")
+            db.commit()
+            self.assertEqual(flush(db, config, endpoint, now=1300)["sent"], 1)
+            self.assertEqual(sent_reports[-1]["assignment_id"], "biz-1")
+            # s2 and s3 remain unsent until interval elapses.
+            unsent = db.execute("SELECT COUNT(*) FROM outbox WHERE sent IS NULL").fetchone()[0]
+            self.assertEqual(unsent, 2)
+
+            # After 1800s, s2 and s3 coalesce into ONE report keeping latest snapshot (step 3) and both mark sent.
+            self.assertEqual(flush(db, config, endpoint, now=2900)["sent"], 1)
+            self.assertEqual(sent_reports[-1]["assignment_id"], "feed")
+            self.assertIn("step 3", sent_reports[-1]["text"])
+            self.assertNotIn("step 2", sent_reports[-1]["text"])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox WHERE sent IS NULL").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

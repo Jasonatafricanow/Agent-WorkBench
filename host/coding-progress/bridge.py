@@ -192,28 +192,51 @@ def http_call(config, agent, action, data):
     return result
 
 
-def flush(db, config, call=http_call):
+def _standing_body_key(item) -> str:
+    first_line = (item["body"] or "").splitlines()[0] if item["body"] else ""
+    return f"{item['session'] or ''}|{first_line[:60]}"
+
+
+def flush(db, config, call=http_call, now=None):
+    now = time.time() if now is None else float(now)
     sent = 0
     errors = {}
+    standing_map = config.get("assignments") or {}
+    min_interval = int(config.get("standing_min_interval_seconds", 1800))
     for agent in principals(config):
         items = db.execute("SELECT * FROM outbox WHERE agent=? AND sent IS NULL AND COALESCE(error,'') NOT IN ('404','409','422') ORDER BY rowid",
                            (agent,)).fetchall()
         if not items:
             continue
-        assignments = {}
+        standing_aid = standing_map.get(agent)
+        standing_items = []
+        business_items = []
         for item in items:
-            assignment = item["assignment"] or config.get("assignments", {}).get(agent)
+            assignment = item["assignment"] or standing_aid
+            if standing_aid and assignment == standing_aid and not item["final"]:
+                standing_items.append(item)
+            else:
+                business_items.append(item)
+        assignments = {}
+
+        def _ensure_claimed(aid):
+            if aid not in assignments:
+                # A successful report can be replayed even after a final report closed its lease.
+                jobs = call(config, agent, "inbox", {})["assignments"]
+                job = next((j for j in jobs if j["assignment_id"] == aid), None)
+                if job and job["status"] == "pending":
+                    call(config, agent, "claim", {"assignment_id": aid, "idempotency_key": "claim-" + aid})
+                assignments[aid] = True
+
+        # 1) Flush real business task assignments immediately, one by one.
+        transport_failed = False
+        for item in business_items:
+            assignment = item["assignment"] or standing_aid
             if not assignment:
                 errors[agent] = "missing assignment"
                 continue
             try:
-                if assignment not in assignments:
-                    # A successful report can be replayed even after a final report closed its lease.
-                    jobs = call(config, agent, "inbox", {})["assignments"]
-                    job = next((j for j in jobs if j["assignment_id"] == assignment), None)
-                    if job and job["status"] == "pending":
-                        call(config, agent, "claim", {"assignment_id": assignment, "idempotency_key": "claim-" + assignment})
-                    assignments[assignment] = True
+                _ensure_claimed(assignment)
                 result = call(config, agent, "report", {"assignment_id": assignment, "idempotency_key": "progress-" + item["id"],
                                                         "text": item["body"], "final": bool(item["final"])})
                 if result["assignment_id"] != assignment:
@@ -226,7 +249,43 @@ def flush(db, config, call=http_call):
                 db.commit()
                 errors[agent] = str(exc.status)
                 if exc.status not in (404, 409, 422):
+                    transport_failed = True
                     break
+
+        # 2) Throttle & coalesce standing progress-card pushes so they never spam every scan tick.
+        if standing_items and not transport_failed and config.get("standing_progress_enabled", True):
+            meta_key = f"standing_flush:{agent}"
+            last_row = db.execute("SELECT value FROM metadata WHERE name=?", (meta_key,)).fetchone()
+            last_ts = float(last_row[0]) if last_row else None
+            if last_ts is not None and min_interval > 0 and (now - last_ts) < min_interval:
+                continue
+            # Keep only the latest snapshot per (session, project header) within the batch.
+            latest_by_key = {}
+            for it in standing_items:
+                latest_by_key[_standing_body_key(it)] = it
+            coalesced = list(latest_by_key.values())
+            combined_body = "\n\n".join(it["body"] for it in coalesced if it["body"])
+            batch_id = standing_items[0]["id"] if len(standing_items) == 1 else digest("standing", *[it["id"] for it in standing_items])
+            try:
+                _ensure_claimed(standing_aid)
+                result = call(config, agent, "report", {
+                    "assignment_id": standing_aid,
+                    "idempotency_key": "progress-" + batch_id,
+                    "text": combined_body,
+                    "final": False,
+                })
+                if result["assignment_id"] != standing_aid:
+                    raise TransportError("assignment mismatch")
+                for it in standing_items:
+                    db.execute("UPDATE outbox SET sent=?,error=NULL WHERE id=?", (result["event_id"], it["id"]))
+                db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (meta_key, str(now)))
+                db.commit()
+                sent += 1
+            except TransportError as exc:
+                for it in standing_items:
+                    db.execute("UPDATE outbox SET error=? WHERE id=?", (str(exc.status), it["id"]))
+                db.commit()
+                errors[agent] = str(exc.status)
     return {"sent": sent, "errors": errors}
 
 
