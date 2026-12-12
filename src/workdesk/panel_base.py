@@ -56,6 +56,7 @@ PB_CSS = r"""
 /* --------------- Shared WorkBench B+C sheet (2026-12-06 unified rework) --------------- */
 .wd-sheet{max-width:1340px;margin:0 auto;padding:32px 32px 80px;color:var(--pb-ink);overflow-x:clip;
   font:var(--pb-fs)/1.55 var(--pb-font);-webkit-font-smoothing:antialiased}
+@media (min-width:1680px){.wd-sheet{max-width:1540px}}
 body{background:var(--pb-bg)}
 input[type=hidden]{display:none!important}
 
