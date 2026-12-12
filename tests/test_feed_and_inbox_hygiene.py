@@ -53,6 +53,7 @@ class FeedAndInboxHygieneTests(test_owner_console.OwnerConsoleTests):
         self.apply(self.owner, "close-done-dlv", {
             "op": "transition", "task_id": tid_done, "expected_version": 1, "to": "DONE",
             "evidence_type": "explicit_user", "source_ref": "owner-web:done", "reason": "验收完成",
+            "waive_acceptance": "历史数据：交付物未走验收即结案",  # the acceptance gate (ADR-0005) needs an explicit waiver
         })
         ov = self.app.tasks.overview(actor=self.owner, limit=50)
         pending_ids = [d["id"] for d in ov["deliverables_pending"]]

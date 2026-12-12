@@ -1,6 +1,7 @@
 """Scoped stdio MCP server for Codex, Claude Code, and Antigravity (agy) with peer handoff & delegation."""
 import argparse
 import base64
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,11 @@ def server(agent):
         "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
         "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
         "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
-        "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification."))
+        "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification. "
+        "You only ever act as yourself: never write WorkBench data as the owner and never read or write the WorkBench database or its "
+        "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
+        "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
+        "Closing a task needs its deliverables accepted by the owner; you cannot waive that."))
 
     def native_session(value):
         key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
@@ -222,6 +227,58 @@ def server(agent):
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "ask_human", payload)
+
+    @mcp.tool()
+    def task_query(kind: str, task_id: str = "", states: list[str] | None = None, since: str = "",
+                   until: str = "", time_field: str = "updated_at", kinds: list[str] | None = None,
+                   actor_id: str = "", channel: str = "", statuses: list[str] | None = None,
+                   limit: int = 50) -> dict:
+        """Read-only WorkBench query (needs the owner's audit_read grant). kind: get_task (task + all events +
+        deliverables) | list_tasks (filter by states, since/until on time_field) | events (filter by task_id,
+        actor_id, channel, kinds, since/until) | deliverables (filter by statuses, since). Times are UTC ...Z.
+        Use this instead of reading the WorkBench database over a shell."""
+        body: dict = {"kind": kind, "limit": limit}
+        for key, value in (("task_id", task_id), ("since", since), ("until", until), ("actor_id", actor_id),
+                           ("channel", channel)):
+            if value:
+                body[key] = value
+        if kind == "list_tasks":
+            body["time_field"] = time_field
+        for key, value in (("states", states), ("kinds", kinds), ("statuses", statuses)):
+            if value:
+                body[key] = value
+        return http_call(settings(), agent, "task_query", body)
+
+    @mcp.tool()
+    def propose_ops(assignment_id: str, summary: str, operations: list[dict], expires_hours: int = 24,
+                    request_id: str = "") -> dict:
+        """Propose a batch of WorkBench data changes (other tasks' states, backfills, cleanups) for the owner to
+        approve. You never write as the owner. Each operation is a WorkBench op object such as
+        {"op":"transition","task_id":...,"expected_version":N,"to":"READY","reason":...}; allowed ops:
+        create_task, patch_task, transition, append_progress, link_inbox, add_dependency, resolve_dependency,
+        merge_tasks, register_deliverable, set_focus. This pauses the assignment; once approved you are woken
+        and must call apply_approved_ops with the SAME operations list."""
+        config = settings()
+        key = request_id.strip() or digest("propose-ops", agent, assignment_id, summary,
+                                           json.dumps(operations, sort_keys=True, ensure_ascii=False))[:32]
+        return http_call(config, agent, "request_approval", {
+            "idempotency_key": "ops-" + key,
+            "assignment_id": assignment_id,
+            "summary": summary,
+            "tool_name": "workbench.apply_ops",
+            "action_details": {"operations": operations},
+            "expires_hours": expires_hours,
+        })
+
+    @mcp.tool()
+    def apply_approved_ops(approval_id: str, operations: list[dict]) -> dict:
+        """Apply a batch the owner approved via propose_ops. Pass exactly the operations you proposed; they run
+        under your own identity with the approval as evidence, and the approval can be used only once."""
+        return http_call(settings(), agent, "apply_approved_ops", {
+            "idempotency_key": "apply-" + approval_id,
+            "approval_id": approval_id,
+            "operations": operations,
+        })
 
     @mcp.tool()
     def request_approval(assignment_id: str, summary: str, tool_name: str = "agent_action",
