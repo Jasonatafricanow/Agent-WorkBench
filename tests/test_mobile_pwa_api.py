@@ -225,3 +225,112 @@ class MobilePwaAndApiTests(Base):
         self.assertIn("Agent 图表测试单", html)
         self.assertIn("href='/timeline'", html)
         self.assertIn("href='/devices'", html)
+
+    def test_mobile_action_decide_approval_and_respond_human_action_wake_agent(self):
+        from workdesk import DelegationProfileAdmin
+        from workdesk.executors import REPORT_WORK_CLASS, inbox, register
+        from workdesk.contracts import ActorContext
+
+        register(self.db, "ws", "agy", "Antigravity", "x" * 40)
+        DelegationProfileAdmin(self.db, clock=self.clock).publish(
+            owner=self.owner, work_class=REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised", allowed_actions=[])
+        agy_actor = ActorContext("ws", "agy", "editor", "executor")
+
+        # 1. Agent asks a human decision question -> task WAITING -> Mi Band / mobile answers -> auto-wakes Agent
+        tid1 = self.apply(self.owner, "m-t1",
+                          {"op": "create_task", "ref": "t1", "title": "手环拍板测试", "state": "READY",
+                           "evidence_type": "explicit_user"},
+                          {"op": "assign_responsibility", "task_id": "$t1", "executor_id": "agy",
+                           "work_class": REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+                           "evidence_type": "explicit_user", "source_ref": "owner-web:a1", "reason": "assign"})[0]["task_id"]
+        job1, = inbox(self.db, agy_actor)["assignments"]
+        self.apply(agy_actor, "c1", {"op": "executor_receipt", "assignment_id": job1["assignment_id"],
+                                     "action": "claim", "evidence_type": "system"})
+        hum = self.apply(agy_actor, "ask1", {
+            "op": "executor_ask_human", "assignment_id": job1["assignment_id"],
+            "question": "选方案 A 还是 B？", "request_kind": "decision", "evidence_type": "reported_third_party",
+        })[0]
+        hid = hum["human_action_id"]
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid1), [("WAITING",)])
+
+        # Viewer token rejected; bad status rejected
+        self.assertEqual(self._req("POST", "/api/mobile/action", {"action": "respond_human_action", "request_id": hid},
+                                   auth=self.viewer_bearer)[0], 401)
+        self.assertEqual(self._req("POST", "/api/mobile/action", {"action": "respond_human_action", "request_id": hid,
+                                                                  "status": "bogus"}, auth=self.owner_bearer)[0], 400)
+
+        payload_hum = {
+            "action": "respond_human_action", "request_id": hid, "approve": True,
+            "status": "completed", "decision": "approve_rec", "answer": "按推荐方案 A",
+            "idempotency_key": "miband11:dec:hum1", "reason": "小米手环拍板：按推荐方案 A",
+        }
+        st, _, raw = self._req("POST", "/api/mobile/action", payload_hum, auth=self.owner_bearer)
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        res = json.loads(raw.decode("utf-8"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["human_action_id"], hid)
+        self.assertTrue(res["wake_event_id"])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid1), [("READY",)])
+        h_status, h_resp = self.q("SELECT status, response_json FROM human_action_requests WHERE id=?", hid)[0]
+        self.assertEqual(h_status, "completed")
+        self.assertEqual(json.loads(h_resp), {"text": "按推荐方案 A", "decision": "approve_rec"})
+        self.assertEqual(self.q("SELECT channel, source_ref FROM task_events WHERE task_id=? AND kind='human_action_responded'", tid1),
+                         [("owner", "owner-mobile:miband11:dec:hum1")])
+        # Idempotent replay succeeds without error
+        st_rep, _, raw_rep = self._req("POST", "/api/mobile/action", payload_hum, auth=self.owner_bearer)
+        self.assertEqual(st_rep, 200)
+        self.assertTrue(json.loads(raw_rep.decode("utf-8"))["ok"])
+        # Agent gets a resume wake assignment
+        resumed = [a for a in inbox(self.db, agy_actor)["assignments"] if a["task_id"] == tid1]
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]["resume_context"]["latest_human_response"]["response"]["text"], "按推荐方案 A")
+
+        # 2. Agent requests approval -> task WAITING -> Mi Band / mobile decides approval -> auto-wakes Agent
+        tid2 = self.apply(self.owner, "m-t2",
+                          {"op": "create_task", "ref": "t2", "title": "手环审批测试", "state": "READY",
+                           "evidence_type": "explicit_user"},
+                          {"op": "assign_responsibility", "task_id": "$t2", "executor_id": "agy",
+                           "work_class": REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+                           "evidence_type": "explicit_user", "source_ref": "owner-web:a2", "reason": "assign"})[0]["task_id"]
+        job2 = [a for a in inbox(self.db, agy_actor)["assignments"] if a["task_id"] == tid2][0]
+        self.apply(agy_actor, "c2", {"op": "executor_receipt", "assignment_id": job2["assignment_id"],
+                                     "action": "claim", "evidence_type": "system"})
+        apr = self.apply(agy_actor, "apr1", {
+            "op": "executor_request_approval", "assignment_id": job2["assignment_id"],
+            "summary": "部署到 NAS", "tool_name": "deploy", "evidence_type": "reported_third_party",
+        })[0]
+        aid = apr["approval_id"]
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid2), [("WAITING",)])
+
+        # Non-bool approve rejected
+        self.assertEqual(self._req("POST", "/api/mobile/action", {"action": "decide_approval", "request_id": aid,
+                                                                  "approve": "yes"}, auth=self.owner_bearer)[0], 400)
+        payload_apr = {
+            "action": "decide_approval", "request_id": aid, "approve": True,
+            "decision": "approve", "answer": "批准",
+            "idempotency_key": "miband11:dec:apr1", "reason": "小米手环拍板：批准",
+        }
+        st2, _, raw2 = self._req("POST", "/api/mobile/action", payload_apr, auth=self.owner_bearer)
+        self.assertEqual(st2, 200, raw2.decode("utf-8"))
+        res2 = json.loads(raw2.decode("utf-8"))
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["status"], "approved")
+        self.assertEqual(res2["approval_id"], aid)
+        self.assertTrue(res2["wake_event_id"])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid2), [("READY",)])
+        self.assertEqual(self.q("SELECT status, decision_source_ref FROM approval_requests WHERE id=?", aid),
+                         [("approved", "owner-mobile:miband11:dec:apr1")])
+        self.assertEqual(self.q("SELECT channel FROM task_events WHERE task_id=? AND kind='approval_decided'", tid2),
+                         [("owner",)])
+        # Idempotent replay with same key returns 200 ok; different decision/key returns 400
+        st2_rep, _, raw2_rep = self._req("POST", "/api/mobile/action", payload_apr, auth=self.owner_bearer)
+        self.assertEqual(st2_rep, 200)
+        self.assertTrue(json.loads(raw2_rep.decode("utf-8")).get("idempotent"))
+        self.assertEqual(self._req("POST", "/api/mobile/action",
+                                   dict(payload_apr, approve=False, idempotency_key="miband11:dec:apr2"),
+                                   auth=self.owner_bearer)[0], 400)
+        resumed2 = [a for a in inbox(self.db, agy_actor)["assignments"] if a["task_id"] == tid2]
+        self.assertEqual(len(resumed2), 1)
+        self.assertEqual(resumed2[0]["resume_context"]["latest_approval"]["status"], "approved")
