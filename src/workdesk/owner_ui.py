@@ -460,9 +460,11 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
         options = "".join(f"<option value={m}>{('重新打开为' if closed else '') + STATE_LABELS[m]}</option>"
                           for m in needs_reason)
         extra = {"reopen": "1"} if closed else {}
+        waive = ("<label class=waive><input type=checkbox name=waive_acceptance value=1>"
+                 "交付物未验收也直接完结（原因即豁免理由）</label>") if "DONE" in needs_reason and not closed else ""
         reasoned = _post(csrf, back, f"<select name=to>{options}</select>"
                                      "<input type=text name=reason placeholder='原因（必填）' required maxlength=400>"
-                                     "<button class=danger>确定</button>", action="move", **common, **extra)
+                                     f"{waive}<button class=danger>确定</button>", action="move", **common, **extra)
     focus = "".join(_post(csrf, back, f"<button{' class=primary' if focus_slot == slot else ''}>{slot}</button>",
                           action="focus", slot=slot, task_id=tid) for slot in ("NOW", "NEXT1", "NEXT2"))
     if focus_slot:
@@ -729,6 +731,8 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             raise InvalidOperation("完成、取消、阻塞或重新打开要写原因", field="reason")
         op = {"op": "transition", "task_id": form.get("task_id"), "expected_version": version, "to": target, **base,
               "reason": reason or f"主人改为 {STATE_LABELS.get(target, target)}"}
+        if target == "DONE" and form.get("waive_acceptance") == "1":
+            op["waive_acceptance"] = reason or "主人确认无需验收交付物"
         return [op], f"已改为{STATE_LABELS.get(target, target)}"
     if action == "focus":
         return [{"op": "set_focus", "slot": form.get("slot"), "task_id": form.get("task_id"), **base,

@@ -643,6 +643,9 @@ class _Batch:
         self.refs: dict[str, str] = {}
         self.touched: dict[str, int | None] = {}  # task_id -> version at batch start (None = created)
         self.owner_id = service._workspace(conn, self.ws)["owner_id"]
+        # Set only while an owner-approved proposal (apply_approved_ops) runs: its approval id is then
+        # the verified_tool evidence for every op in it, whichever task the op touches.
+        self.approval_ref: str | None = None
 
     # ---------------------------------------------------------------- plumbing
     def run(self, op: dict) -> dict:
@@ -696,11 +699,11 @@ class _Batch:
         source_ref = op.get("source_ref")
         self.c.execute(
             """INSERT INTO task_events(id,workspace_id,task_id,actor_id,kind,before_json,after_json,
-                 reason,evidence_type,source_ref,occurred_at,recorded_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 reason,evidence_type,source_ref,occurred_at,recorded_at,channel)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (event_id, self.ws, task_id, self.actor.principal_id, kind, _dumps(before or {}),
              _dumps(after or {}), _text(op.get("reason"), "reason"), evidence,
-             source_ref, occurred, self.now))
+             source_ref, occurred, self.now, self.actor.source))
         if source_ref:
             inbox = self.c.execute(
                 """SELECT i.id FROM inbox_messages i
@@ -736,6 +739,8 @@ class _Batch:
             if self.role_of(sender) not in ("owner", "editor") and not (task is not None and sender == task["requester_id"]):
                 raise EvidenceRequired(f"{what} must cite a message from a team member or this task's requester")
             return
+        if self.approval_ref is not None and ref == self.approval_ref:
+            return  # the owner approved this exact batch of operations (checked in apply_approved_ops)
         task_id = task["id"] if task is not None else None
         found = task_id is not None and self.c.execute(
             """SELECT 1 FROM delivery_outbox WHERE workspace_id=? AND id=? AND task_id=? AND status='sent'
@@ -1321,6 +1326,7 @@ class _Batch:
             raise InvalidOperation(f"cannot move {current} -> {target}", field="to")
         if target in ("DONE", "CANCELLED") or current in ("DONE", "CANCELLED"):
             self.strong(op, evidence, f"{current} -> {target}", task)
+        waived = self._acceptance_gate(task, op) if target == "DONE" else None
         if target == "WAITING" and op.get("waiting_on") is not None:
             self._wait_on(task["id"], op, evidence)
         if target == "WAITING" and not self.c.execute(
@@ -1335,8 +1341,37 @@ class _Batch:
                        (target, completed, self.ws, task["id"]))
         if target in ("DONE", "CANCELLED"):
             self._close_task(task["id"], cancel_dependencies=(target == "CANCELLED"))
+        after: dict[str, Any] = {"state": target}
+        if waived:
+            after["acceptance_waived"] = waived
         return {"task_id": task["id"], "event_id": self.event(
-            task["id"], "state_changed", op, evidence, before={"state": current}, after={"state": target})}
+            task["id"], "state_changed", op, evidence, before={"state": current}, after=after)}
+
+    # Deliverables in these states are settled: accepted, or turned down for good.
+    SETTLED_DELIVERABLES = ("ACCEPTED", "REJECTED")
+
+    def _acceptance_gate(self, task, op: dict) -> dict | None:
+        """A task with deliverables closes only once every one of them is accepted (or rejected for good).
+        Only the owner in person (web console, phone, or the operator CLI) may close it anyway, and must
+        say why in `waive_acceptance`; the waiver is written into the state_changed event."""
+        pending = [dict(r) for r in self.c.execute(
+            f"""SELECT id, title, status FROM deliverables WHERE workspace_id=? AND task_id=?
+                AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))}) ORDER BY created_at, id""",
+            (self.ws, task["id"], *self.SETTLED_DELIVERABLES))]
+        if not pending:
+            return None
+        waiver = op.get("waive_acceptance")
+        if waiver:
+            reason = _text(waiver if isinstance(waiver, str) else op.get("reason"), "waive_acceptance").strip()
+            if not (self.direct and self.role == "owner"):
+                raise Forbidden("only the owner in person may close a task whose deliverables are not accepted")
+            if not reason:
+                raise InvalidOperation("closing without acceptance needs a reason", field="waive_acceptance")
+            return {"reason": reason, "deliverables": [{"id": d["id"], "status": d["status"]} for d in pending]}
+        listing = "；".join(f"{d['title'][:40]}（{d['status']}）" for d in pending[:5])
+        raise InvalidOperation(
+            f"任务还有 {len(pending)} 个交付物未验收：{listing}。请先验收或退回；确需直接结案，由主人本人填写 waive_acceptance 理由",
+            field="waive_acceptance", pending_deliverables=[d["id"] for d in pending])
 
     def _close_task(self, task_id: str, *, cancel_dependencies: bool) -> None:
         self._supersede_dispatch(task_id)
@@ -1933,6 +1968,26 @@ class _Batch:
                 "dependency_id": dep_id, "status": "deferred", "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
 
+    def _render_proposed_ops(self, details: Any) -> str:
+        """Show the owner what an apply_ops approval would really change, not only the Agent's summary."""
+        ops = details.get("operations") if isinstance(details, dict) else None
+        if not isinstance(ops, list) or not ops:
+            raise InvalidOperation("workbench.apply_ops needs action_details.operations", field="action_details")
+        lines = []
+        for inner in ops[:12]:
+            if not isinstance(inner, dict):
+                raise InvalidOperation("operations must be objects", field="action_details")
+            if inner.get("op") not in self.PROPOSABLE_OPS or "waive_acceptance" in inner:
+                raise InvalidOperation(f"operation {inner.get('op')!r} cannot be proposed", field="action_details")
+            tid = inner.get("task_id")
+            title_row = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                       (self.ws, tid)).fetchone() if isinstance(tid, str) else None
+            target = title_row["title"][:30] if title_row else (inner.get("title") or tid or "")
+            what = inner.get("to") or ",".join(sorted((inner.get("fields") or {}).keys())) or ""
+            lines.append(f"· {inner.get('op')} {target} {what}".rstrip())
+        more = f"\n…共 {len(ops)} 条" if len(ops) > 12 else ""
+        return "\n将执行：\n" + "\n".join(lines) + more
+
     def op_executor_request_approval(self, op: dict, evidence: str) -> dict:
         """Pause an agent Run for explicit owner approval on a high-risk action; auto-resumes on decision."""
         from .approvals import fingerprint
@@ -1984,9 +2039,10 @@ class _Batch:
              fingerprint(tool_name, action_details if action_details is not None else summary), expires_at))
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        ops_text = self._render_proposed_ops(action_details) if tool_name == self.APPLY_OPS_TOOL else ""
         self._enqueue_owner_notice(
             task["id"],
-            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
+            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}{ops_text}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
             dedupe_key=f"approval:{approval_id}", kind="approval_request",
             extra={"approval_id": approval_id, "assignment_id": job["id"]})
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
@@ -2001,6 +2057,64 @@ class _Batch:
         return {"task_id": task["id"], "assignment_id": job["id"], "approval_id": approval_id,
                 "dependency_id": dep_id, "expires_at": expires_at, "status": "deferred",
                 "event_id": ev_id, "executor_id": self.actor.principal_id}
+
+    # What an Agent may change in WorkBench data once the owner has approved the exact batch. Accepting
+    # deliverables, waiving acceptance, delegation and responsibility stay with people.
+    PROPOSABLE_OPS = frozenset({"create_task", "patch_task", "transition", "append_progress", "link_inbox",
+                                "add_dependency", "resolve_dependency", "merge_tasks", "register_deliverable",
+                                "set_focus"})
+    APPLY_OPS_TOOL = "workbench.apply_ops"
+
+    def op_executor_apply_approved_ops(self, op: dict, evidence: str) -> dict:
+        """Run a batch of WorkBench changes an Agent proposed with request_approval(tool_name=
+        'workbench.apply_ops', action_details={'operations': [...]}) and the owner approved. The ops run as
+        the Agent itself (never as the owner); the approval is their evidence and is consumed once."""
+        from .approvals import fingerprint
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        if self.approval_ref is not None:
+            raise InvalidOperation("approved batches cannot nest")
+        approval_id = _text(op.get("approval_id"), "approval_id", required=True)
+        operations = op.get("operations")
+        if not isinstance(operations, list) or not 1 <= len(operations) <= 40 or not all(
+                isinstance(o, dict) for o in operations):
+            raise InvalidOperation("operations must be 1 to 40 objects", field="operations")
+        row = self.c.execute(
+            """SELECT * FROM approval_requests WHERE workspace_id=? AND id=? AND requested_by=?""",
+            (self.ws, approval_id, self.actor.principal_id)).fetchone()
+        if row is None:
+            raise NotFound("approval not found")
+        if row["tool_name"] != self.APPLY_OPS_TOOL:
+            raise InvalidOperation(f"approval is not for {self.APPLY_OPS_TOOL}", field="approval_id")
+        if row["status"] != "approved":
+            raise Forbidden(f"approval is {row['status']}, not approved")
+        if row["consumed_at"] is not None:
+            raise Forbidden("approval was already used")
+        if row["expires_at"] and row["expires_at"] <= self.now:
+            raise Forbidden("approval has expired")
+        if fingerprint(self.APPLY_OPS_TOOL, {"operations": operations}) != row["action_fingerprint"]:
+            raise Forbidden("operations differ from what the owner approved")
+        self.c.execute("UPDATE approval_requests SET consumed_at=? WHERE id=?", (self.now, approval_id))
+        results = []
+        self.approval_ref = approval_id
+        try:
+            for index, inner in enumerate(operations):
+                name = inner.get("op")
+                if name not in self.PROPOSABLE_OPS:
+                    raise InvalidOperation(f"operation {name!r} cannot be applied from a proposal",
+                                           field="operations", op_index=index)
+                if "waive_acceptance" in inner:
+                    raise Forbidden("waiving acceptance is the owner's decision", op_index=index)
+                results.append(self.run(dict(inner, evidence_type="verified_tool", source_ref=approval_id,
+                                             reason=_text(inner.get("reason"), "reason") or row["request_summary"])))
+        finally:
+            self.approval_ref = None
+        if row["task_id"]:
+            self.event(row["task_id"], "approved_ops_applied", {"reason": row["request_summary"],
+                                                                "source_ref": approval_id}, "verified_tool",
+                       after={"approval_id": approval_id, "count": len(results),
+                              "ops": [r.get("op") for r in results]})
+        return {"approval_id": approval_id, "results": results, "executor_id": self.actor.principal_id}
 
     def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
         """Register or revise a task deliverable directly as SUBMITTED and notify the owner for review."""

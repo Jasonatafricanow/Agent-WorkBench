@@ -745,8 +745,12 @@ class WorkbenchApp:
             ops = [{"op": "patch_task", "task_id": tid, "expected_version": ver,
                     "fields": {"priority": 2}, **base, "reason": reason or "手机端恢复待办"}]
         elif action == "done":
-            ops = [{"op": "transition", "task_id": tid, "expected_version": ver, "to": "DONE",
-                    **base, "reason": reason or "手机端一键完成"}]
+            op = {"op": "transition", "task_id": tid, "expected_version": ver, "to": "DONE",
+                  **base, "reason": reason or "手机端一键完成"}
+            waiver = str(body.get("waive_acceptance") or "").strip()[:300]
+            if waiver:  # the owner closes it in person although deliverables are not accepted
+                op["waive_acceptance"] = waiver
+            ops = [op]
         else:
             raise InvalidOperation(f"unsupported mobile action: {action}", field="action")
         self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops)
@@ -1165,6 +1169,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
                 "/v1/executor/submit_deliverable", "/v1/executor/memory_search", "/v1/executor/memory_write",
+                "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
@@ -1200,11 +1205,18 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
                             session_id=body.get("session_id"), source_ref=body.get("source_ref"),
                         )
+                    elif action == "task_query":
+                        from .audit_query import query as audit_query
+                        result = audit_query(app.db, app.tasks, executor, body)
+                        result["executor_id"] = executor.principal_id
                     else:
                         key = body.get("idempotency_key")
                         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:
                             raise InvalidOperation("idempotency_key is required (maximum 180 characters)")
-                        if action in ("claim", "report"):
+                        if action == "apply_approved_ops":
+                            op = {"op": "executor_apply_approved_ops", "evidence_type": "verified_tool",
+                                  "approval_id": body.get("approval_id"), "operations": body.get("operations")}
+                        elif action in ("claim", "report"):
                             op = {"op": "executor_receipt", "assignment_id": body.get("assignment_id"), "action": action,
                                   "evidence_type": "system" if action == "claim" else "reported_third_party"}
                             if action == "claim" and "lease_seconds" in body:

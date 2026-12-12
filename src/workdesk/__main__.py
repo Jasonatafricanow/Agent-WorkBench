@@ -51,6 +51,12 @@ def main(argv=None) -> int:
     g.add_argument("--principal", required=True)
     g.add_argument("--by", required=True, help="granting owner principal")
     g.add_argument("--capability", choices=["memory.read", "memory.write"], action="append", required=True)
+    ge = sub.add_parser("grant-executor", help="owner grants (or revokes) an executor a capability such as audit_read")
+    ge.add_argument("--workspace", required=True)
+    ge.add_argument("--principal", required=True)
+    ge.add_argument("--by", required=True, help="granting owner principal")
+    ge.add_argument("--capability", choices=["audit_read"], required=True)
+    ge.add_argument("--revoke", action="store_true")
     sub.add_parser("fire-timers")
     ic = sub.add_parser("import-csv", help="import a monthly export (CSV) and reconcile it with the task pool")
     ic.add_argument("--workspace", required=True)
@@ -131,6 +137,10 @@ def main(argv=None) -> int:
                              VALUES(?,?,?,?,?,?,?,NULL)""",
                           (a.workspace, a.principal, f"workbench:{a.workspace}", cap, a.by, "cli", utc_now()))
         print("ok")
+    elif a.cmd == "grant-executor":
+        from .audit_query import grant
+        print(json.dumps(grant(a.db, workspace=a.workspace, principal=a.principal, capability=a.capability,
+                               granted_by=a.by, source_ref="cli", now=utc_now(), revoke=a.revoke)))
     elif a.cmd == "import-csv":
         from .imports import import_rows, rows_from_csv
         rows = rows_from_csv(open(a.file, encoding="utf-8-sig").read(), json.loads(a.map))

@@ -365,10 +365,11 @@ class AlwaysOnP0Tests(unittest.TestCase):
         self.assertIn("Agent 已汇报待验收", o_home_txt)
         self.assertIn("自动巡检报告", o_home_txt)
 
-        # 5. Close task first -> DONE task hides '验收完结 (DONE)' and deliverable accept_done=1 still succeeds
+        # 5. Close task first -> DONE task hides '验收完结 (DONE)' and deliverable accept_done=1 still succeeds.
+        # The deliverable is still SUBMITTED, so closing first needs the owner's explicit waiver (ADR-0005).
         tver = self.app.tasks.read(actor=self.owner, task_id=tid_fin)["task"]["version"]
         self._owner_post({"nonce": "close1", "back": "/", "action": "move", "task_id": tid_fin,
-                          "version": str(tver), "to": "DONE", "reason": "验收完成"})
+                          "version": str(tver), "to": "DONE", "reason": "验收完成", "waive_acceptance": "1"})
         st, _, done_html = self._req("GET", f"/task/{tid_fin}", headers={"Authorization": self._basic("owner", self.owner_tok)})
         done_txt = done_html.decode("utf-8")
         self.assertNotIn("验收完结 (DONE)", done_txt)
