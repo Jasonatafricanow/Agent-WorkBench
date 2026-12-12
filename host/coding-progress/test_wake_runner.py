@@ -499,6 +499,45 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(reports[0]["stop_reason"], "missing_executable")
             self.assertIs(reports[0]["failed"], True)
 
+    def test_reviewer_command_is_readonly_mcp_isolated_and_routes_model(self):
+        import json
+        self.assertEqual(wake_runner.select_review_model("claude-opus-5-5-high"), "gemini-4-carbon-medium")
+        self.assertEqual(wake_runner.select_review_model("gemini-4-carbon-medium"), "claude-opus-5-5-high")
+        self.assertEqual(wake_runner.select_review_model(""), "gemini-4-neon-medium")
+        self.assertEqual(wake_runner.select_review_model(None), "gemini-4-neon-medium")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            cfg = {"roots": [str(repo)], "wake_runner": {"enabled": True, "timeout_seconds": 600}}
+            job = {
+                "assignment_id": "wake-rev-1", "task_id": "t-1", "origin": "workbench.review",
+                "title": "PR1", "goal": "add gate",
+                "review_context": {
+                    "deliverable_id": "dlv-1", "deliverable_title": "PR1", "deliverable_revision": 1,
+                    "deliverable_kind": "code", "artifact_ref": "git:repo@abc",
+                    "submitter_id": "agy", "executor_model": "gemini-4-carbon-medium",
+                    "recommended_model": "claude-opus-5-5-high",
+                },
+            }
+            with mock.patch.object(wake_runner, "state_dir", return_value=tmp_path):
+                prompt = wake_runner.build_prompt("reviewer", job, cfg)
+                self.assertIn("submit_review", prompt)
+                self.assertIn("claude-opus-5-5-high", prompt)
+                cmd, cwd, _ = wake_runner.build_command("reviewer", "agy.exe", prompt, cfg, job, {"cli": "agy"})
+                self.assertIn("--model", cmd)
+                self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5-high")
+                sdata = json.loads((tmp_path / "agy-review-settings.json").read_text(encoding="utf-8"))
+                allow = sdata["permissions"]["allow"]
+                deny = sdata["permissions"]["deny"]
+                self.assertIn("mcp(workbench-review:*)", allow)
+                self.assertIn("mcp(workbench-dev:*)", deny)
+                self.assertFalse(any(a.startswith("write_file(") for a in allow))
+                # Normal agy run denies workbench-review MCP
+                cmd_agy, _, _ = wake_runner.build_command("agy", "agy.exe", "do work", cfg, {"task_id": "t-1"}, {})
+                sdata_agy = json.loads((tmp_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
+                self.assertIn("mcp(workbench-review:*)", sdata_agy["permissions"]["deny"])
+
 
 if __name__ == "__main__":
     unittest.main()

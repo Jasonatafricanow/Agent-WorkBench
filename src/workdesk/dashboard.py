@@ -356,7 +356,54 @@ KIND_LABELS = {
     "watch_cancelled": "取消监控", "external_change": "外部变化", "requester_note": "请求方备注", "handoff": "交接",
     "approval_requested": "申请审批", "approval_decided": "审批结论", "rework_requested": "退回返工",
     "event_redacted": "记录删除", "event_revised": "记录编辑", "approved_ops_applied": "执行已批准的修改",
+    "deliverable_review_requested": "派发审核", "deliverable_reviewed": "Agent 审核",
 }
+
+REVIEW_STATUS_BADGES = {
+    "in_review": ("🔍 Agent 审核中", "do"),
+    "passed": ("✅ Agent 审核通过", "ok"),
+    "conditional": ("🟡 Agent 有条件通过", "warn"),
+    "failed": ("❌ Agent 审核退回", "bad"),
+}
+
+
+def _review_badge(d: dict, chip_cls: str = "wd-chip") -> str:
+    st = d.get("review_status") or "none"
+    if st not in REVIEW_STATUS_BADGES:
+        return ""
+    lbl, cls = REVIEW_STATUS_BADGES[st]
+    return f" <span class='{chip_cls} {cls}'>{escape(lbl)}</span>"
+
+
+def _review_summary_card(d: dict, names: dict) -> str:
+    """Owner-facing summary of the independent Agent review so the owner can confirm without reading raw code."""
+    rev = d.get("latest_review")
+    if not rev:
+        if d.get("review_status") == "in_review":
+            who = names.get(d.get("review_executor_id"), d.get("review_executor_id") or "审核 Agent")
+            return f"<div class=meta style='margin-top:4px'>🔍 已派给 {escape(str(who))} 独立核验，完成后通知确认</div>"
+        return ""
+    who = rev.get("reviewer_name") or names.get(rev.get("reviewer_principal_id"), rev.get("reviewer_principal_id") or "审核 Agent")
+    model = f" ({escape(str(rev['reviewer_model']))})" if rev.get("reviewer_model") else ""
+    c = rev.get("counts") or {}
+    counts_str = f"✅ {c.get('pass', 0)} / ⚠️ {c.get('warn', 0)} / ❌ {c.get('fail', 0)} / ❓ {c.get('unknown', 0)}"
+    issues = rev.get("issues") or []
+    issues_html = ""
+    if issues:
+        items = "".join(
+            f"<li>[{escape(str(i.get('severity', 'medium')))}] {escape(str(i.get('title', '')))}</li>"
+            for i in issues[:5]
+        )
+        more = f"<li>…共 {len(issues)} 条问题</li>" if len(issues) > 5 else ""
+        issues_html = f"<ul style='margin:4px 0 0 18px;padding:0'>{items}{more}</ul>"
+    rep = f"<div class=meta>报告：{escape(str(rev['report_ref']))}</div>" if rev.get("report_ref") else ""
+    return (
+        "<div class=rev-summary style='margin:6px 0 4px;padding:8px 10px;border-left:3px solid var(--pb-accent);"
+        "background:var(--pb-surface-alt);border-radius:var(--pb-r);font-size:var(--pb-fs-sm)'>"
+        f"<div><b>审核：{escape(str(who))}{model}</b> · {counts_str} · v{rev.get('deliverable_revision', d.get('revision', 1))}</div>"
+        f"<div style='margin-top:3px'>{escape(str(rev.get('summary', '')))}</div>"
+        f"{issues_html}{rep}</div>"
+    )
 
 
 def _approval_details(a: dict) -> str:
@@ -1288,12 +1335,15 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                     if ref_str.startswith(("http://", "https://")) else e(ref_str))
         meta = task_meta.get(d["task_id"])
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
-                                       task_state=meta.get("state", ""), draft=d["status"] == "DRAFT")
+                                       task_state=meta.get("state", ""), draft=d["status"] == "DRAFT",
+                                       review_status=d.get("review_status") or "none")
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
         atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
+        rev_html = _review_summary_card(d, names)
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
-                 f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>")
-        return _row("", title, ref_html, act, atts_html, stacked=bool(act))
+                 f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>"
+                 f"{_review_badge(d, 'wd-chip')}")
+        return _row("", title, ref_html, act, rev_html + atts_html, stacked=bool(act))
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
@@ -1645,11 +1695,13 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
             ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                         if ref_str.startswith(("http://", "https://")) else e(ref_str))
             act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"],
-                                           draft=d["status"] == "DRAFT")
+                                           draft=d["status"] == "DRAFT", review_status=d.get("review_status") or "none")
                    if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
             atts_html = render_inline_attachments(dlv_atts.get(d["id"]))
+            rev_html = _review_summary_card(d, names)
             return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
-                    f"<span class=meta>v{d['revision']}</span><div class=meta>{ref_html}</div>{atts_html}{act}</div>")
+                    f"<span class=meta>v{d['revision']}</span>{_review_badge(d, 'chip')}"
+                    f"<div class=meta>{ref_html}</div>{rev_html}{atts_html}{act}</div>")
         dlv_html = f"<h3 class=sub-h>交付物</h3>{''.join(dlv_row(d) for d in deliverables)}"
 
     watch_html = ""

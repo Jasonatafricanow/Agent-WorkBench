@@ -337,9 +337,9 @@ class SqliteTaskService:
                 "commitments": [dict(r) for r in conn.execute(
                     "SELECT * FROM commitments WHERE workspace_id=? AND task_id=? ORDER BY created_at,id",
                     (ws, task_id))],
-                "deliverables": [dict(r) for r in conn.execute(
+                "deliverables": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
                     "SELECT * FROM deliverables WHERE workspace_id=? AND task_id=? ORDER BY created_at,id",
-                    (ws, task_id))],
+                    (ws, task_id))]),
                 "watches": [dict(r) for r in conn.execute(
                     "SELECT * FROM external_watches WHERE workspace_id=? AND task_id=? ORDER BY created_at,id",
                     (ws, task_id))],
@@ -445,14 +445,15 @@ class SqliteTaskService:
                     """SELECT id,task_id,promisor_id,promisee_id,promise_text,due_at,due_local FROM commitments
                        WHERE workspace_id=? AND status='open' ORDER BY due_at IS NULL, due_at LIMIT ?""",
                     (ws, limit))],
-                "deliverables_pending": [dict(r) for r in conn.execute(
-                    """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at
+                "deliverables_pending": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
+                    """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
+                              d.kind,d.executor_model,d.review_status,d.review_executor_id
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                        WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED')
                          AND t.state NOT IN ('DONE','CANCELLED')
                        ORDER BY d.updated_at DESC LIMIT ?""",
-                    (ws, limit))],
+                    (ws, limit))]),
                 "my_approvals": [dict(r) for r in conn.execute(
                     """SELECT id,task_id,requested_by,tool_name,request_summary,details_text,host_deferred_ref,created_at,expires_at FROM approval_requests
                        WHERE workspace_id=? AND approver_id=? AND status='pending' ORDER BY created_at LIMIT ?""",
@@ -603,6 +604,16 @@ class SqliteTaskService:
     @staticmethod
     def _row_dict(row) -> dict | None:
         return None if row is None else dict(row)
+
+    @staticmethod
+    def _attach_latest_reviews(conn, workspace_id: str, deliverables: list[dict]) -> list[dict]:
+        if not deliverables:
+            return deliverables
+        from .reviews import latest_reviews_map
+        rmap = latest_reviews_map(conn, workspace_id, [d["id"] for d in deliverables])
+        for d in deliverables:
+            d["latest_review"] = rmap.get(d["id"])
+        return deliverables
 
     @staticmethod
     def _requester_view(row) -> dict:
@@ -1123,6 +1134,12 @@ class _Batch:
         self.c.execute(
             f"UPDATE deliverables SET {', '.join(f'{k}=?' for k in sets)}, version=version+1, updated_at=? WHERE id=?",
             (*sets.values(), self.now, did))
+        if status in ("ACCEPTED", "REJECTED", "REVIEW_REQUIRED"):
+            self.c.execute(
+                """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
+                   WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
+                     AND status IN ('pending','leased','unknown')""",
+                (self.now, self.ws, did))
         ev_id = self.event(task["id"], "deliverable_" + status.lower(), op, evidence,
                            before={"status": row["status"]}, after={"deliverable_id": did, **sets})
         out: dict[str, Any] = {"task_id": task["id"], "deliverable_id": did, "status": status, "event_id": ev_id}
@@ -1381,6 +1398,9 @@ class _Batch:
 
     def _close_task(self, task_id: str, *, cancel_dependencies: bool) -> None:
         self._supersede_dispatch(task_id)
+        self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
+                          WHERE workspace_id=? AND task_id=? AND origin='workbench.review'
+                            AND status IN ('pending','leased','unknown')""", (self.now, self.ws, task_id))
         self.c.execute("""UPDATE reminders SET status='cancelled', updated_at=?
                           WHERE workspace_id=? AND task_id=? AND status='scheduled'""",
                        (self.now, self.ws, task_id))
@@ -1714,17 +1734,23 @@ class _Batch:
         }
 
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:
-        from .executors import assignment
+        from .executors import assignment, review_assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        is_review = False
+        try:
+            job = assignment(self.c, self.actor, op.get("assignment_id"))
+        except NotFound:
+            job = review_assignment(self.c, self.actor, op.get("assignment_id"))
+            is_review = True
         task_op = {"task_id": job["task_id"], "expected_version": job["version"], "source_ref": job["id"]}
-        is_standing = self._is_standing_card(job["task_id"])
+        is_standing = False if is_review else self._is_standing_card(job["task_id"])
         if op["action"] == "claim":
             if job["status"] != "pending":
                 raise VersionConflict("assignment has already been accepted")
             task = self.task(task_op)
-            run = f"executor:{self.actor.principal_id}:{job['assignment_version']}"
+            run = (f"review:{self.actor.principal_id}:v{job['revision']}" if is_review
+                   else f"executor:{self.actor.principal_id}:{job['assignment_version']}")
             lease_until = None
             if not is_standing:
                 raw_lease = op.get("lease_seconds")
@@ -1732,12 +1758,17 @@ class _Batch:
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
             self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,lease_until=?,attempts=attempts+1,updated_at=?
                               WHERE workspace_id=? AND id=?""", (run, lease_until, self.now, self.ws, job["id"]))
-            if not is_standing and task["state"] == "READY":
+            if not is_standing and not is_review and task["state"] == "READY":
                 self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
                 self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
                            evidence, before={"state": "READY"}, after={"state": "DOING"})
-            event_id = self.event(job["task_id"], "executor_accepted", task_op, evidence, after={"executor_id": self.actor.principal_id})
+            after_accept = {"executor_id": self.actor.principal_id}
+            if is_review:
+                after_accept.update(review=True, deliverable_id=job["deliverable_id"], revision=job["revision"])
+            event_id = self.event(job["task_id"], "executor_accepted", task_op, evidence, after=after_accept)
         else:
+            if is_review and op.get("final"):
+                raise InvalidOperation("use submit_review to complete a deliverable review")
             if job["status"] not in ("leased", "unknown"):
                 raise InvalidOperation("accept the assignment before reporting")
             text = _text(op.get("text"), "text", required=True)
@@ -2150,9 +2181,61 @@ class _Batch:
                               "ops": [r.get("op") for r in results]})
         return {"approval_id": approval_id, "results": results, "executor_id": self.actor.principal_id}
 
+    def _dispatch_deliverable_review(self, task, deliverable_id: str, revision: int, reviewer_id: str,
+                                     executor_model: str | None, source_ref: str, evidence: str, *,
+                                     auto: bool) -> dict:
+        from .reviews import select_review_model
+        self.c.execute(
+            """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
+               WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
+                 AND status IN ('pending','leased','unknown')""",
+            (self.now, self.ws, deliverable_id))
+        self.c.execute(
+            """UPDATE deliverables SET review_status='in_review', review_executor_id=?, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (reviewer_id, self.now, self.ws, deliverable_id))
+        wake_id = self.s._new_id("wake")
+        self.c.execute(
+            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,status,
+                 deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)""",
+            (wake_id, self.ws, task["id"], "workbench.review", f"{deliverable_id}:v{revision}:{wake_id[-8:]}",
+             "agent_handoff", source_ref, deliverable_id, self.now, self.now))
+        rec_model = select_review_model(executor_model)
+        ev_id = self.event(
+            task["id"], "deliverable_review_requested",
+            {"reason": f"{'自动' if auto else '主人'}指派 {reviewer_id} 审核交付物 (v{revision})", "source_ref": source_ref},
+            evidence,
+            after={"deliverable_id": deliverable_id, "revision": revision, "reviewer_id": reviewer_id,
+                   "executor_model": executor_model, "recommended_model": rec_model, "auto": auto,
+                   "wake_event_id": wake_id})
+        return {"review_status": "in_review", "reviewer_id": reviewer_id, "recommended_model": rec_model,
+                "review_wake_event_id": wake_id, "review_event_id": ev_id}
+
+    def op_request_deliverable_review(self, op: dict, evidence: str) -> dict:
+        """Owner manually triggers an independent Agent review on any SUBMITTED/ACKNOWLEDGED deliverable."""
+        from .reviews import deliverable_submitter, pick_reviewer
+        self.owner_only("request deliverable review", op)
+        did = self.ref(op.get("deliverable_id"))
+        row = self.c.execute("SELECT * FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)).fetchone()
+        if row is None:
+            raise NotFound("deliverable not found")
+        task = self.task(dict(op, task_id=row["task_id"]))
+        if row["status"] not in ("SUBMITTED", "ACKNOWLEDGED"):
+            raise InvalidOperation(f"cannot request review while deliverable is {row['status']}", field="deliverable_id")
+        submitter = deliverable_submitter(self.c, self.ws, did, task["id"])
+        reviewer_id = pick_reviewer(self.c, self.ws, exclude_principal=submitter,
+                                    preferred=op.get("reviewer_id"))
+        if reviewer_id is None:
+            raise InvalidOperation("还没有注册可用的独立审核 Agent（请先 register-executor reviewer）", field="reviewer_id")
+        res = self._dispatch_deliverable_review(
+            task, did, row["revision"], reviewer_id, row["executor_model"],
+            op.get("source_ref") or f"owner-review:{did}", evidence, auto=False)
+        return {"task_id": task["id"], "deliverable_id": did, **res}
+
     def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
         """Register or revise a task deliverable directly as SUBMITTED and notify the owner for review."""
         from .executors import assignment
+        from .reviews import AUTO_REVIEW_KINDS, DELIVERABLE_KINDS, pick_reviewer
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
         job = assignment(self.c, self.actor, op.get("assignment_id"))
@@ -2162,6 +2245,11 @@ class _Batch:
         title = _strip_version_suffix(_text(op.get("title"), "title", required=True))[:200]
         artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]
         summary = _text(op.get("summary"), "summary")
+        kind = str(op.get("kind") or "general").strip().lower()
+        if kind not in DELIVERABLE_KINDS:
+            raise InvalidOperation(f"kind must be one of {', '.join(DELIVERABLE_KINDS)}", field="kind")
+        raw_model = op.get("executor_model")
+        executor_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
         did = (op.get("deliverable_id") or "").strip() or None
         if did:
             existing = self.c.execute(
@@ -2172,38 +2260,146 @@ class _Batch:
             if existing["status"] == "ACCEPTED":
                 raise InvalidOperation("deliverable is already ACCEPTED")
             revision = existing["revision"] + (1 if existing["status"] in ("REVIEW_REQUIRED", "REJECTED", "SUBMITTED") else 0)
+            if "kind" not in op:
+                kind = existing["kind"] or "general"
+            if executor_model is None and "executor_model" not in op:
+                executor_model = existing["executor_model"]
             self.c.execute(
                 """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
+                     kind=?, executor_model=?, review_status='none', review_executor_id=NULL,
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
-                (title, artifact_ref, revision, job["id"], self.now, self.now, self.ws, did))
+                (title, artifact_ref, revision, kind, executor_model, job["id"], self.now, self.now, self.ws, did))
         else:
             did = self.s._new_id("dlv")
             revision = 1
             self.c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
+                     kind,executor_model,review_status,review_executor_id,
                      submit_receipt_ref,submitted_at,created_at,updated_at)
-                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?)""",
-                (did, self.ws, task["id"], title, artifact_ref, job["id"], self.now, self.now, self.now))
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,'none',NULL,?,?,?,?)""",
+                (did, self.ws, task["id"], title, artifact_ref, kind, executor_model,
+                 job["id"], self.now, self.now, self.now))
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
-                    "revision": revision, "status": "SUBMITTED"}
+                    "revision": revision, "status": "SUBMITTED", "kind": kind}
+        if executor_model:
+            ev_after["executor_model"] = executor_model
         if attachments:
             # Keep task_events.after_json lightweight so timeline() never loads base64 blobs.
             ev_after["attachment_count"] = len(attachments)
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
+        review_dispatch = None
+        if kind in AUTO_REVIEW_KINDS:
+            reviewer_id = pick_reviewer(self.c, self.ws, exclude_principal=self.actor.principal_id)
+            if reviewer_id:
+                review_dispatch = self._dispatch_deliverable_review(
+                    task, did, revision, reviewer_id, executor_model, job["id"], evidence, auto=True)
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
+        if review_dispatch:
+            msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（推荐模型 {review_dispatch['recommended_model']}）"
         if summary:
             msg += f"\n说明：{summary}"
         self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
                                    kind="deliverable_submitted", attachments=attachments,
                                    extra={"assignment_id": job["id"], "deliverable_id": did})
+        out = {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
+               "status": "SUBMITTED", "revision": revision, "kind": kind, "event_id": ev_id,
+               "executor_id": self.actor.principal_id}
+        if review_dispatch:
+            out.update(review_dispatch)
+        return out
+
+    def op_executor_submit_review(self, op: dict, evidence: str) -> dict:
+        """Independent reviewer submits a structured verification verdict on a deliverable.
+        Passed/conditional stays SUBMITTED for owner confirmation; failed auto-returns to REVIEW_REQUIRED
+        and wakes the producing executor for rework."""
+        from .executors import review_assignment
+        from .reviews import (REVIEW_VERDICTS, count_checks, deliverable_submitter,
+                              format_review_notice, normalize_checks, normalize_issues)
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = review_assignment(self.c, self.actor, op.get("assignment_id"))
+        did = job["deliverable_id"]
+        task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
+        submitter = deliverable_submitter(self.c, self.ws, did, task["id"])
+        if submitter and submitter == self.actor.principal_id:
+            raise Forbidden("the executor who produced a deliverable cannot review it")
+        if job["review_executor_id"] != self.actor.principal_id:
+            raise Forbidden("this review is assigned to a different reviewer")
+        if job["deliverable_status"] not in ("SUBMITTED", "ACKNOWLEDGED"):
+            raise InvalidOperation(f"deliverable is {job['deliverable_status']}, not awaiting review")
+        verdict = str(op.get("verdict") or "").strip().lower()
+        if verdict not in REVIEW_VERDICTS:
+            raise InvalidOperation(f"verdict must be one of {', '.join(REVIEW_VERDICTS)}", field="verdict")
+        summary = _text(op.get("summary"), "summary", required=True)[:1200]
+        checks = normalize_checks(op.get("checks"))
+        issues = normalize_issues(op.get("issues"))
+        report_ref = _text(op.get("report_ref"), "report_ref")[:400]
+        raw_model = op.get("reviewer_model")
+        reviewer_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
+        review_id = self.s._new_id("rev")
+        self.c.execute(
+            """INSERT INTO deliverable_reviews(id,workspace_id,deliverable_id,task_id,deliverable_revision,
+                 reviewer_principal_id,reviewer_model,verdict,summary,checks_json,issues_json,report_ref,
+                 source_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (review_id, self.ws, did, task["id"], job["revision"], self.actor.principal_id, reviewer_model,
+             verdict, summary, _dumps(checks), _dumps(issues), report_ref, job["id"], self.now))
+        self.c.execute(
+            """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (f"review:{self.actor.principal_id}:done", self.now, self.ws, job["id"]))
+        counts = count_checks(checks)
+        new_dlv_status = "REVIEW_REQUIRED" if verdict == "failed" else job["deliverable_status"]
+        self.c.execute(
+            """UPDATE deliverables SET status=?, review_status=?, version=version+1, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (new_dlv_status, verdict, self.now, self.ws, did))
+        ev_id = self.event(
+            task["id"], "deliverable_reviewed",
+            {"reason": f"审核结论 {verdict}：{summary[:240]}", "source_ref": job["id"]},
+            evidence,
+            before={"review_status": job["review_status"], "status": job["deliverable_status"]},
+            after={"review_id": review_id, "deliverable_id": did, "revision": job["revision"],
+                   "verdict": verdict, "reviewer_model": reviewer_model, "counts": counts,
+                   "issue_count": len(issues), "report_ref": report_ref, "status": new_dlv_status})
+        who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+        who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        review_obj = {"id": review_id, "verdict": verdict, "summary": summary, "checks": checks,
+                      "issues": issues, "counts": counts, "report_ref": report_ref, "reviewer_model": reviewer_model}
+        rework_wake_id = None
+        if verdict == "failed":
+            issue_lines = "; ".join(f"[{i['severity']}] {i['title']}" for i in issues[:5])
+            feedback = f"{summary}" + (f"（问题：{issue_lines}）" if issue_lines else "")
+            rework_next = f"审核退回返工（{job['deliverable_title']} v{job['revision']}）：{feedback}"[:MAX_TEXT]
+            self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                           (rework_next, self.ws, task["id"]))
+            self.event(
+                task["id"], "deliverable_review_required",
+                {"reason": f"审核 Agent ({who_name}) 退回：{feedback[:300]}", "source_ref": job["id"]},
+                evidence, before={"status": job["deliverable_status"]},
+                after={"deliverable_id": did, "status": "REVIEW_REQUIRED", "review_id": review_id})
+            self.op_save_checkpoint({
+                "task_id": task["id"],
+                "next_action": rework_next,
+                "blockers": [f"审核未通过（{job['deliverable_title']} v{job['revision']}）：{feedback[:300]}"],
+                "artifact_refs": [x for x in (job["artifact_ref"], report_ref) if x],
+                "source_ref": job["id"],
+            }, evidence)
+            if self._has_active_agent_executor(task["id"]):
+                rework_wake_id = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
+        self._enqueue_owner_notice(
+            task["id"],
+            format_review_notice(task["title"], job["deliverable_title"], job["revision"], who_name, review_obj),
+            dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+            extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict})
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
-                "status": "SUBMITTED", "revision": revision, "event_id": ev_id,
+                "review_id": review_id, "verdict": verdict, "deliverable_status": new_dlv_status,
+                "counts": counts, "rework_wake_event_id": rework_wake_id, "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
 
     def op_rework_task(self, op: dict, evidence: str) -> dict:

@@ -386,7 +386,7 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
-                            *, task_state: str = "", draft: bool = False) -> str:
+                            *, task_state: str = "", draft: bool = False, review_status: str = "none") -> str:
     done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
                 if task_state != "DONE" else "")
     accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
@@ -398,11 +398,17 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
                    "<input type=text name=reason placeholder='作废原因' required maxlength=500>"
                    "<button class=danger>作废草稿</button></form>")
         return accept_only + discard
+    ask_rev = ""
+    if review_status != "in_review":
+        label = "🔍 重新请 Agent 审核" if review_status in ("passed", "conditional", "failed") else "🔍 请 Agent 审核"
+        ask_rev = (f"<form method=post action='{_ops_action()}' class=inline-act>"
+                   f"{_hidden(csrf, back, action='request_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+                   f"<button>{label}</button></form>")
     rework = (f"<form method=post action='{_ops_action()}' class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
               "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
               "<button class=danger>退回返工</button></form>")
-    return accept_only + rework
+    return accept_only + ask_rev + rework
 
 
 def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/", *, task_state: str = "") -> str:
@@ -861,6 +867,14 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         if status == "REJECTED" and form.get("discard_draft") == "1":
             return ops, "草稿已作废"
         return ops, "已退回返工，若已指派 Agent 将自动唤醒修改"
+    if action == "request_review":
+        tid = form.get("task_id")
+        did = (form.get("deliverable_id") or "").strip()
+        op = {"op": "request_deliverable_review", "task_id": tid, "expected_version": version,
+              "deliverable_id": did, **base, "reason": reason or "主人手动发起独立 Agent 审核"}
+        if (form.get("reviewer_id") or "").strip():
+            op["reviewer_id"] = form["reviewer_id"].strip()
+        return [op], "已派给审核 Agent，完成后会通知你确认"
     if action == "rework_task":
         tid = form.get("task_id")
         feedback = (form.get("feedback") or reason).strip()

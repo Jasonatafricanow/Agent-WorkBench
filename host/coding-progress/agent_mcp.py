@@ -306,23 +306,55 @@ def server(agent):
 
     @mcp.tool()
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
-                           deliverable_id: str = "", submit_id: str = "", attachments: list | None = None) -> dict:
-        """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for owner/requester review."""
+                           deliverable_id: str = "", submit_id: str = "", attachments: list | None = None,
+                           kind: str = "general", executor_model: str = "") -> dict:
+        """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
+        kind: code | deploy | device | general (code/deploy auto-triggers independent reviewer verification).
+        executor_model: the model that produced this work (e.g. 'claude-opus-5-5-high', 'gemini-4-carbon-medium'),
+        so WorkBench routes independent review to a different model."""
         config = settings()
-        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id)[:32]
+        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, kind)[:32]
         payload = {
             "idempotency_key": "dlv-" + key,
             "assignment_id": assignment_id,
             "title": title,
             "artifact_ref": artifact_ref,
             "summary": summary,
+            "kind": kind or "general",
         }
+        if executor_model.strip():
+            payload["executor_model"] = executor_model.strip()
         if deliverable_id.strip():
             payload["deliverable_id"] = deliverable_id.strip()
         packed = _pack_attachments(attachments)
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "submit_deliverable", payload)
+
+    @mcp.tool()
+    def submit_review(assignment_id: str, verdict: str, summary: str,
+                      checks: list[dict] | None = None, issues: list[dict] | None = None,
+                      report_ref: str = "", reviewer_model: str = "", review_id: str = "") -> dict:
+        """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
+        verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
+        passed/conditional keeps it SUBMITTED for the owner's final confirmation).
+        checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
+        issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}."""
+        config = settings()
+        key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
+        payload = {
+            "idempotency_key": "rev-" + key,
+            "assignment_id": assignment_id,
+            "verdict": verdict,
+            "summary": summary,
+            "checks": checks or [],
+            "issues": issues or [],
+        }
+        if report_ref.strip():
+            payload["report_ref"] = report_ref.strip()
+        if reviewer_model.strip():
+            payload["reviewer_model"] = reviewer_model.strip()
+        return http_call(config, agent, "submit_review", payload)
 
     @mcp.tool()
     def work_memory_search(query: str, limit: int = 5) -> dict:
