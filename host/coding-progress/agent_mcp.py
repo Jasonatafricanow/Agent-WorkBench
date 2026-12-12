@@ -22,11 +22,15 @@ def server(agent):
         "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
         "and accept_assignment to bind your session. Report like a team member handing in work, not a running log: call "
         "report_progress once per hand-in — when you finish an assigned task (final=True), or right before you hand it over or pause it "
-        "(ask_human, request_approval, handoff_task, delegate_task). Write it in the user's language and cover the whole stint since you took "
-        "the task: summary = what you did, why = one sentence on why, in your own words (not the request pasted back), done = what is now finished/verified, difficulties = problems you hit, blocker = where it is stuck, "
-        "next_step = what comes next. Do not report every milestone. "
+        "(ask_human, request_approval, handoff_task, delegate_task). Before handing in, distill the whole run into a clear, readable summary "
+        "in the user's language (never dump raw logs or unbroken walls of text): "
+        "done = 1-3 crisp sentences stating the final verified outcome first, "
+        "summary = concise numbered steps showing what each step did (e.g. 1) 定位原因… 2) 改动… 3) 验证…, target <=300 chars), "
+        "why = one short sentence on why in your own words (not the request pasted back), "
+        "difficulties = key issues hit, blocker = where it is stuck, next_step = one clear next action. Do not report every milestone. "
         "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
-        "call ask_human or request_approval — this pauses the task cleanly and automatically wakes you once the human responds. "
+        "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
+        "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
         "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
         "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
         "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
@@ -70,9 +74,11 @@ def server(agent):
                         done: str = "", difficulties: str = "", why: str = "") -> dict:
         """Hand in a report on this stint of work, the way a team member reports to their lead — once when the task
         is finished (final=True) or when you hand it over / pause it, not at every milestone.
-        why: one sentence, in your own words, on why this work was done (not the request pasted back).
-        summary: what you did since taking the task. done: what is now finished and verified (required with final).
-        difficulties: problems you ran into. blocker: where it is stuck. next_step: what comes next.
+        Distill and structure the run so a human can grasp it in 10 seconds (never dump raw logs or walls of text):
+        - done: 1-3 crisp sentences stating the final verified conclusion/outcome FIRST (required with final).
+        - summary: concise numbered step-by-step recap of what each step did (e.g. "1) 排查... 2) 修复... 3) 验证...", target <= 300 chars).
+        - why: one short sentence, in your own words, on why this work was done (not the request pasted back).
+        - difficulties: concrete problems hit (short). blocker: where it is stuck. next_step: one clear next action.
         Reuse checkpoint_id when retrying. Without assignment_id use the linked session or this client's progress card."""
         fields = (summary, next_step, blocker, done, difficulties, why)
         if not checkpoint_id.strip() or len(checkpoint_id) > 160 or not summary.strip() or max(map(len, fields)) > 2000:
@@ -194,7 +200,9 @@ def server(agent):
                   completed_steps: list[str] | None = None, unverified: list[str] | None = None,
                   repo_ref: str = "", request_id: str = "", attachments: list | None = None) -> dict:
         """Pause this assignment and ask a human (owner or task requester) for input/decision.
-        Saves a checkpoint, moves the task to WAITING, notifies the human, and auto-wakes you once answered."""
+        Saves a checkpoint, moves the task to WAITING, notifies the human, and auto-wakes you once answered.
+        Keep question to 1 short sentence; keep details concise and decision-first (numbered options + your recommendation
+        in <= 6 short lines — never dump huge raw tables or log walls into details; put verbose diagnostics in save_checkpoint or an artifact)."""
         config = settings()
         key = request_id.strip() or digest("ask-human", agent, assignment_id, question, details)[:32]
         payload = {
