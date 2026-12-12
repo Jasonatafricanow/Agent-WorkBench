@@ -527,7 +527,8 @@ class WakeRunnerTests(unittest.TestCase):
                 cmd, cwd, _ = wake_runner.build_command("reviewer", "agy.exe", prompt, cfg, job, {"cli": "agy"})
                 self.assertIn("--model", cmd)
                 self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5-high")
-                sdata = json.loads((tmp_path / "agy-review-settings.json").read_text(encoding="utf-8"))
+                self.assertNotIn("accept-edits", cmd)
+                sdata = json.loads((tmp_path / "agy-review-reviewer-settings.json").read_text(encoding="utf-8"))
                 allow = sdata["permissions"]["allow"]
                 deny = sdata["permissions"]["deny"]
                 self.assertIn("mcp(workbench-review:*)", allow)
@@ -537,6 +538,20 @@ class WakeRunnerTests(unittest.TestCase):
                 cmd_agy, _, _ = wake_runner.build_command("agy", "agy.exe", "do work", cfg, {"task_id": "t-1"}, {})
                 sdata_agy = json.loads((tmp_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
                 self.assertIn("mcp(workbench-review:*)", sdata_agy["permissions"]["deny"])
+                # Reviewer MCP surface exposes only read-only + submit_review; dev submit_deliverable omits empty kind
+                import agent_mcp
+                sent = []
+                with mock.patch.object(agent_mcp, "settings", return_value={"principals": {"agy": "agy", "reviewer": "reviewer"}}), \
+                     mock.patch.object(agent_mcp, "http_call", side_effect=lambda c, a, act, p: sent.append((a, act, p)) or {"ok": True}):
+                    rev_mcp = agent_mcp.server("reviewer")
+                    rev_tools = set(rev_mcp._tool_manager._tools.keys())
+                    self.assertEqual(rev_tools, {"my_assignments", "accept_assignment", "task_query", "work_memory_search", "submit_review"})
+                    dev_mcp = agent_mcp.server("agy")
+                    dev_tools = set(dev_mcp._tool_manager._tools.keys())
+                    self.assertNotIn("submit_review", dev_tools)
+                    dev_mcp._tool_manager._tools["submit_deliverable"].fn(
+                        assignment_id="wake-1", title="v2", artifact_ref="git:x", deliverable_id="dlv-1")
+                    self.assertNotIn("kind", sent[-1][2])
 
 
 if __name__ == "__main__":

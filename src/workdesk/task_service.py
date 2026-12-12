@@ -1135,11 +1135,7 @@ class _Batch:
             f"UPDATE deliverables SET {', '.join(f'{k}=?' for k in sets)}, version=version+1, updated_at=? WHERE id=?",
             (*sets.values(), self.now, did))
         if status in ("ACCEPTED", "REJECTED", "REVIEW_REQUIRED"):
-            self.c.execute(
-                """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
-                   WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
-                     AND status IN ('pending','leased','unknown')""",
-                (self.now, self.ws, did))
+            self._supersede_deliverable_reviews(deliverable_id=did)
         ev_id = self.event(task["id"], "deliverable_" + status.lower(), op, evidence,
                            before={"status": row["status"]}, after={"deliverable_id": did, **sets})
         out: dict[str, Any] = {"task_id": task["id"], "deliverable_id": did, "status": status, "event_id": ev_id}
@@ -1398,9 +1394,7 @@ class _Batch:
 
     def _close_task(self, task_id: str, *, cancel_dependencies: bool) -> None:
         self._supersede_dispatch(task_id)
-        self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
-                          WHERE workspace_id=? AND task_id=? AND origin='workbench.review'
-                            AND status IN ('pending','leased','unknown')""", (self.now, self.ws, task_id))
+        self._supersede_deliverable_reviews(task_id=task_id)
         self.c.execute("""UPDATE reminders SET status='cancelled', updated_at=?
                           WHERE workspace_id=? AND task_id=? AND status='scheduled'""",
                        (self.now, self.ws, task_id))
@@ -1676,6 +1670,7 @@ class _Batch:
         # Stop any active focus / dispatch / delegation on the source task
         self.c.execute("DELETE FROM task_focus WHERE workspace_id=? AND task_id=?", (self.ws, source["id"]))
         self._supersede_dispatch(source["id"])
+        self._supersede_deliverable_reviews(task_id=source["id"])
         self.c.execute(
             """UPDATE task_responsibilities SET status='revoked', updated_by_principal_id=?, updated_at=?
                WHERE workspace_id=? AND task_id=? AND status IN ('active','paused')""",
@@ -1775,7 +1770,11 @@ class _Batch:
             if len(text) > 16000 or type(op.get("final")) is not bool:
                 raise InvalidOperation("a report needs up to 16000 characters and a boolean final flag")
             task = self.task(task_op)
-            event_id = self.op_append_progress(dict(task_op, text=text), evidence)["event_id"]
+            if is_review:
+                # Never pollute tasks.done_summary or mutate tasks.state from a reviewer run crash/note.
+                event_id = None
+            else:
+                event_id = self.op_append_progress(dict(task_op, text=text), evidence)["event_id"]
             if op["final"]:
                 self.c.execute("UPDATE wake_events SET status='completed',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
@@ -1799,7 +1798,14 @@ class _Batch:
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
-                if task["state"] == "DOING":
+                if is_review:
+                    from .reviews import latest_verdict_or_none
+                    fallback = latest_verdict_or_none(self.c, self.ws, job["deliverable_id"])
+                    self.c.execute(
+                        """UPDATE deliverables SET review_status=?, review_executor_id=NULL, updated_at=?
+                           WHERE workspace_id=? AND id=? AND review_status='in_review'""",
+                        (fallback, self.now, self.ws, job["deliverable_id"]))
+                elif task["state"] == "DOING":
                     self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
                                    (self.ws, job["task_id"]))
                     self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 自动执行未结单，待人工核对"),
@@ -1831,7 +1837,7 @@ class _Batch:
                     m_sum = re.search(r"输出摘要：([^\n]+)", text)
                     error_summary = (m_sum.group(1).strip() if m_sum else text.strip().replace("\n", " "))[:260]
 
-                self.event(
+                event_id = self.event(
                     job["task_id"],
                     "executor_run_failed",
                     dict(task_op, reason=stop_reason or (f"exit={exit_code}" if exit_code is not None else "run_failed")),
@@ -1843,6 +1849,7 @@ class _Batch:
                         "exit_code": exit_code,
                         "stop_reason": stop_reason,
                         "error_summary": error_summary,
+                        **({"review": True, "deliverable_id": job["deliverable_id"]} if is_review else {}),
                     },
                 )
                 is_abnormal_error = (exit_code is not None and exit_code != 0) or bool(stop_reason)
@@ -2270,6 +2277,7 @@ class _Batch:
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
                 (title, artifact_ref, revision, kind, executor_model, job["id"], self.now, self.now, self.ws, did))
+            self._supersede_deliverable_reviews(deliverable_id=did, reset_status=False)
         else:
             did = self.s._new_id("dlv")
             revision = 1
@@ -2409,6 +2417,7 @@ class _Batch:
         if self._is_standing_card(task["id"]):
             raise InvalidOperation("cannot rework a standing progress card")
         feedback = _text(op.get("feedback") or op.get("reason"), "feedback", required=True)
+        self._supersede_deliverable_reviews(task_id=task["id"])
         rework_next = f"返工修改：{feedback}"[:MAX_TEXT]
         if task["state"] in ("DONE", "CANCELLED", "WAITING", "BLOCKED"):
             self.c.execute("UPDATE tasks SET state='READY', completed_at=NULL, next_action=? WHERE workspace_id=? AND id=?",
@@ -3004,7 +3013,41 @@ class _Batch:
             result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
         else:
             self._supersede_dispatch(task["id"])
+            self._supersede_deliverable_reviews(task_id=task["id"])
         return result
+
+    def _supersede_deliverable_reviews(self, *, task_id: str | None = None,
+                                       deliverable_id: str | None = None,
+                                       reset_status: bool = True) -> None:
+        """Close open workbench.review wake events and roll back in_review status so cards never stay stuck."""
+        from .reviews import latest_verdict_or_none
+        if deliverable_id:
+            self.c.execute(
+                """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
+                   WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
+                     AND status IN ('pending','leased','unknown')""",
+                (self.now, self.ws, deliverable_id))
+            if reset_status:
+                fallback = latest_verdict_or_none(self.c, self.ws, deliverable_id)
+                self.c.execute(
+                    """UPDATE deliverables SET review_status=?, review_executor_id=NULL, updated_at=?
+                       WHERE workspace_id=? AND id=? AND review_status='in_review'""",
+                    (fallback, self.now, self.ws, deliverable_id))
+        elif task_id:
+            self.c.execute(
+                """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
+                   WHERE workspace_id=? AND task_id=? AND origin='workbench.review'
+                     AND status IN ('pending','leased','unknown')""",
+                (self.now, self.ws, task_id))
+            if reset_status:
+                for row in self.c.execute(
+                        "SELECT id FROM deliverables WHERE workspace_id=? AND task_id=? AND review_status='in_review'",
+                        (self.ws, task_id)).fetchall():
+                    fallback = latest_verdict_or_none(self.c, self.ws, row["id"])
+                    self.c.execute(
+                        """UPDATE deliverables SET review_status=?, review_executor_id=NULL, updated_at=?
+                           WHERE workspace_id=? AND id=?""",
+                        (fallback, self.now, self.ws, row["id"]))
 
     def _supersede_dispatch(self, task_id: str) -> None:
         self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
@@ -3053,6 +3096,7 @@ class _Batch:
             result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
         else:
             self._supersede_dispatch(task["id"])
+            self._supersede_deliverable_reviews(task_id=task["id"])
         return result
 
     def _responsibility_event_type(self, old, executor: str, level: str) -> str:

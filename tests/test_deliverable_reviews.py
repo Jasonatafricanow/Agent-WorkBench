@@ -199,7 +199,7 @@ class DeliverableReviewFlowTests(Base):
         self.assertIn("ok=", loc_ok, urllib.parse.unquote(loc_ok or ""))
         self.assertEqual(len(self.call("reviewer", "inbox")["assignments"]), 1)
 
-        # If owner accepts directly while in_review, the review wake event is superseded cleanly.
+        # If owner accepts directly while in_review, the review wake event is superseded AND review_status clears.
         ver2, = self.q("SELECT version FROM tasks WHERE id=?", job["task_id"])[0]
         st_acc, loc_acc = self.fixture.post_form(self.fixture.form(
             action="deliverable_review", nonce="acc-direct", task_id=job["task_id"], deliverable_id=did,
@@ -207,3 +207,69 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(st_acc, 303)
         self.assertIn("ok=", loc_acc)
         self.assertEqual(self.call("reviewer", "inbox")["assignments"], [])
+        self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", did), [("none",)])
+        task_html = self.fixture.get(f"/task/{job['task_id']}", self.fixture.owner_auth)
+        self.assertNotIn("Agent 审核中", task_html)
+
+    def test_dispatcher_ignores_review_wakes_and_concurrent_review_leases_do_not_collide(self):
+        job1 = self.assign_to_agent("Feature A", nonce="ca")
+        job2 = self.assign_to_agent("Feature B", nonce="cb")
+        self.call("agent", "submit_deliverable", assignment_id=job1["assignment_id"], idempotency_key="sa",
+                  title="PR A", artifact_ref="git:a", kind="code", executor_model="claude-opus-5-5-high")
+        self.call("agent", "submit_deliverable", assignment_id=job2["assignment_id"], idempotency_key="sb",
+                  title="PR B", artifact_ref="git:b", kind="code", executor_model="claude-opus-5-5-high")
+        # Background Dispatcher must NEVER steal workbench.review wake events.
+        self.assertIsNone(self.fixture.app.handle("/v1/wake/claim", {"workspace_id": "ws"}))
+        # Two concurrent review leases in the same workspace must NOT violate uq_wake_one_background_lease.
+        rjobs = self.call("reviewer", "inbox")["assignments"]
+        self.assertEqual(len(rjobs), 2)
+        self.call("reviewer", "claim", assignment_id=rjobs[0]["assignment_id"], idempotency_key="rc-a")
+        self.call("reviewer", "claim", assignment_id=rjobs[1]["assignment_id"], idempotency_key="rc-b")
+        # Heartbeat lease renewal works for review:% runs too.
+        hb = self.call("reviewer", "heartbeat", status="busy", active_assignment_id=rjobs[0]["assignment_id"],
+                       renew_lease_seconds=1200)
+        self.assertTrue(hb.get("lease_until"))
+
+    def test_failed_or_expired_review_resets_status_preserves_task_and_supports_rewake(self):
+        from workdesk.scheduler import fire_due
+        job = self.assign_to_agent("Crash review test", nonce="j-crash")
+        sub = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="sc1",
+                        title="Patch", artifact_ref="git:c", kind="code")
+        did = sub["deliverable_id"]
+        # Task is currently DOING while review starts; reviewer crashes and sends report(failed=True).
+        before_summary, = self.q("SELECT done_summary FROM tasks WHERE id=?", job["task_id"])[0]
+        rj, = self.call("reviewer", "inbox")["assignments"]
+        self.call("reviewer", "claim", assignment_id=rj["assignment_id"], idempotency_key="rc-crash")
+        self.call("reviewer", "report", assignment_id=rj["assignment_id"], idempotency_key="rf-crash",
+                  text="reviewer crashed exit=124", final=False, failed=True, exit_code=124,
+                  stop_reason="local_idle_timeout", error_summary="EOF")
+        # Task state stays DOING, done_summary is NOT polluted, review_status resets to 'none' so retry button returns.
+        self.assertEqual(self.q("SELECT state, done_summary FROM tasks WHERE id=?", job["task_id"]),
+                         [("DOING", before_summary)])
+        self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", did), [("none",)])
+        home_html = self.fixture.get("/", self.fixture.owner_auth)
+        self.assertIn("请 Agent 审核", home_html)
+        # Reconciling the unknown review wake with 'rewake' re-dispatches review (NOT rework_task to agent).
+        st_rw, loc_rw = self.fixture.post_form(self.fixture.form(
+            action="reconcile_wake", nonce="rw1", event_id=rj["assignment_id"], status="rewake", reason="重审"))
+        self.assertEqual(st_rw, 303)
+        self.assertIn("ok=", loc_rw, urllib.parse.unquote(loc_rw or ""))
+        rj2, = self.call("reviewer", "inbox")["assignments"]
+        self.assertEqual(rj2["review_context"]["deliverable_id"], did)
+        # Lease expiration via fire_due (after reviewer's 60s lease expires, while agent's 30m lease is still active)
+        # resets review_status without mutating the task's DOING state.
+        self.call("reviewer", "claim", assignment_id=rj2["assignment_id"], idempotency_key="rc-exp", lease_seconds=60)
+        fire_due(self.db, now="2026-11-17T02:05:00Z")
+        self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", did), [("none",)])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("DOING",)])
+
+    def test_unregistered_reviewer_degrades_gracefully_for_code_deliverable(self):
+        # Deactivate reviewer so no distinct reviewer is registered
+        with __import__("contextlib").closing(__import__("sqlite3").connect(self.db)) as c, c:
+            c.execute("UPDATE memberships SET active=0 WHERE workspace_id='ws' AND principal_id='reviewer'")
+        job = self.assign_to_agent("No reviewer yet", nonce="j-norev")
+        sub = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="snr1",
+                        title="Standalone PR", artifact_ref="git:d", kind="code")
+        self.assertEqual(sub["status"], "SUBMITTED")
+        self.assertNotIn("review_wake_event_id", sub)
+        self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", sub["deliverable_id"]), [("none",)])

@@ -105,12 +105,31 @@ def _strand_expired_runs(conn, wake_ids: list[str], now: str) -> None:
     the same as an explicit failed report does."""
     marks = ",".join("?" * len(wake_ids))
     rows = conn.execute(
-        f"""SELECT w.id, w.workspace_id, w.task_id, w.host_run_ref, t.state, t.title, ws.owner_id
+        f"""SELECT w.id, w.workspace_id, w.task_id, w.origin, w.deferred_ref, w.host_run_ref, t.state, t.title, ws.owner_id
             FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
             JOIN workspaces ws ON ws.id=w.workspace_id
-            WHERE w.id IN ({marks}) AND w.host_run_ref LIKE 'executor:%'""", tuple(wake_ids)).fetchall()
+            WHERE w.id IN ({marks}) AND (w.host_run_ref LIKE 'executor:%' OR w.host_run_ref LIKE 'review:%')""",
+        tuple(wake_ids)).fetchall()
+    from .reviews import latest_verdict_or_none
     for r in rows:
         who = r["host_run_ref"].split(":")[1] if r["host_run_ref"].count(":") >= 2 else r["host_run_ref"]
+        is_review = r["origin"] == "workbench.review" or str(r["host_run_ref"] or "").startswith("review:")
+        if is_review:
+            if r["deferred_ref"]:
+                fallback = latest_verdict_or_none(conn, r["workspace_id"], r["deferred_ref"])
+                conn.execute(
+                    """UPDATE deliverables SET review_status=?, review_executor_id=NULL, updated_at=?
+                       WHERE workspace_id=? AND id=? AND review_status='in_review'""",
+                    (fallback, now, r["workspace_id"], r["deferred_ref"]))
+            conn.execute(
+                """INSERT OR IGNORE INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,
+                     dedupe_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (f"dlv-out-{uuid.uuid4().hex}", r["workspace_id"], r["task_id"], r["owner_id"], "telegram",
+                 json.dumps({"kind": "executor_unknown", "task_id": r["task_id"],
+                             "text": f"⚠️ 审核 Agent 超时未提交结论，已恢复可重试\n任务：{r['title']}\n审核：{who}\n可在工作台重点「请 Agent 审核」"},
+                            ensure_ascii=False),
+                 f"exec-unknown:{r['id']}", now, now))
+            continue
         if r["state"] == "DOING":
             conn.execute("UPDATE tasks SET state='READY', version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
                          (now, r["workspace_id"], r["task_id"]))

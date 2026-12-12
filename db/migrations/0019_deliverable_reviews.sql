@@ -31,3 +31,13 @@ CREATE TABLE IF NOT EXISTS deliverable_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_deliverable_reviews_dlv
   ON deliverable_reviews(workspace_id, deliverable_id, deliverable_revision DESC, created_at DESC);
+
+-- Independent deliverable reviews run in their own executor lane alongside coding executors;
+-- exclude review:% leases from the single background Host lease index (migration 0015).
+DROP INDEX IF EXISTS uq_wake_one_background_lease;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wake_one_background_lease
+  ON wake_events(workspace_id)
+  WHERE status='leased'
+    AND COALESCE(host_run_ref,'')<>'inline'
+    AND COALESCE(host_run_ref,'') NOT LIKE 'executor:%'
+    AND COALESCE(host_run_ref,'') NOT LIKE 'review:%';

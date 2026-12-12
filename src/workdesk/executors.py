@@ -215,8 +215,9 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
                 """UPDATE wake_events
                    SET lease_until=?, updated_at=?
                    WHERE workspace_id=? AND id=? AND status='leased'
-                     AND host_run_ref LIKE ?""",
-                (new_until, stamp, actor.workspace_id, active_assignment, f"executor:{actor.principal_id}:%"))
+                     AND (host_run_ref LIKE ? OR host_run_ref LIKE ?)""",
+                (new_until, stamp, actor.workspace_id, active_assignment,
+                 f"executor:{actor.principal_id}:%", f"review:{actor.principal_id}:%"))
             if cur.rowcount:
                 lease_extended_until = new_until
 
@@ -343,7 +344,8 @@ def list_active_runs(
                JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
                LEFT JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id AND r.status='active'
                LEFT JOIN principals p ON p.id=r.current_executor_id
-               WHERE w.workspace_id=? AND w.status='leased' AND w.host_run_ref LIKE 'executor:%'
+               WHERE w.workspace_id=? AND w.status='leased'
+                 AND (w.host_run_ref LIKE 'executor:%' OR w.host_run_ref LIKE 'review:%')
                ORDER BY w.updated_at DESC""",
             (workspace,)).fetchall()
         runs = []
@@ -520,7 +522,7 @@ def issue_run_control(
         if not wake:
             raise NotFound("assignment not found")
         executor_id = None
-        if wake["host_run_ref"] and wake["host_run_ref"].startswith("executor:"):
+        if wake["host_run_ref"] and (wake["host_run_ref"].startswith("executor:") or wake["host_run_ref"].startswith("review:")):
             parts = wake["host_run_ref"].split(":")
             if len(parts) >= 2 and parts[1]:
                 executor_id = parts[1]

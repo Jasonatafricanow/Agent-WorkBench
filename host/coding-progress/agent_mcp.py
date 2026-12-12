@@ -18,28 +18,36 @@ from bridge import AGENTS, database, digest, http_call, principals, settings, st
 def server(agent):
     if agent not in principals(settings()):
         raise ValueError("unknown client")
-    mcp = MCPServer("workbench-dev", instructions=(
-        "This WorkBench identity belongs to " + AGENTS.get(agent, agent) + ". "
-        "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
-        "and accept_assignment to bind your session. Report like a team member handing in work, not a running log: call "
-        "report_progress once per hand-in — when you finish an assigned task (final=True), or right before you hand it over or pause it "
-        "(ask_human, request_approval, handoff_task, delegate_task). Before handing in, distill the whole run into a clear, readable summary "
-        "in the user's language (never dump raw logs or unbroken walls of text): "
-        "done = 1-3 crisp sentences stating the final verified outcome first, "
-        "summary = concise numbered steps showing what each step did (e.g. 1) 定位原因… 2) 改动… 3) 验证…, target <=300 chars), "
-        "why = one short sentence on why in your own words (not the request pasted back), "
-        "difficulties = key issues hit, blocker = where it is stuck, next_step = one clear next action. Do not report every milestone. "
-        "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
-        "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
-        "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
-        "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
-        "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
-        "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
-        "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification. "
-        "You only ever act as yourself: never write WorkBench data as the owner and never read or write the WorkBench database or its "
-        "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
-        "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
-        "Closing a task needs its deliverables accepted by the owner; you cannot waive that."))
+    is_reviewer = (agent == "reviewer")
+    if is_reviewer:
+        mcp = MCPServer("workbench-review", instructions=(
+            "This WorkBench identity belongs to the independent Reviewer Agent (" + agent + "). "
+            "You are strictly read-only: inspect deliverables, commits, tests, and evidence using read-only commands "
+            "and task_query (if granted audit_read), then call submit_review(assignment_id, verdict, summary, checks, issues, report_ref, reviewer_model). "
+            "Never modify repository files, never deploy, and never act as a producing agent or the owner."))
+    else:
+        mcp = MCPServer("workbench-dev", instructions=(
+            "This WorkBench identity belongs to " + AGENTS.get(agent, agent) + ". "
+            "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
+            "and accept_assignment to bind your session. Report like a team member handing in work, not a running log: call "
+            "report_progress once per hand-in — when you finish an assigned task (final=True), or right before you hand it over or pause it "
+            "(ask_human, request_approval, handoff_task, delegate_task). Before handing in, distill the whole run into a clear, readable summary "
+            "in the user's language (never dump raw logs or unbroken walls of text): "
+            "done = 1-3 crisp sentences stating the final verified outcome first, "
+            "summary = concise numbered steps showing what each step did (e.g. 1) 定位原因… 2) 改动… 3) 验证…, target <=300 chars), "
+            "why = one short sentence on why in your own words (not the request pasted back), "
+            "difficulties = key issues hit, blocker = where it is stuck, next_step = one clear next action. Do not report every milestone. "
+            "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
+            "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
+            "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
+            "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
+            "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
+            "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
+            "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification. "
+            "You only ever act as yourself: never write WorkBench data as the owner and never read or write the WorkBench database or its "
+            "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
+            "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
+            "Closing a task needs its deliverables accepted by the owner; you cannot waive that."))
 
     def native_session(value):
         key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
@@ -50,11 +58,6 @@ def server(agent):
     def my_assignments() -> list[dict]:
         """List WorkBench tasks assigned or handed off to this coding client, with latest_checkpoint context."""
         return http_call(settings(), agent, "inbox", {})["assignments"]
-
-    @mcp.tool()
-    def list_agents() -> list[dict]:
-        """List all active Agent executors registered in WorkBench (across devices) available for handoff or delegation."""
-        return http_call(settings(), agent, "roster", {})["agents"]
 
     @mcp.tool()
     def accept_assignment(assignment_id: str, session_id: str = "") -> dict:
@@ -72,6 +75,67 @@ def server(agent):
                 db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, assignment_id))
         return {"task_id": job["task_id"], "assignment_id": assignment_id, "session_bound": bool(session),
                 "latest_checkpoint": job.get("latest_checkpoint")}
+
+    @mcp.tool()
+    def task_query(kind: str, task_id: str = "", states: list[str] | None = None, since: str = "",
+                   until: str = "", time_field: str = "updated_at", kinds: list[str] | None = None,
+                   actor_id: str = "", channel: str = "", statuses: list[str] | None = None,
+                   limit: int = 50) -> dict:
+        """Read-only WorkBench query (needs the owner's audit_read grant). kind: get_task (task + all events +
+        deliverables) | list_tasks (filter by states, since/until on time_field) | events (filter by task_id,
+        actor_id, channel, kinds, since/until) | deliverables (filter by statuses, since). Times are UTC ...Z;
+        limit 1..200. Redacted events come back without their content.
+        Use this instead of reading the WorkBench database over a shell."""
+        body: dict = {"kind": kind, "limit": limit}
+        for key, value in (("task_id", task_id), ("since", since), ("until", until), ("actor_id", actor_id),
+                           ("channel", channel)):
+            if value:
+                body[key] = value
+        if kind == "list_tasks":
+            body["time_field"] = time_field
+        for key, value in (("states", states), ("kinds", kinds), ("statuses", statuses)):
+            if value:
+                body[key] = value
+        return http_call(settings(), agent, "task_query", body)
+
+    @mcp.tool()
+    def work_memory_search(query: str, limit: int = 5) -> dict:
+        """Search workspace semantic memory (MR-Mem) for historical architecture decisions, conventions, and prior Run context.
+        Background reference only — current task state always comes from my_assignments."""
+        return http_call(settings(), agent, "memory_search", {"query": query, "limit": limit})
+
+    if is_reviewer:
+        @mcp.tool()
+        def submit_review(assignment_id: str, verdict: str, summary: str,
+                          checks: list[dict] | None = None, issues: list[dict] | None = None,
+                          report_ref: str = "", reviewer_model: str = "", review_id: str = "") -> dict:
+            """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
+            verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
+            passed/conditional keeps it SUBMITTED for the owner's final confirmation).
+            checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
+            issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}."""
+            config = settings()
+            key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
+            payload = {
+                "idempotency_key": "rev-" + key,
+                "assignment_id": assignment_id,
+                "verdict": verdict,
+                "summary": summary,
+                "checks": checks or [],
+                "issues": issues or [],
+            }
+            if report_ref.strip():
+                payload["report_ref"] = report_ref.strip()
+            if reviewer_model.strip():
+                payload["reviewer_model"] = reviewer_model.strip()
+            return http_call(config, agent, "submit_review", payload)
+
+        return mcp
+
+    @mcp.tool()
+    def list_agents() -> list[dict]:
+        """List all active Agent executors registered in WorkBench (across devices) available for handoff or delegation."""
+        return http_call(settings(), agent, "roster", {})["agents"]
 
     @mcp.tool()
     def report_progress(checkpoint_id: str, summary: str, next_step: str = "", blocker: str = "",
@@ -229,28 +293,6 @@ def server(agent):
         return http_call(config, agent, "ask_human", payload)
 
     @mcp.tool()
-    def task_query(kind: str, task_id: str = "", states: list[str] | None = None, since: str = "",
-                   until: str = "", time_field: str = "updated_at", kinds: list[str] | None = None,
-                   actor_id: str = "", channel: str = "", statuses: list[str] | None = None,
-                   limit: int = 50) -> dict:
-        """Read-only WorkBench query (needs the owner's audit_read grant). kind: get_task (task + all events +
-        deliverables) | list_tasks (filter by states, since/until on time_field) | events (filter by task_id,
-        actor_id, channel, kinds, since/until) | deliverables (filter by statuses, since). Times are UTC ...Z;
-        limit 1..200. Redacted events come back without their content.
-        Use this instead of reading the WorkBench database over a shell."""
-        body: dict = {"kind": kind, "limit": limit}
-        for key, value in (("task_id", task_id), ("since", since), ("until", until), ("actor_id", actor_id),
-                           ("channel", channel)):
-            if value:
-                body[key] = value
-        if kind == "list_tasks":
-            body["time_field"] = time_field
-        for key, value in (("states", states), ("kinds", kinds), ("statuses", statuses)):
-            if value:
-                body[key] = value
-        return http_call(settings(), agent, "task_query", body)
-
-    @mcp.tool()
     def propose_ops(assignment_id: str, summary: str, operations: list[dict], expires_hours: int = 24,
                     request_id: str = "") -> dict:
         """Propose a batch of WorkBench data changes (other tasks' states, backfills, cleanups) for the owner to
@@ -307,21 +349,24 @@ def server(agent):
     @mcp.tool()
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
                            deliverable_id: str = "", submit_id: str = "", attachments: list | None = None,
-                           kind: str = "general", executor_model: str = "") -> dict:
+                           kind: str = "", executor_model: str = "") -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
-        kind: code | deploy | device | general (code/deploy auto-triggers independent reviewer verification).
+        kind: code | deploy | device | general (omit when revising an existing deliverable_id to preserve its original kind;
+        new deliverables default to general on the server; code/deploy auto-triggers independent reviewer verification).
         executor_model: the model that produced this work (e.g. 'claude-opus-5-5-high', 'gemini-4-carbon-medium'),
         so WorkBench routes independent review to a different model."""
         config = settings()
-        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, kind)[:32]
+        clean_kind = kind.strip().lower()
+        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, clean_kind)[:32]
         payload = {
             "idempotency_key": "dlv-" + key,
             "assignment_id": assignment_id,
             "title": title,
             "artifact_ref": artifact_ref,
             "summary": summary,
-            "kind": kind or "general",
         }
+        if clean_kind:
+            payload["kind"] = clean_kind
         if executor_model.strip():
             payload["executor_model"] = executor_model.strip()
         if deliverable_id.strip():
@@ -330,37 +375,6 @@ def server(agent):
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "submit_deliverable", payload)
-
-    @mcp.tool()
-    def submit_review(assignment_id: str, verdict: str, summary: str,
-                      checks: list[dict] | None = None, issues: list[dict] | None = None,
-                      report_ref: str = "", reviewer_model: str = "", review_id: str = "") -> dict:
-        """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
-        verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
-        passed/conditional keeps it SUBMITTED for the owner's final confirmation).
-        checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
-        issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}."""
-        config = settings()
-        key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
-        payload = {
-            "idempotency_key": "rev-" + key,
-            "assignment_id": assignment_id,
-            "verdict": verdict,
-            "summary": summary,
-            "checks": checks or [],
-            "issues": issues or [],
-        }
-        if report_ref.strip():
-            payload["report_ref"] = report_ref.strip()
-        if reviewer_model.strip():
-            payload["reviewer_model"] = reviewer_model.strip()
-        return http_call(config, agent, "submit_review", payload)
-
-    @mcp.tool()
-    def work_memory_search(query: str, limit: int = 5) -> dict:
-        """Search workspace semantic memory (MR-Mem) for historical architecture decisions, conventions, and prior Run context.
-        Background reference only — current task state always comes from my_assignments."""
-        return http_call(settings(), agent, "memory_search", {"query": query, "limit": limit})
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",
