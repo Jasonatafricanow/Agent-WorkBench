@@ -271,17 +271,17 @@ details.fold-list>summary:hover,details.proj-fold>summary:hover,details.ag-fold>
 .ag-err-top .when{margin-left:auto;font:11.5px/1 var(--pb-mono);color:var(--pb-muted)}
 .ag-err-msg{font-size:12.5px;color:var(--pb-ink-2);margin-top:4px;line-height:1.45;overflow-wrap:anywhere}
 .ag-sec{margin-bottom:14px}
-.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;grid-template-rows:auto;grid-auto-rows:minmax(108px,auto)}
+.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;grid-template-rows:auto;grid-auto-rows:118px}
 .cal-head{font-size:12px;color:var(--muted);font-weight:600;padding:4px 6px;text-align:center;min-height:0}
-.cal-cell{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:7px 8px;min-height:108px;min-width:0;font-size:12px;display:flex;flex-direction:column;gap:4px;overflow:visible;transition:border-color .12s}
+.cal-cell{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--pb-r);padding:6px 7px;height:100%;min-height:0;min-width:0;font-size:12px;display:flex;flex-direction:column;gap:4px;overflow:visible;transition:border-color .12s}
 .cal-cell:has(.cal-day-fold[open]){z-index:35}
 .cal-cell.today{border-color:var(--accent);background:var(--pb-accent-soft);box-shadow:inset 0 2px 0 var(--accent)}
 .cal-cell.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .cal-cell.today.selected{background:var(--pb-accent-soft);box-shadow:inset 0 2px 0 var(--accent),0 0 0 1px var(--accent)}
-.cal-cell .d{display:flex;justify-content:space-between;align-items:center;gap:4px;font-weight:600;font-size:12.5px;margin-bottom:2px}
+.cal-cell .d{display:flex;justify-content:space-between;align-items:center;gap:4px;font-weight:600;font-size:12.5px;line-height:1.25;flex:0 0 auto;margin-bottom:0}
 .cal-cell .d a{border-bottom:0;color:var(--ink);display:inline-flex;align-items:center;gap:4px}
 .cal-cell .d a:hover{color:var(--accent)}
-.cal-ev-list{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none;flex:1}
+.cal-ev-list{display:flex;flex-direction:column;gap:3px;margin:0;padding:0;list-style:none;flex:1;min-height:0}
 .cal-ev{display:block;padding:4px 6px;border-radius:4px;background:var(--pb-surface-alt);border-left:2.5px solid var(--pb-accent);text-decoration:none;color:var(--pb-ink);font-size:11.5px;line-height:1.35;overflow:hidden;transition:background .12s}
 .cal-ev:hover{background:var(--pb-hover)}
 .cal-ev.official{border-left-color:var(--pb-mark);background:var(--pb-mark-soft)}
@@ -293,11 +293,16 @@ details.fold-list>summary:hover,details.proj-fold>summary:hover,details.ag-fold>
 .cal-ev-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;font:10px/1.2 var(--pb-mono);color:var(--pb-muted);margin-bottom:2px}
 .cal-ev.done .cal-ev-meta>span:first-child{color:var(--pb-ok);font-weight:600}
 .cal-ev-t{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;font-weight:500}
+.cal-ev.compact{display:flex;align-items:center;gap:4px;padding:3px 6px;line-height:1.25}
+.cal-ev.compact .cal-ev-t{display:block;-webkit-line-clamp:unset;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;font-size:11px}
+.cal-ev.compact .cal-ev-tm{flex:0 0 auto;font:10px/1 var(--pb-mono);color:var(--pb-muted)}
+.cal-ev.compact .cal-ev-ok{flex:0 0 auto;color:var(--pb-ok);font-weight:700;font-size:10.5px}
 .cal-done-link{text-decoration:line-through;color:var(--pb-muted)!important}
-.cal-day-fold{margin-top:auto;padding-top:2px;position:relative}
-.cal-day-fold>summary{cursor:pointer;list-style:none;user-select:none;display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:var(--pb-accent);padding:2px 6px;border-radius:3px;background:var(--pb-accent-soft);max-width:100%}
+.cal-day-fold{margin-top:auto;position:relative;flex:0 0 auto}
+.cal-day-fold>summary{cursor:pointer;list-style:none;user-select:none;display:flex;align-items:center;gap:4px;width:100%;font-size:11px;line-height:1.2;font-weight:500;color:var(--pb-accent);padding:3px 6px;border-radius:3px;background:var(--pb-accent-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;outline:none}
+.cal-day-fold>summary:focus-visible{outline:2px solid var(--pb-accent);outline-offset:1px}
 .cal-day-fold>summary::-webkit-details-marker{display:none}
-.cal-day-fold>summary::before{content:"▸";font-size:10px}
+.cal-day-fold>summary::before{content:"▸";font-size:10px;flex:0 0 auto}
 .cal-day-fold[open]>summary::before{content:"▾"}
 .cal-day-fold>summary:hover{filter:brightness(.96)}
 .cal-pop{position:absolute;left:0;top:calc(100% + 4px);z-index:40;width:320px;max-width:min(360px,85vw);max-height:340px;overflow-y:auto;background:var(--pb-panel);border:1px solid var(--pb-line-strong);border-radius:var(--pb-r-lg);box-shadow:0 10px 28px rgba(0,0,0,.14);padding:10px 12px}
@@ -316,7 +321,7 @@ details.fold-list>summary:hover,details.proj-fold>summary:hover,details.ag-fold>
 .cal-pop-item.done .cal-pop-t{text-decoration:line-through;color:var(--pb-muted)}
 .cal-pop-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font:11px/1.2 var(--pb-mono);color:var(--pb-muted);margin-bottom:3px}
 .cal-pop-t{font-weight:500;overflow-wrap:anywhere}
-.cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);min-height:108px;opacity:.38}
+.cal-pad{border:1px dashed var(--line);border-radius:var(--pb-r);height:100%;min-height:0;opacity:.38}
 .cal-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px}
 .cal-nav{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .cal-nav a.btn,.cal-nav button{font:inherit;font-size:12px;padding:4px 10px;border-radius:var(--pb-r);border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;text-decoration:none}
@@ -331,7 +336,7 @@ details.fold-list>summary:hover,details.proj-fold>summary:hover,details.ag-fold>
 .cal-actions details.edit button{font:inherit;font-size:12px;padding:5px 12px;border-radius:var(--pb-r);border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
 .tag.sched,.wd-chip.sched{color:var(--accent);border-color:var(--accent);background:var(--pb-surface-alt)}
 .wd-r{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-@media (max-width:720px){.cal-grid{grid-template-columns:1fr}.cal-head,.cal-pad{display:none}.cal-pop{position:static;width:auto;max-width:none;max-height:none;box-shadow:none;margin-top:6px}}
+@media (max-width:720px){.cal-grid{grid-template-columns:1fr;grid-auto-rows:auto}.cal-cell{height:auto;min-height:84px}.cal-head,.cal-pad{display:none}.cal-pop{position:static;width:auto;max-width:none;max-height:none;box-shadow:none;margin-top:6px}}
 @media (max-width:1000px){.rail{border-right:0;max-height:none;word-break:normal}.pane{padding:16px}.slots{grid-template-columns:1fr}main{padding:12px}}
 @media (max-width:640px){.task-card{padding:14px}.task-card section.alert{padding:12px}.task-card .chip{white-space:normal;max-width:100%}.task-card .owner input[type=text],.task-card .owner select,.task-card form.inline-act input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]){flex:1 1 100%;max-width:100%}}
 """
@@ -1921,12 +1926,24 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         is_done = state == "DONE"
         return cls, label, target, when, who, right_meta, state, is_done
 
-    def _cal_ev(i):
-        cls, label, target, _when, _who, right_meta, _state, is_done = _cal_item_parts(i)
-        pill_cls = f"cal-ev {cls} done" if is_done else f"cal-ev {cls}"
-        meta_lbl = "✓ 已完成" if is_done else label
+    def _cal_ev(i, *, compact: bool = False):
+        cls, label, target, when, _who, right_meta, _state, is_done = _cal_item_parts(i)
+        bits = ["cal-ev", cls]
+        if is_done:
+            bits.append("done")
+        if compact:
+            bits.append("compact")
+        pill_cls = " ".join(b for b in bits if b)
         tip_prefix = f"已完成 · {label}" if is_done else label
         tip = " · ".join(p for p in (tip_prefix, i["title"], right_meta) if p)
+        if compact:
+            ok_mark = "<span class=cal-ev-ok>✓</span>" if is_done else ""
+            tm_html = f"<span class=cal-ev-tm>{e(when)}</span>" if when else ""
+            return (
+                f"<a class='{pill_cls}' href='{target}' title='{e(tip)}'>"
+                f"{ok_mark}<span class=cal-ev-t>{e(i['title'])}</span>{tm_html}</a>"
+            )
+        meta_lbl = "✓ 已完成" if is_done else label
         right_html = f"<span>{e(right_meta)}</span>" if right_meta else ""
         return (
             f"<a class='{pill_cls}' href='{target}' title='{e(tip)}'>"
@@ -1953,15 +1970,16 @@ def render_calendar(tasks, actor, database: str, now: str, *, range_kind: str = 
         if not day_items:
             return ""
         ordered = sorted(day_items, key=lambda x: (1 if x.get("state") == "DONE" else 0, x.get("at") or ""))
-        shown = "".join(_cal_ev(i) for i in ordered[:_CAL_CELL_CAP])
+        is_multi = len(ordered) >= 2
+        shown = "".join(_cal_ev(i, compact=is_multi) for i in ordered[:_CAL_CELL_CAP])
         fold = ""
-        if len(ordered) >= 2:
+        if is_multi:
             done_cnt = sum(1 for x in ordered if x.get("state") == "DONE")
             done_note = f"（含已完成 {done_cnt}）" if done_cnt else ""
             if len(ordered) > _CAL_CELL_CAP:
-                sum_txt = f"+{len(ordered) - _CAL_CELL_CAP} 项 · 查看全部 {len(ordered)} 项"
+                sum_txt = f"+{len(ordered) - _CAL_CELL_CAP} 项 · 全部 {len(ordered)} 项"
             else:
-                sum_txt = f"展开查看当日 {len(ordered)} 项"
+                sum_txt = f"展开 {len(ordered)} 项详情"
             dow = "一二三四五六日"[day.weekday()]
             pop_rows = "".join(_cal_pop_item(i) for i in ordered)
             fold = (
