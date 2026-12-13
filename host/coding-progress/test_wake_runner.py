@@ -289,7 +289,7 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "180s")
             wrap_cfg = json.loads((state / "agy-wrapup-settings.json").read_text(encoding="utf-8"))
             allow = wrap_cfg["permissions"]["allow"]
-            self.assertIn("mcp(workbench-dev:*)", allow)
+            self.assertIn("mcp(workbench-dev/*)", allow)
             self.assertFalse(any(a.startswith("command(") or a.startswith("write_file(") for a in allow))
 
             with mock.patch.object(wake_runner, "state_dir", return_value=state):
@@ -531,13 +531,14 @@ class WakeRunnerTests(unittest.TestCase):
                 sdata = json.loads((tmp_path / "agy-review-reviewer-settings.json").read_text(encoding="utf-8"))
                 allow = sdata["permissions"]["allow"]
                 deny = sdata["permissions"]["deny"]
-                self.assertIn("mcp(workbench-review:*)", allow)
-                self.assertIn("mcp(workbench-dev:*)", deny)
+                self.assertIn("mcp(workbench-review/*)", allow)
+                self.assertIn("mcp(workbench-dev/*)", deny)
+                self.assertIn("write_file(*)", deny)
                 self.assertFalse(any(a.startswith("write_file(") for a in allow))
                 # Normal agy run denies workbench-review MCP
                 cmd_agy, _, _ = wake_runner.build_command("agy", "agy.exe", "do work", cfg, {"task_id": "t-1"}, {})
                 sdata_agy = json.loads((tmp_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
-                self.assertIn("mcp(workbench-review:*)", sdata_agy["permissions"]["deny"])
+                self.assertIn("mcp(workbench-review/*)", sdata_agy["permissions"]["deny"])
                 # Reviewer MCP surface exposes only read-only + submit_review; dev submit_deliverable omits empty kind
                 if importlib.util.find_spec("mcp") is not None:
                     import agent_mcp
@@ -599,7 +600,7 @@ class WakeRunnerTests(unittest.TestCase):
                 agy_cmd, _, _ = wake_runner.build_command("agy", "agy.exe", "hi", cfg_fa, dev_job, {})
                 self.assertIn("--dangerously-skip-permissions", agy_cmd)
                 sdata = json.loads((state / "agy-wake-settings.json").read_text(encoding="utf-8"))
-                self.assertIn("mcp(workbench-review:*)", sdata["permissions"]["deny"])
+                self.assertIn("mcp(workbench-review/*)", sdata["permissions"]["deny"])
                 self.assertIn("read_file(*.dpapi)", sdata["permissions"]["deny"])
                 self.assertIn("write_file(*.dpapi)", sdata["permissions"]["deny"])
 
