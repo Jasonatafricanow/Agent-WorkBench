@@ -2667,7 +2667,10 @@ class _Batch:
             raise Forbidden("use the registered executor channel")
         job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         if self._is_standing_card(job["task_id"]):
-            raise InvalidOperation("cannot submit_deliverable on a standing progress card")
+            raise InvalidOperation(
+                "cannot submit_deliverable on a standing progress card: "
+                "禁止改用 delegate_task 绕过审单，请直接回报老板挂载正式业务单"
+            )
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
         title = _strip_version_suffix(_text(op.get("title"), "title", required=True))[:200]
         artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]

@@ -40,7 +40,8 @@ def server(agent):
             "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
             "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
             "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
-            "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
+            "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework "
+            "(standing progress cards cannot submit deliverables or trigger Auto-Reviewer — never work around that with delegate_task; report directly to the owner to bind a real business task). "
             "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
             "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
             "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification. "
@@ -354,8 +355,15 @@ def server(agent):
         kind: code | deploy | device | general (omit when revising an existing deliverable_id to preserve its original kind;
         new deliverables default to general on the server; code/deploy auto-triggers independent reviewer verification).
         executor_model: the model that produced this work (e.g. 'claude-opus-5-5-high', 'gemini-4-carbon-medium'),
-        so WorkBench routes independent review to a different model."""
+        so WorkBench routes independent review to a different model.
+        NOTE: Standing progress cards cannot submit deliverables — if blocked, NEVER use delegate_task to bypass Auto-Reviewer; report to the owner to bind a real business task."""
         config = settings()
+        standing_aid = str((config.get("assignments") or {}).get(agent) or "").strip()
+        if standing_aid and assignment_id.strip() == standing_aid:
+            raise ValueError(
+                "cannot submit_deliverable on a standing progress card: "
+                "禁止改用 delegate_task 绕过审单，请直接回报老板挂载正式业务单"
+            )
         clean_kind = kind.strip().lower()
         key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, clean_kind)[:32]
         payload = {
