@@ -11,17 +11,17 @@ from pathlib import Path
 from bridge import AGENTS, principals, settings, state_dir
 
 
-def read_entry(agent):
+def read_entry(agent, server_name="workbench-dev"):
     home = Path.home()
     if agent == "codex":
         path = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml"
-        return tomllib.loads(path.read_text("utf-8-sig")).get("mcp_servers", {}).get("workbench-dev") if path.exists() else None
+        return tomllib.loads(path.read_text("utf-8-sig")).get("mcp_servers", {}).get(server_name) if path.exists() else None
     paths = ([home / ".claude.json"] if agent == "claude" else
              [home / ".gemini" / part / "mcp_config.json" for part in ("config", "antigravity-cli", "antigravity", "antigravity-ide")])
     for path in paths:
         if path.exists():
             raw = path.read_text("utf-8-sig").strip()
-            entry = (json.loads(raw) if raw else {}).get("mcpServers", {}).get("workbench-dev")
+            entry = (json.loads(raw) if raw else {}).get("mcpServers", {}).get(server_name)
             if entry:
                 return entry
     return None
