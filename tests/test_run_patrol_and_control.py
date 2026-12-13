@@ -24,7 +24,7 @@ class RunControlAndPatrolTests(unittest.TestCase):
         self.now = "2026-12-10T10:00:00Z"
         with write_transaction(self.db) as c:
             c.execute("INSERT INTO principals VALUES('owner','Owner','human',1,?)", (self.now,))
-            c.execute("INSERT INTO workspaces VALUES('work','Work','owner','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('work','Work','owner','Asia/Shanghai',?)", (self.now,))
             c.execute("INSERT INTO memberships VALUES('work','owner','owner',1)")
         self.tok = "A" * 40
         executors.register(self.db, "work", "agy", "Antigravity (agy)", self.tok)
