@@ -73,6 +73,17 @@ class NativeTaskRouting(unittest.TestCase):
                     for _ in range(2):
                         receipt = await client.call_tool("report_progress", args)
                         self.assertFalse(getattr(receipt, "is_error", getattr(receipt, "isError", False)))
+                    # Standing progress card must reject submit_deliverable with explicit anti-bypass guidance
+                    blocked = await client.call_tool("submit_deliverable", {
+                        "assignment_id": cfg["assignments"][agent],
+                        "title": "blocked",
+                        "artifact_ref": "git:repo@abc1234",
+                        "kind": "code",
+                    })
+                    self.assertTrue(getattr(blocked, "is_error", getattr(blocked, "isError", False)))
+                    err_text = " ".join(getattr(item, "text", "") for item in (getattr(blocked, "content", None) or []))
+                    self.assertIn("standing progress card", err_text)
+                    self.assertIn("禁止改用 delegate_task 绕过审单", err_text)
 
             for agent in AGENTS:
                 asyncio.run(asyncio.wait_for(exercise(agent), 30))
