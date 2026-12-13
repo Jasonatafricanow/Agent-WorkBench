@@ -26,7 +26,7 @@ DISPATCH_ROWS = """FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace
     JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
     JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
     JOIN principals p ON p.id=m.principal_id
-    WHERE w.workspace_id=? AND b.principal_id=? AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+    WHERE w.workspace_id=? AND b.principal_id=? AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
     AND r.status='active' AND r.autonomy_level!='human_executes' AND t.state NOT IN ('DONE','CANCELLED')
     AND m.active=1 AND m.role='editor' AND p.active=1 AND p.kind='agent'
     AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))"""
@@ -88,7 +88,7 @@ def register_digest(database, workspace, principal, name, digest, *, connection=
             WHERE r.workspace_id=? AND r.current_executor_id=? AND r.status='active' AND r.autonomy_level!='human_executes'
               AND t.state NOT IN ('DONE','CANCELLED') AND NOT EXISTS (SELECT 1 FROM wake_events w
                 WHERE w.workspace_id=r.workspace_id AND w.task_id=r.task_id
-                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
                 AND w.status IN ('pending','leased','unknown','deferred'))""",
                      (now, now, workspace, principal))
 
@@ -743,14 +743,15 @@ def inbox(database, actor):
             out.append(item)
 
         # Independent deliverable review assignments (separate from task responsibility).
-        from .reviews import deliverable_submitter, parse_review_row, select_review_model
+        from .reviews import deliverable_submitter, parse_review_row, select_review_model, workspace_review_policy
+        rp = workspace_review_policy(conn, actor.workspace_id)
         rev_rows = conn.execute(
             """SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
                       t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
                       t.priority, t.state, w.status, w.created_at, pr.title AS project_title,
                       d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
                       d.revision AS deliverable_revision, d.kind AS deliverable_kind,
-                      d.executor_model, d.status AS deliverable_status, d.review_status
+                      d.executor_model, d.status AS deliverable_status, d.review_status, d.rework_count
                """ + REVIEW_DISPATCH_ROWS.replace(
                    "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id",
                    "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id"
@@ -776,9 +777,12 @@ def inbox(database, actor):
                 "deliverable_kind": r.pop("deliverable_kind"),
                 "deliverable_status": r.pop("deliverable_status"),
                 "review_status": r.pop("review_status"),
+                "rework_count": int(r.pop("rework_count") or 0),
+                "max_rework_rounds": rp.max_rework_rounds,
+                "review_budget": rp.review_budget.to_dict(),
                 "submitter_id": submitter,
                 "executor_model": r.pop("executor_model"),
-                "recommended_model": select_review_model(row["executor_model"]),
+                "recommended_model": select_review_model(row["executor_model"], policy=rp),
                 "previous_reviews": prev,
             }
             out.append(r)
@@ -795,7 +799,8 @@ def review_assignment(conn, actor, assignment_id):
         """SELECT w.id, w.status, w.origin, t.id AS task_id, t.version,
                   d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
                   d.revision, d.kind AS deliverable_kind, d.executor_model,
-                  d.status AS deliverable_status, d.review_status, d.review_executor_id """ +
+                  d.status AS deliverable_status, d.review_status, d.review_executor_id,
+                  d.rework_count """ +
         rows_sql + " AND w.id=?",
         (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
     if row is None:

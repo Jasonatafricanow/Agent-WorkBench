@@ -1,12 +1,12 @@
-"""Two-stage deliverable acceptance: independent Agent review before owner confirmation.
+"""Two-stage deliverable acceptance: policy-driven independent Auto-Reviewer before owner confirmation (ADR-0006).
 
 Rules enforced here:
 - Separation of duties: the executor who produced a deliverable cannot review it.
-- Model routing: default `gemini-4-carbon-medium`; if the producing session ran on carbon,
-  switch to `claude-opus-5-5-high`; if the producing model is unknown, default to
-  `gemini-4-neon-medium`.
-- Code/deploy deliverables auto-dispatch to the configured `reviewer` executor when registered;
-  device/general deliverables wait for the owner to trigger review manually if wanted.
+- Policy-driven model routing (defaults from `ReviewPolicy`): default `gemini-4-carbon-medium`;
+  if the producing session ran on the same model family (`carbon`), switch to `claude-opus-5-5-high`;
+  if the producing model is unknown, fall back to `gemini-4-neon-medium`.
+- Configured `auto_review_kinds` (default `code`, `deploy`) auto-dispatch to the registered
+  `reviewer` executor; other kinds wait for manual owner trigger.
 """
 from __future__ import annotations
 
@@ -14,28 +14,38 @@ import json
 from typing import Any
 
 from .errors import Forbidden, InvalidOperation
+from .policy import ReviewPolicy, load_workspace_policy
+
+_DEFAULT_POLICY = ReviewPolicy()
 
 DELIVERABLE_KINDS = ("code", "deploy", "device", "general")
-AUTO_REVIEW_KINDS = frozenset({"code", "deploy"})
+AUTO_REVIEW_KINDS = _DEFAULT_POLICY.auto_review_kinds
 REVIEW_VERDICTS = ("passed", "conditional", "failed")
 CHECK_RESULTS = ("pass", "warn", "fail", "unknown")
 ISSUE_SEVERITIES = ("high", "medium", "low")
 DEFAULT_REVIEWER_ID = "reviewer"
 MAX_REVIEW_ITEMS = 40
 
-REVIEW_MODEL_DEFAULT = "gemini-4-carbon-medium"
-REVIEW_MODEL_WHEN_CARBON = "claude-opus-5-5-high"
-REVIEW_MODEL_WHEN_UNKNOWN = "gemini-4-neon-medium"
+REVIEW_MODEL_DEFAULT = _DEFAULT_POLICY.default_model
+REVIEW_MODEL_WHEN_CARBON = _DEFAULT_POLICY.fallback_when_same_family
+REVIEW_MODEL_WHEN_UNKNOWN = _DEFAULT_POLICY.fallback_when_unknown
 
 
-def select_review_model(executor_model: str | None) -> str:
-    """Choose the reviewer model from the producing model so the same model does not grade itself."""
+def workspace_review_policy(conn, workspace_id: str) -> ReviewPolicy:
+    """Resolve the active `ReviewPolicy` for `workspace_id`."""
+    return load_workspace_policy(conn, workspace_id).review_policy
+
+
+def select_review_model(executor_model: str | None, policy: ReviewPolicy | None = None) -> str:
+    """Choose the reviewer model from the producing model so the same family never grades itself."""
+    pol = policy or _DEFAULT_POLICY
     raw = (executor_model or "").strip().lower()
     if not raw:
-        return REVIEW_MODEL_WHEN_UNKNOWN
-    if "carbon" in raw:
-        return REVIEW_MODEL_WHEN_CARBON
-    return REVIEW_MODEL_DEFAULT
+        return pol.fallback_when_unknown
+    marker = (pol.same_family_marker or "carbon").strip().lower()
+    if marker and marker in raw:
+        return pol.fallback_when_same_family
+    return pol.default_model
 
 
 def deliverable_submitter(conn, workspace_id: str, deliverable_id: str, task_id: str | None = None) -> str | None:
@@ -79,10 +89,14 @@ def _active_executor_exists(conn, workspace_id: str, principal_id: str) -> bool:
 
 
 def pick_reviewer(conn, workspace_id: str, *, exclude_principal: str | None,
-                  preferred: str | None = None) -> str | None:
+                  preferred: str | None = None,
+                  priority_candidates: tuple[str, ...] | list[str] | None = None) -> str | None:
     """Resolve an active registered executor distinct from `exclude_principal`.
+
     When `preferred` is given, invalid or self-reviewing choices raise immediately; when omitted,
-    returns DEFAULT_REVIEWER_ID if registered and distinct, else None (graceful no-op)."""
+    checks `priority_candidates` (if supplied, preferring online reviewers first) then falls back
+    to `DEFAULT_REVIEWER_ID` if registered and distinct, else None (graceful no-op).
+    """
     pref = (preferred or "").strip()
     if pref:
         if exclude_principal and pref == exclude_principal:
@@ -90,6 +104,18 @@ def pick_reviewer(conn, workspace_id: str, *, exclude_principal: str | None,
         if not _active_executor_exists(conn, workspace_id, pref):
             raise InvalidOperation(f"reviewer {pref!r} is not an active registered executor", field="reviewer_id")
         return pref
+    if priority_candidates:
+        from .executors import heartbeats_map
+        hbs = heartbeats_map(conn, workspace_id)
+        valid = [
+            cand for cand in priority_candidates
+            if cand and cand != exclude_principal and _active_executor_exists(conn, workspace_id, cand)
+        ]
+        for cand in valid:
+            if (hbs.get(cand) or {}).get("online"):
+                return cand
+        if valid:
+            return valid[0]
     if exclude_principal != DEFAULT_REVIEWER_ID and _active_executor_exists(conn, workspace_id, DEFAULT_REVIEWER_ID):
         return DEFAULT_REVIEWER_ID
     return None
@@ -184,27 +210,58 @@ def latest_reviews_map(conn, workspace_id: str, deliverable_ids: list[str]) -> d
     return out
 
 
-def format_review_notice(task_title: str, dlv_title: str, revision: int, reviewer_name: str,
-                         review: dict[str, Any]) -> str:
+def format_review_notice(
+    task_title: str,
+    dlv_title: str,
+    revision: int,
+    reviewer_name: str,
+    review: dict[str, Any],
+    *,
+    deliverable_id: str = "",
+    artifact_ref: str = "",
+    submitter_name: str = "",
+    escalated: bool = False,
+    rework_count: int = 0,
+    max_rework_rounds: int = 2,
+    one_click_hint: bool = False,
+    previous_reviews: list[dict[str, Any]] | None = None,
+) -> str:
     verdict = review["verdict"]
-    head = {
-        "passed": "✅ 审核通过（待你确认验收）",
-        "conditional": "🟡 有条件通过（待你确认验收）",
-        "failed": "❌ 审核未通过（已自动退回返工）",
-    }.get(verdict, "🔍 审核完成")
+    if verdict == "failed" and escalated:
+        head = f"🚨 合规返工已达上限（{rework_count}/{max_rework_rounds} 次 · 待老板拍板）"
+    else:
+        head = {
+            "passed": "✅ 合规已过 · 待老板最终确认",
+            "conditional": "🟡 合规有条件通过（附风险清单 · 待老板拍板）",
+            "failed": "❌ 审核未通过（已自动退回返工）",
+        }.get(verdict, "🔍 审核完成")
     c = review.get("counts") or {}
     model = f" · {review['reviewer_model']}" if review.get("reviewer_model") else ""
     lines = [
         f"{head}：{dlv_title} (v{revision})",
         f"任务：{task_title}",
-        f"审核：{reviewer_name}{model}",
-        f"核验：✅ {c.get('pass', 0)} / ⚠️ {c.get('warn', 0)} / ❌ {c.get('fail', 0)} / ❓ {c.get('unknown', 0)}",
-        f"结论：{review['summary'][:240]}",
     ]
+    if submitter_name:
+        lines.append(f"执行：{submitter_name}")
+    lines.append(f"合规：{reviewer_name}{model}")
+    if artifact_ref:
+        lines.append(f"产物：{artifact_ref[:200]}")
+    lines.append(
+        f"核验：✅ {c.get('pass', 0)} / ⚠️ {c.get('warn', 0)} / ❌ {c.get('fail', 0)} / ❓ {c.get('unknown', 0)}"
+    )
+    lines.append(f"结论：{review['summary'][:240]}")
     issues = review.get("issues") or []
     if issues:
         top = "；".join(f"[{i.get('severity', 'medium')}] {i.get('title', '')[:60]}" for i in issues[:3])
         lines.append(f"问题（共 {len(issues)} 条）：{top}")
+    if escalated and previous_reviews:
+        hist = " | ".join(
+            f"v{pr.get('deliverable_revision', '?')}:{pr.get('verdict', '')}"
+            for pr in previous_reviews[:4]
+        )
+        lines.append(f"历次审核：{hist}")
     if review.get("report_ref"):
         lines.append(f"报告：{review['report_ref'][:200]}")
+    if verdict == "passed" and deliverable_id and one_click_hint:
+        lines.append(f"一键签收：回复 /accept {deliverable_id}（或直接回复本条 /accept）")
     return "\n".join(lines)

@@ -273,3 +273,245 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(sub["status"], "SUBMITTED")
         self.assertNotIn("review_wake_event_id", sub)
         self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", sub["deliverable_id"]), [("none",)])
+
+    def test_auto_rework_two_rounds_quiet_then_passed_single_owner_notice_and_one_click_close(self):
+        from workdesk.outbox_dispatcher import build_outbound_card_payload, build_telegram_reply_markup
+        job = self.assign_to_agent("Implement ADR-0006 loop", nonce="j-loop")
+        tid = job["task_id"]
+
+        # Round 1: submit v1 -> auto review -> fail (rework 1/2, quiet, workbench.rework wake)
+        sub1 = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="lp-sub1",
+                         title="ADR-0006 PR", artifact_ref="git:repo@111", kind="code",
+                         executor_model="claude-opus-5-5-high")
+        did = sub1["deliverable_id"]
+        self.call("agent", "report", assignment_id=job["assignment_id"], idempotency_key="lp-rep1",
+                  text="v1 submitted", final=True)
+        rj1, = self.call("reviewer", "inbox")["assignments"]
+        self.assertEqual(rj1["review_context"]["review_budget"]["idle_timeout_s"], 120)
+        self.assertEqual(rj1["review_context"]["review_budget"]["total_timeout_s"], 300)
+        rev1 = self.call("reviewer", "submit_review", assignment_id=rj1["assignment_id"], idempotency_key="lp-rev1",
+                         verdict="failed", summary="缺少边界校验",
+                         checks=[{"item": "边界测试", "result": "fail", "evidence": "缺空输入用例"}],
+                         issues=[{"severity": "high", "title": "补空输入边界校验"}],
+                         reviewer_model="gemini-4-carbon-medium")
+        self.assertEqual(rev1["rework_count"], 1)
+        self.assertFalse(rev1["escalated"])
+        self.assertFalse(rev1["owner_notified"])
+        self.assertTrue(rev1["rework_wake_event_id"])
+        # ZERO owner notices so far!
+        self.assertEqual(self.q("SELECT COUNT(*) FROM delivery_outbox WHERE task_id=?", tid)[0][0], 0)
+
+        # Executor wakes with origin='workbench.rework' and submits v2
+        aj1, = [a for a in self.call("agent", "inbox")["assignments"] if a["task_id"] == tid]
+        self.assertEqual(aj1["origin"], "workbench.rework")
+        self.call("agent", "claim", assignment_id=aj1["assignment_id"], idempotency_key="lp-cl2")
+        self.call("agent", "submit_deliverable", assignment_id=aj1["assignment_id"], idempotency_key="lp-sub2",
+                  deliverable_id=did, title="ADR-0006 PR", artifact_ref="git:repo@222",
+                  executor_model="claude-opus-5-5-high")
+        self.call("agent", "report", assignment_id=aj1["assignment_id"], idempotency_key="lp-rep2",
+                  text="v2 submitted", final=True)
+
+        # Round 2: fail again (rework 2/2, still quiet, second workbench.rework wake)
+        rj2, = self.call("reviewer", "inbox")["assignments"]
+        self.assertEqual(rj2["review_context"]["rework_count"], 1)
+        rev2 = self.call("reviewer", "submit_review", assignment_id=rj2["assignment_id"], idempotency_key="lp-rev2",
+                         verdict="failed", summary="仍有 1 处测试漏覆盖",
+                         issues=[{"severity": "medium", "title": "补充并发单测"}],
+                         reviewer_model="gemini-4-carbon-medium")
+        self.assertEqual(rev2["rework_count"], 2)
+        self.assertFalse(rev2["escalated"])
+        self.assertFalse(rev2["owner_notified"])
+        self.assertTrue(rev2["rework_wake_event_id"])
+        self.assertEqual(self.q("SELECT COUNT(*) FROM delivery_outbox WHERE task_id=?", tid)[0][0], 0)
+
+        # Round 3: executor submits v3 -> reviewer passes -> EXACTLY 1 final owner notice!
+        aj2, = [a for a in self.call("agent", "inbox")["assignments"] if a["task_id"] == tid]
+        self.assertEqual(aj2["origin"], "workbench.rework")
+        self.call("agent", "claim", assignment_id=aj2["assignment_id"], idempotency_key="lp-cl3")
+        self.call("agent", "submit_deliverable", assignment_id=aj2["assignment_id"], idempotency_key="lp-sub3",
+                  deliverable_id=did, title="ADR-0006 PR", artifact_ref="git:repo@333",
+                  executor_model="claude-opus-5-5-high")
+        self.call("agent", "report", assignment_id=aj2["assignment_id"], idempotency_key="lp-rep3",
+                  text="v3 submitted", final=True)
+        rj3, = self.call("reviewer", "inbox")["assignments"]
+        rev3 = self.call("reviewer", "submit_review", assignment_id=rj3["assignment_id"], idempotency_key="lp-rev3",
+                         verdict="passed", summary="全部检查项与测试通过",
+                         checks=[{"item": "测试通过", "result": "pass", "evidence": "all green"}],
+                         reviewer_model="gemini-4-carbon-medium")
+        self.assertEqual(rev3["verdict"], "passed")
+        self.assertTrue(rev3["owner_notified"])
+
+        # Exactly 1 notice sent to owner across the entire 3-round cycle
+        notices = self.q("SELECT payload_json FROM delivery_outbox WHERE task_id=?", tid)
+        self.assertEqual(len(notices), 1)
+        payload = json.loads(notices[0][0])
+        self.assertTrue(payload.get("one_click_accept"))
+        self.assertEqual(payload.get("deliverable_id"), did)
+        self.assertIn(f"/accept {did}", payload["text"])
+        markup = build_telegram_reply_markup(payload)
+        self.assertEqual(markup["inline_keyboard"][0][0]["callback_data"], f"accept:{did}")
+        card = build_outbound_card_payload("ws", {"delivery_id": "del-1", "task_id": tid}, payload, "bot", "100", "99")
+        self.assertEqual(card["deliverable_id"], did)
+
+        # Owner dashboard shows top-pinned "合规已过 · 待最终确认" section with one-click button
+        home_html = self.fixture.get("/", self.fixture.owner_auth)
+        self.assertIn("合规已过 · 待最终确认", home_html)
+        self.assertIn("确认收货并结案", home_html)
+        self.assertIn("已自动返工 2 轮", home_html)
+        self.assertLess(home_html.index("合规已过 · 待最终确认"), home_html.index("待审批"))
+
+        # Owner clicks one-click "确认收货并结案" -> ACCEPTED + DONE in one transaction
+        ver, = self.q("SELECT version FROM tasks WHERE id=?", tid)[0]
+        st_ok, loc_ok = self.fixture.post_form(self.fixture.form(
+            action="confirm_deliverable_close", nonce="confirm-1", task_id=tid,
+            deliverable_id=did, version=str(ver),
+        ))
+        self.assertEqual(st_ok, 303, loc_ok)
+        self.assertIn("ok=", loc_ok, urllib.parse.unquote(loc_ok or ""))
+        self.assertEqual(self.q("SELECT status FROM deliverables WHERE id=?", did), [("ACCEPTED",)])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid), [("DONE",)])
+        ev_ch, = self.q(
+            "SELECT channel FROM task_events WHERE task_id=? AND kind='deliverable_accepted' ORDER BY rowid DESC LIMIT 1",
+            tid,
+        )[0]
+        self.assertEqual(ev_ch, "owner")
+
+    def test_rework_cap_exceeded_stops_auto_rework_and_escalates_to_owner(self):
+        from workdesk.policy import set_workspace_policy
+        set_workspace_policy(self.db, "ws", review_policy={"max_rework_rounds": 1})
+        job = self.assign_to_agent("Cap escalation test", nonce="j-cap")
+        tid = job["task_id"]
+
+        # Fail #1: auto-rework (0 < 1 -> rework_count becomes 1, quiet)
+        sub1 = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="cap-s1",
+                         title="Patch", artifact_ref="git:r@1", kind="code", executor_model="claude-opus-5-5-high")
+        did = sub1["deliverable_id"]
+        self.call("agent", "report", assignment_id=job["assignment_id"], idempotency_key="cap-r1", text="v1", final=True)
+        rj1, = self.call("reviewer", "inbox")["assignments"]
+        rev1 = self.call("reviewer", "submit_review", assignment_id=rj1["assignment_id"], idempotency_key="cap-v1",
+                         verdict="failed", summary="第一次失败", issues=[{"severity": "high", "title": "bug 1"}])
+        self.assertEqual(rev1["rework_count"], 1)
+        self.assertFalse(rev1["escalated"])
+        self.assertEqual(self.q("SELECT COUNT(*) FROM delivery_outbox WHERE task_id=?", tid)[0][0], 0)
+
+        # Resubmit v2 -> Fail #2: rework_count == 1 == max_rework_rounds -> escalate, DO NOT wake executor!
+        aj1, = [a for a in self.call("agent", "inbox")["assignments"] if a["task_id"] == tid]
+        self.call("agent", "claim", assignment_id=aj1["assignment_id"], idempotency_key="cap-cl2")
+        self.call("agent", "submit_deliverable", assignment_id=aj1["assignment_id"], idempotency_key="cap-s2",
+                  deliverable_id=did, title="Patch", artifact_ref="git:r@2", executor_model="claude-opus-5-5-high")
+        self.call("agent", "report", assignment_id=aj1["assignment_id"], idempotency_key="cap-r2", text="v2", final=True)
+        rj2, = self.call("reviewer", "inbox")["assignments"]
+        rev2 = self.call("reviewer", "submit_review", assignment_id=rj2["assignment_id"], idempotency_key="cap-v2",
+                         verdict="failed", summary="返工后仍失败", issues=[{"severity": "high", "title": "bug 2"}])
+        self.assertTrue(rev2["escalated"])
+        self.assertIsNone(rev2["rework_wake_event_id"])
+        self.assertTrue(rev2["owner_notified"])
+        # Agent inbox has NO new wake event
+        self.assertEqual([a for a in self.call("agent", "inbox")["assignments"] if a["task_id"] == tid], [])
+        # Owner received exactly 1 escalation notice
+        notices = self.q("SELECT payload_json FROM delivery_outbox WHERE task_id=?", tid)
+        self.assertEqual(len(notices), 1)
+        pl = json.loads(notices[0][0])
+        self.assertEqual(pl["kind"], "deliverable_review_escalated")
+        self.assertIn("已达上限", pl["text"])
+        self.assertIn("历次审核", pl["text"])
+
+    def test_owner_confirm_and_close_blocks_executors_enforces_telegram_provenance_and_partial_deliverables(self):
+        from workdesk.contracts import ActorContext
+        from workdesk.errors import EvidenceRequired, Forbidden, InvalidOperation
+        from workdesk.identity import bind_identity, record_inbound, record_outbound_card
+
+        job = self.assign_to_agent("Provenance & security test", nonce="j-sec")
+        tid = job["task_id"]
+        sub1 = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="sec-s1",
+                         title="Code A", artifact_ref="git:r@a", kind="code", executor_model="claude-opus-5-5-high")
+        did1 = sub1["deliverable_id"]
+        sub2 = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="sec-s2",
+                         title="Notes B", artifact_ref="doc:b", kind="general")
+        did2 = sub2["deliverable_id"]
+
+        # Cannot confirm before compliance review passes
+        with self.assertRaises(InvalidOperation):
+            self.fixture.app.tasks.apply(
+                actor=self.fixture.owner, idempotency_key="early-confirm",
+                operations=[{"op": "owner_confirm_and_close", "deliverable_id": did1, "evidence_type": "explicit_user"}],
+            )
+
+        # Reviewer passes did1
+        rj, = self.call("reviewer", "inbox")["assignments"]
+        self.call("reviewer", "submit_review", assignment_id=rj["assignment_id"], idempotency_key="sec-pass",
+                  verdict="passed", summary="LGTM", reviewer_model="gemini-4-carbon-medium")
+
+        # Any executor attempting to self-sign ACCEPTED via owner_confirm_and_close MUST be Forbidden
+        agent_actor = ActorContext("ws", "agent", "editor", "executor")
+        reviewer_actor = ActorContext("ws", "reviewer", "editor", "executor")
+        for bad_actor, key in ((agent_actor, "forged-1"), (reviewer_actor, "forged-2")):
+            with self.assertRaises(Forbidden):
+                self.fixture.app.tasks.apply(
+                    actor=bad_actor, idempotency_key=key,
+                    operations=[{"op": "owner_confirm_and_close", "deliverable_id": did1, "evidence_type": "explicit_user"}],
+                )
+        self.assertEqual(self.q("SELECT status FROM deliverables WHERE id=?", did1), [("SUBMITTED",)])
+
+        # Telegram channel without a cited real owner inbox message is refused
+        tg_owner = ActorContext("ws", "owner", "owner", "telegram")
+        with self.assertRaises(EvidenceRequired):
+            self.fixture.app.tasks.apply(
+                actor=tg_owner, idempotency_key="tg-fake",
+                operations=[{"op": "owner_confirm_and_close", "deliverable_id": did1,
+                             "evidence_type": "explicit_user", "source_ref": "tg://workbot/1/999"}],
+            )
+
+        # Register outbound card with deliverable_id and simulate owner replying /accept on Telegram
+        bind_identity(self.db, provider="telegram", bot_id="workbot", external_user_id="888", principal_id="owner")
+        record_outbound_card(
+            self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+            chat_id="888", message_id="501", kind="report", task_id=tid, deliverable_id=did1,
+        )
+        intake = record_inbound(
+            self.db, workspace_id="ws", platform="telegram", bot_id="workbot",
+            update_id="u-acc-1", chat_id="888", message_id="502", external_user_id="888",
+            raw_source_ref="tg://workbot/888/502", handled_inline=True, reply_to_message_id="501",
+        )
+        self.assertEqual(intake["reply_context"]["deliverable_id"], did1)
+
+        # Confirm did1 via Telegram -> did1 ACCEPTED (channel='telegram'), task NOT closed yet because did2 is pending!
+        res = self.fixture.app.tasks.apply(
+            actor=tg_owner, idempotency_key="tg-acc-1",
+            operations=[{"op": "owner_confirm_and_close", "deliverable_id": did1,
+                         "evidence_type": "explicit_user", "source_ref": "tg://workbot/888/502"}],
+        )[0]
+        self.assertEqual(res["status"], "ACCEPTED")
+        self.assertFalse(res["closed"])
+        self.assertEqual(res["remaining_pending"], [did2])
+        self.assertEqual(res["channel"], "telegram")
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", tid), [("DOING",)])
+        ev_ch, = self.q(
+            "SELECT channel FROM task_events WHERE task_id=? AND kind='deliverable_accepted' ORDER BY rowid DESC LIMIT 1",
+            tid,
+        )[0]
+        self.assertEqual(ev_ch, "telegram")
+
+    def test_workspace_review_policy_overrides_auto_kinds_and_model_routing(self):
+        from workdesk.policy import set_workspace_policy
+        set_workspace_policy(
+            self.db, "ws",
+            governance_mode="solo",
+            review_policy={
+                "default_model": "gemini-4-carbon-fast",
+                "fallback_when_same_family": "claude-opus-5-5-max",
+                "auto_review_kinds": ["device"],
+                "review_budget": {"idle_timeout_s": 90, "total_timeout_s": 240},
+            },
+        )
+        job = self.assign_to_agent("Policy routing test", nonce="j-pol")
+        # code is NO LONGER in auto_review_kinds -> no auto review
+        s_code = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="pr-c",
+                           title="Code", artifact_ref="git:x", kind="code", executor_model="claude-opus-5-5-high")
+        self.assertNotIn("review_wake_event_id", s_code)
+        # device IS in auto_review_kinds -> dispatches with custom default_model and budget
+        s_dev = self.call("agent", "submit_deliverable", assignment_id=job["assignment_id"], idempotency_key="pr-d",
+                          title="Watchface", artifact_ref="band:v4", kind="device", executor_model="claude-opus-5-5-high")
+        self.assertEqual(s_dev["recommended_model"], "gemini-4-carbon-fast")
+        self.assertEqual(s_dev["review_budget"]["idle_timeout_s"], 90)
+        self.assertEqual(s_dev["review_budget"]["total_timeout_s"], 240)

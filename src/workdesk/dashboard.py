@@ -357,6 +357,7 @@ KIND_LABELS = {
     "approval_requested": "申请审批", "approval_decided": "审批结论", "rework_requested": "退回返工",
     "event_redacted": "记录删除", "event_revised": "记录编辑", "approved_ops_applied": "执行已批准的修改",
     "deliverable_review_requested": "派发审核", "deliverable_reviewed": "Agent 审核",
+    "deliverable_review_escalated": "审核超限升级",
 }
 
 REVIEW_STATUS_BADGES = {
@@ -483,7 +484,7 @@ def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
                JOIN principals p ON p.id=r.current_executor_id AND p.kind='agent'
                JOIN wake_events w
                  ON w.workspace_id=t.workspace_id AND w.task_id=t.id
-                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
                 AND w.status='completed'
                WHERE t.workspace_id=?
                  AND t.state NOT IN ('DONE','CANCELLED')
@@ -495,7 +496,7 @@ def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
                  AND NOT EXISTS (
                    SELECT 1 FROM wake_events w2
                    WHERE w2.workspace_id=t.workspace_id AND w2.task_id=t.id
-                     AND w2.origin IN ('workbench.assignment','workbench.handoff','workbench.resume')
+                     AND w2.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
                      AND w2.status IN ('pending','leased','deferred')
                  )
                GROUP BY t.id
@@ -1349,10 +1350,12 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
         atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
         rev_html = _review_summary_card(d, names)
+        rw = int(d.get("rework_count") or 0)
+        rw_chip = f" <span class='wd-chip warn'>已自动返工 {rw} 轮</span>" if rw > 0 else ""
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
                  f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>"
-                 f"{_review_badge(d, 'wd-chip')}")
-        return _row("", title, ref_html, act, rev_html + atts_html, stacked=bool(act))
+                 f"{_review_badge(d, 'wd-chip')}{rw_chip}")
+        return _row("ok" if d.get("review_status") == "passed" else "", title, ref_html, act, rev_html + atts_html, stacked=bool(act))
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
@@ -1446,11 +1449,19 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         return _row("hollow", f"<a href='{_task_href(s['task_id'])}'>{e(s['title'])}</a>",
                     f"{e(s['from'])} → {e(s['to'])} <span class=sep>·</span> {e(s['basis'])}", act)
 
+    passed_ready_dlvs = [
+        d for d in (ov.get("deliverables_pending") or [])
+        if d.get("review_status") == "passed" and d.get("status") in ("SUBMITTED", "ACKNOWLEDGED")
+    ]
+    passed_ready_ids = {d["id"] for d in passed_ready_dlvs}
+    other_pending_dlvs = [d for d in (ov.get("deliverables_pending") or []) if d["id"] not in passed_ready_ids]
+
     attention = [
+        ("合规已过 · 待最终确认", "合规总监已审核通过 · 老板一键确认收货并结案", passed_ready_dlvs, deliverable_item, "ok"),
         ("待审批", "owner-action · 批准、延后或拒绝", ov["my_approvals"], approval_item, "warn"),
         ("结果不明、需要核对", "", ov["unknown_outcomes"], unknown_item, "warn"),
         ("需要我处理", "", ov["my_human_actions"], human_item, ""),
-        ("交付物待验收", "", ov["deliverables_pending"], deliverable_item, ""),
+        ("交付物待验收", "", other_pending_dlvs, deliverable_item, ""),
         ("Agent 已汇报待验收", "", agent_reviews_list, agent_review_item, ""),
         ("同伴收到但没写进任务的消息", "补关联或新建任务", companion_pending_list, companion_pending_item, "warn"),
         ("进行中但三天没动", "归位到待开工就行，不丢", doing_stale_list, doing_stale_item, "alert"),

@@ -289,7 +289,7 @@ def record_outbound_card(database: str | Path, *, workspace_id: str, platform: s
                          chat_id: str, message_id: str, kind: str,
                          task_id: str | None = None, human_request_id: str | None = None,
                          approval_id: str | None = None, assignment_id: str | None = None,
-                         delivery_id: str | None = None,
+                         delivery_id: str | None = None, deliverable_id: str | None = None,
                          clock: Callable[[], str] = utc_now) -> dict:
     """Register one Telegram message the Host sent, with what it is about.
 
@@ -304,17 +304,17 @@ def record_outbound_card(database: str | Path, *, workspace_id: str, platform: s
     with write_transaction(database) as conn:
         conn.execute(
             """INSERT OR REPLACE INTO outbound_cards(workspace_id,platform,bot_id,chat_id,message_id,
-                 kind,task_id,human_request_id,approval_id,assignment_id,delivery_id,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 kind,task_id,human_request_id,approval_id,assignment_id,delivery_id,deliverable_id,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (workspace_id, platform, bot_id, str(chat_id), str(message_id), kind,
-             task_id, human_request_id, approval_id, assignment_id, delivery_id, now))
+             task_id, human_request_id, approval_id, assignment_id, delivery_id, deliverable_id, now))
     return {"recorded": True}
 
 
 def _lookup_outbound_card(conn, *, workspace_id: str, platform: str, bot_id: str, chat_id: str,
                           message_id: str) -> dict | None:
     row = conn.execute(
-        """SELECT kind, task_id, human_request_id, approval_id, assignment_id, delivery_id, created_at
+        """SELECT kind, task_id, human_request_id, approval_id, assignment_id, delivery_id, deliverable_id, created_at
            FROM outbound_cards WHERE workspace_id=? AND platform=? AND bot_id=? AND chat_id=? AND message_id=?""",
         (workspace_id, platform, bot_id, str(chat_id), str(message_id))).fetchone()
     return dict(row) if row else None

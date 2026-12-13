@@ -75,3 +75,26 @@ export function compactSpool(spoolFile) {
   fs.renameSync(temp, spoolFile);
   return open;
 }
+
+export function buildAcceptCardReplyMarkup(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const did = String(payload.deliverable_id || '').trim();
+  if (payload.one_click_accept && did && did.length <= 55) {
+    return { inline_keyboard: [[{ text: '✅ 确认收货并结案', callback_data: `accept:${did}` }]] };
+  }
+  return null;
+}
+
+export function parseAcceptCallbackData(data) {
+  const raw = String(data || '').trim();
+  if (!raw.startsWith('accept:')) return null;
+  const did = raw.slice('accept:'.length).trim();
+  return did || null;
+}
+
+export function resolveAcceptDeliverableId(matchText, replyContext) {
+  const direct = String(matchText || '').trim().split(/\s+/)[0] || '';
+  if (direct) return direct;
+  const fromCard = String(replyContext?.deliverable_id || '').trim();
+  return fromCard || null;
+}

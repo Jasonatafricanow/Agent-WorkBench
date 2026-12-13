@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { wb } from './workbench-client.mjs';
 import { createWorkbenchTools, retryMemoryWrites } from './tools.mjs';
 import { setTurn, clearTurn } from './turn-context.mjs';
-import { compactSpool as compactSpoolFile, extractAttachments, formatInboundText } from './intake-helpers.mjs';
+import { buildAcceptCardReplyMarkup, compactSpool as compactSpoolFile, extractAttachments, formatInboundText, parseAcceptCallbackData, resolveAcceptDeliverableId } from './intake-helpers.mjs';
 
 const RUNTIME = process.env.PI_RUNTIME || '/opt/pi-runtime';
 const require = createRequire(RUNTIME + '/package.json');
@@ -179,10 +179,12 @@ async function retryPendingReplies() {
   }
 }
 
-async function sendLong(chatId, text, card = null) {
+async function sendLong(chatId, text, card = null, { replyMarkup = null } = {}) {
   const ids = [];
   for (let i = 0; i < text.length; i += 3900) {
-    const message = await bot.api.sendMessage(chatId, text.slice(i, i + 3900));
+    const isLast = i + 3900 >= text.length;
+    const opts = isLast && replyMarkup ? { reply_markup: replyMarkup } : undefined;
+    const message = await bot.api.sendMessage(chatId, text.slice(i, i + 3900), opts);
     ids.push(message.message_id);
   }
   if (card) await registerCards(chatId, ids, card).catch(error =>
@@ -191,26 +193,27 @@ async function sendLong(chatId, text, card = null) {
 }
 
 // A Telegram reply to any message_id of this card resolves to the same context
-// (task / ask_human / approval), so the owner can answer without typing an id.
+// (task / ask_human / approval / deliverable), so the owner can answer without typing an id.
 async function registerCards(chatId, messageIds, card) {
   for (const id of messageIds) {
     await wb('/v1/intake/outbound_card', { platform: 'telegram', bot_id: BOT_ID,
       chat_id: String(chatId), message_id: String(id), kind: card.kind || 'plain',
       task_id: card.task_id || null, human_request_id: card.human_request_id || null,
       approval_id: card.approval_id || null, assignment_id: card.assignment_id || null,
-      delivery_id: card.delivery_id || null });
+      delivery_id: card.delivery_id || null, deliverable_id: card.deliverable_id || null });
   }
 }
 
 // What a delivery_outbox payload is really carrying (ask_human / approval ask /
-// plain report), so a reply to it resolves to the right context.
+// deliverable review / plain report), so a reply to it resolves to the right context.
 function cardFromDelivery(item) {
   const payload = item.payload || {};
   if (payload.human_action_id) return { kind: 'ask_human', task_id: item.task_id,
     human_request_id: payload.human_action_id, delivery_id: item.delivery_id };
   if (payload.approval_id) return { kind: 'approval', task_id: item.task_id,
     approval_id: payload.approval_id, delivery_id: item.delivery_id };
-  return { kind: 'report', task_id: item.task_id, delivery_id: item.delivery_id };
+  return { kind: 'report', task_id: item.task_id, delivery_id: item.delivery_id,
+    deliverable_id: payload.deliverable_id || null };
 }
 
 function formatReplyContext(context) {
@@ -220,6 +223,7 @@ function formatReplyContext(context) {
     parts.push(`在回复一个提问（human_action ${context.human_request_id}）`);
   else if (context.kind === 'approval' && context.approval_id)
     parts.push(`在回复一个审批请求（approval ${context.approval_id}）`);
+  else if (context.deliverable_id) parts.push(`在回复一份合规审核汇报（deliverable ${context.deliverable_id}）`);
   else if (context.kind === 'report') parts.push('在回复一份汇报');
   else parts.push('在回复 bot 之前发出的一条消息');
   if (context.task_id) parts.push(`任务 ${context.task_id}`);
@@ -266,6 +270,75 @@ bot.command(['approve', 'deny'], async ctx => {
     await ctx.reply(`审批 ${approvalId}：${result.status}`);
   } catch (error) {
     await ctx.reply('审批没有记录：' + (error.code || error.message));
+  }
+});
+
+async function runOwnerAcceptConfirm({ identity, updateId, chatId, messageId, replyToMessageId, rawDeliverableId, reason }) {
+  const sourceRef = `tg://${BOT_ID}/${chatId}/${messageId}`;
+  const intake = await wb('/v1/intake/inbound', { platform: 'telegram', bot_id: BOT_ID,
+    update_id: String(updateId), chat_id: String(chatId), message_id: String(messageId),
+    external_user_id: String(identity.external_user_id), raw_source_ref: sourceRef, handled_inline: true,
+    reply_to_message_id: replyToMessageId ? String(replyToMessageId) : null });
+  const deliverableId = resolveAcceptDeliverableId(rawDeliverableId, intake.reply_context);
+  if (intake.accepted && intake.wake_event_id) {
+    await wb('/v1/wake/settle', { event_id: intake.wake_event_id, status: 'completed', run_ref: 'accept-command' }).catch(() => {});
+    await wb('/v1/intake/finish', { inbox_id: intake.inbox_id, ok: true }).catch(() => {});
+  }
+  if (!deliverableId) return { ok: false, message: '没找到要签收的交付物：请直接回复那条合规审核卡片并发送 /accept，或在命令后写上 deliverable_id。' };
+  const [res] = await wb('/v1/tools/change_tasks', {
+    identity,
+    idempotency_key: `tg-accept:${BOT_ID}:${chatId}:${messageId}`,
+    operations: [{
+      op: 'owner_confirm_and_close',
+      deliverable_id: deliverableId,
+      evidence_type: 'explicit_user',
+      source_ref: sourceRef,
+      reason: reason || 'Telegram 一键确认收货并结案',
+    }],
+  });
+  const suffix = res?.closed ? '，任务已自动结案 (DONE)' : '（任务仍有其他待验收交付物，暂保持打开）';
+  return { ok: true, message: `✅ 交付物 ${deliverableId} 已确认签收${suffix}` };
+}
+
+bot.command('accept', async ctx => {
+  const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(ctx.from.id) };
+  try {
+    const out = await runOwnerAcceptConfirm({
+      identity,
+      updateId: ctx.update.update_id,
+      chatId: ctx.chat.id,
+      messageId: ctx.message.message_id,
+      replyToMessageId: ctx.message.reply_to_message?.message_id || null,
+      rawDeliverableId: ctx.match || '',
+      reason: 'Telegram /accept 一键确认收货并结案',
+    });
+    await ctx.reply(out.message);
+  } catch (error) {
+    await ctx.reply('签收未完成：' + (error.message || error.code));
+  }
+});
+
+bot.on('callback_query:data', async ctx => {
+  const deliverableId = parseAcceptCallbackData(ctx.callbackQuery?.data);
+  if (!deliverableId) return;
+  const chatId = ctx.callbackQuery?.message?.chat?.id || ctx.from?.id;
+  const cbId = ctx.callbackQuery?.id || String(ctx.update.update_id);
+  const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(ctx.from.id) };
+  try {
+    const out = await runOwnerAcceptConfirm({
+      identity,
+      updateId: `cb:${ctx.update.update_id}`,
+      chatId,
+      messageId: `cb:${cbId}`,
+      replyToMessageId: ctx.callbackQuery?.message?.message_id || null,
+      rawDeliverableId: deliverableId,
+      reason: 'Telegram 回调按钮一键确认收货并结案',
+    });
+    await ctx.answerCallbackQuery({ text: out.ok ? '已确认签收' : '签收未完成' }).catch(() => {});
+    if (chatId) await bot.api.sendMessage(chatId, out.message).catch(() => {});
+  } catch (error) {
+    await ctx.answerCallbackQuery({ text: '签收失败', show_alert: true }).catch(() => {});
+    if (chatId) await bot.api.sendMessage(chatId, '签收未完成：' + (error.message || error.code)).catch(() => {});
   }
 });
 
@@ -442,7 +515,8 @@ async function pumpDeliveries() {
       continue;
     }
     try {
-      const ids = await sendLong(chatId, String(item.payload?.text || ''), cardFromDelivery(item));
+      const ids = await sendLong(chatId, String(item.payload?.text || ''), cardFromDelivery(item),
+        { replyMarkup: buildAcceptCardReplyMarkup(item.payload) });
       // A CLI run only printed it: settle as simulated so it never counts as a carrier receipt.
       await wb('/v1/delivery/settle', CLI ? { delivery_id: item.delivery_id, status: 'simulated' }
         : { delivery_id: item.delivery_id, status: 'sent', provider_message_id: ids.join(',') });

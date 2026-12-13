@@ -90,13 +90,27 @@ def _tg_opener(proxy: str = "") -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
-def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "") -> str:
+def build_telegram_reply_markup(payload: dict) -> dict | None:
+    """Attach a Telegram inline sign-off button for compliance-passed deliverables."""
+    if not isinstance(payload, dict):
+        return None
+    did = str(payload.get("deliverable_id") or "").strip()
+    if payload.get("one_click_accept") and did and len(did) <= 55:
+        return {"inline_keyboard": [[{"text": "✅ 确认收货并结案", "callback_data": f"accept:{did}"}]]}
+    return None
+
+
+def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "",
+            reply_markup: dict | None = None) -> str:
     opener = _tg_opener(proxy)
     parts = _split_for_telegram(text)
     first_message_id = ""
     for idx, part in enumerate(parts):
         prefix = f"({idx + 1}/{len(parts)}) " if len(parts) > 1 else ""
-        body = json.dumps({"chat_id": chat_id, "text": prefix + part}, ensure_ascii=False).encode("utf-8")
+        payload_dict: dict[str, Any] = {"chat_id": chat_id, "text": prefix + part}
+        if reply_markup and idx == len(parts) - 1:
+            payload_dict["reply_markup"] = reply_markup
+        body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{bot_token}/sendMessage",
             data=body,
@@ -298,6 +312,8 @@ def build_outbound_card_payload(
         card["approval_id"] = approval_id
     if payload.get("assignment_id"):
         card["assignment_id"] = payload["assignment_id"]
+    if payload.get("deliverable_id"):
+        card["deliverable_id"] = payload["deliverable_id"]
     return card
 
 
@@ -400,8 +416,11 @@ def dispatch_once(
         attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
         try:
             full_text = format_telegram_text(payload, text)
+            reply_markup = build_telegram_reply_markup(payload)
             if attachments:
                 msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments, proxy=proxy)
+            elif reply_markup:
+                msg_id = tg_send(token, chat_id, full_text, proxy=proxy, reply_markup=reply_markup)
             else:
                 msg_id = tg_send(token, chat_id, full_text, proxy=proxy)
             delivered_at = utc_now()
