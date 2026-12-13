@@ -1364,14 +1364,26 @@ class _Batch:
         return {"project_id": pid, "state": state}
 
     def op_handoff(self, op: dict, evidence: str) -> dict:
-        """The current executor (an Agent) passes the task to another Agent at the same level or lower,
+        """The current executor (an Agent) passes the task to another Agent or logical pool at the same level or lower,
         leaving a checkpoint. Raising autonomy or handing to a human stays the owner's call."""
+        from .executors import ensure_pool_principal, is_pool_id
         task = self.task(op)
         resp = self.c.execute("SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=?",
                               (self.ws, task["id"])).fetchone()
-        if resp is None or resp["status"] != "active" or resp["current_executor_id"] != self.actor.principal_id:
+        holds_lease = resp is not None and self.c.execute(
+            """SELECT 1 FROM wake_events WHERE workspace_id=? AND task_id=? AND status IN ('leased','unknown')
+               AND host_run_ref=? LIMIT 1""",
+            (self.ws, task["id"], f"executor:{self.actor.principal_id}:{resp['version']}"),
+        ).fetchone() is not None
+        if resp is None or resp["status"] != "active" or (
+            resp["current_executor_id"] != self.actor.principal_id and not holds_lease
+        ):
             raise Forbidden("only the current executor of an active delegation can hand off")
-        target = self.member(op.get("to_executor_id"), "to_executor_id")
+        raw_target = op.get("to_executor_id")
+        if is_pool_id(raw_target):
+            target = ensure_pool_principal(self.c, self.ws, str(raw_target), self.now)
+        else:
+            target = self.member(raw_target, "to_executor_id")
         if not self._is_agent(target) or target == self.actor.principal_id:
             raise InvalidOperation("handoff goes to another Agent; handing to a human is the owner's decision")
         next_action = _text(op.get("next_action"), "next_action", required=True)
@@ -1384,7 +1396,11 @@ class _Batch:
         self._responsibility_event(task["id"], "delegated", dict(op, reason=_text(op.get("reason"), "reason") or "handoff"),
                                    resp, target, resp["autonomy_level"], profile)
         event_id = self.event(task["id"], "handoff", op, evidence, after={"from": self.actor.principal_id, "to": target})
-        wake_id = self._notify_executor(task["id"], event_id, "agent_handoff")
+        wake_id = self._notify_executor(
+            task["id"], event_id, "agent_handoff",
+            target_pool=(target if is_pool_id(target) else None),
+            cross_device_handoff=True,
+        )
         return {"task_id": task["id"], "to_executor_id": target, "wake_event_id": wake_id,
                 "event_id": event_id}
 
@@ -1791,14 +1807,14 @@ class _Batch:
         }
 
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:
-        from .executors import assignment, review_assignment
+        from .executors import _previous_task_executor, assignment, is_pool_id, review_assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
         is_review = False
         try:
-            job = assignment(self.c, self.actor, op.get("assignment_id"))
+            job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         except NotFound:
-            job = review_assignment(self.c, self.actor, op.get("assignment_id"))
+            job = review_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
             is_review = True
         task_op = {"task_id": job["task_id"], "expected_version": job["version"], "source_ref": job["id"]}
         is_standing = False if is_review else self._is_standing_card(job["task_id"])
@@ -1817,8 +1833,30 @@ class _Batch:
                 raw_lease = op.get("lease_seconds")
                 lease_sec = max(60, min(7200, int(raw_lease))) if type(raw_lease) is int else 1800
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,lease_until=?,attempts=attempts+1,updated_at=?
-                              WHERE workspace_id=? AND id=?""", (run, lease_until, self.now, self.ws, job["id"]))
+            is_cross = False
+            prev_exec = None
+            if not is_review:
+                prev_exec = _previous_task_executor(self.c, self.ws, job["task_id"])
+                assigned_exec = job["current_executor_id"]
+                is_cross = (
+                    bool(job["cross_device_handoff"])
+                    or (bool(prev_exec) and prev_exec != self.actor.principal_id)
+                    or (bool(assigned_exec) and not is_pool_id(assigned_exec) and assigned_exec != self.actor.principal_id)
+                )
+            claimed = self.c.execute(
+                """UPDATE wake_events
+                   SET status='leased', host_run_ref=?, lease_until=?, cross_device_handoff=?,
+                       attempts=attempts+1, updated_at=?
+                   WHERE workspace_id=? AND id=? AND status='pending'""",
+                (run, lease_until, 1 if is_cross else 0, self.now, self.ws, job["id"]),
+            ).rowcount
+            if claimed != 1:
+                raise VersionConflict("assignment has already been accepted")
+            if is_review and job["review_executor_id"] != self.actor.principal_id:
+                self.c.execute(
+                    "UPDATE deliverables SET review_executor_id=?, updated_at=? WHERE workspace_id=? AND id=?",
+                    (self.actor.principal_id, self.now, self.ws, job["deliverable_id"]),
+                )
             if not is_standing and not is_review:
                 if task["loop_started_at"] is None:
                     self.c.execute(
@@ -1829,10 +1867,26 @@ class _Batch:
                     self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
                     self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
                                evidence, before={"state": "READY"}, after={"state": "DOING"})
-            after_accept = {"executor_id": self.actor.principal_id}
+            after_accept: dict[str, Any] = {"executor_id": self.actor.principal_id}
             if is_review:
                 after_accept.update(review=True, deliverable_id=job["deliverable_id"], revision=job["revision"])
+                if job["target_pool"]:
+                    after_accept["target_pool"] = job["target_pool"]
+            else:
+                if is_cross:
+                    after_accept["cross_device_handoff"] = True
+                if prev_exec and prev_exec != self.actor.principal_id:
+                    after_accept["previous_executor_id"] = prev_exec
+                if job["target_pool"]:
+                    after_accept["target_pool"] = job["target_pool"]
             event_id = self.event(job["task_id"], "executor_accepted", task_op, evidence, after=after_accept)
+            out_claim: dict[str, Any] = {
+                "task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
+                "executor_id": self.actor.principal_id,
+            }
+            if not is_review:
+                out_claim["cross_device_handoff"] = is_cross
+            return out_claim
         else:
             if is_review and op.get("final"):
                 raise InvalidOperation("use submit_review to complete a deliverable review")
@@ -2277,11 +2331,12 @@ class _Batch:
     def _has_active_agent_executor(self, task_id: str) -> str | None:
         row = self.c.execute(
             """SELECT r.current_executor_id FROM task_responsibilities r
-               JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
-               JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
-               JOIN principals p ON p.id=b.principal_id
+               LEFT JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
+               JOIN memberships m ON m.workspace_id=r.workspace_id AND m.principal_id=r.current_executor_id
+               JOIN principals p ON p.id=r.current_executor_id
                JOIN tasks t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
                WHERE r.workspace_id=? AND r.task_id=? AND r.status='active'
+                 AND (b.principal_id IS NOT NULL OR r.current_executor_id LIKE 'pool:%')
                  AND r.autonomy_level!='human_executes' AND m.active=1 AND p.active=1 AND p.kind='agent'
                  AND t.state NOT IN ('DONE','CANCELLED')""",
             (self.ws, task_id)).fetchone()
@@ -2292,7 +2347,7 @@ class _Batch:
         from .executors import assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         if self._is_standing_card(job["task_id"]):
             raise InvalidOperation("cannot ask_human on a standing progress card")
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
@@ -2422,7 +2477,7 @@ class _Batch:
         from .executors import assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         if self._is_standing_card(job["task_id"]):
             raise InvalidOperation("cannot request_approval on a standing progress card")
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
@@ -2548,9 +2603,11 @@ class _Batch:
 
     def _dispatch_deliverable_review(self, task, deliverable_id: str, revision: int, reviewer_id: str,
                                      executor_model: str | None, source_ref: str, evidence: str, *,
-                                     auto: bool) -> dict:
+                                     auto: bool, target_pool: str | None = None) -> dict:
+        from .executors import POOL_REVIEW
         from .reviews import select_review_model, workspace_review_policy
         rp = workspace_review_policy(self.c, self.ws)
+        eff_pool = target_pool or (POOL_REVIEW if reviewer_id == POOL_REVIEW else None)
         self.c.execute(
             """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
                WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
@@ -2563,9 +2620,9 @@ class _Batch:
         wake_id = self.s._new_id("wake")
         self.c.execute(
             """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,status,
-                 deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)""",
+                 deferred_ref,target_pool,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?)""",
             (wake_id, self.ws, task["id"], "workbench.review", f"{deliverable_id}:v{revision}:{wake_id[-8:]}",
-             "agent_handoff", source_ref, deliverable_id, self.now, self.now))
+             "agent_handoff", source_ref, deliverable_id, eff_pool, self.now, self.now))
         rec_model = select_review_model(executor_model, policy=rp)
         budget = rp.review_budget.to_dict()
         ev_id = self.event(
@@ -2573,10 +2630,13 @@ class _Batch:
             {"reason": f"{'自动' if auto else '主人'}指派 {reviewer_id} 审核交付物 (v{revision})", "source_ref": source_ref},
             evidence,
             after={"deliverable_id": deliverable_id, "revision": revision, "reviewer_id": reviewer_id,
-                   "executor_model": executor_model, "recommended_model": rec_model, "auto": auto,
-                   "review_budget": budget, "wake_event_id": wake_id})
-        return {"review_status": "in_review", "reviewer_id": reviewer_id, "recommended_model": rec_model,
-                "review_budget": budget, "review_wake_event_id": wake_id, "review_event_id": ev_id}
+                   "target_pool": eff_pool, "executor_model": executor_model, "recommended_model": rec_model,
+                   "auto": auto, "review_budget": budget, "wake_event_id": wake_id})
+        out = {"review_status": "in_review", "reviewer_id": reviewer_id, "recommended_model": rec_model,
+               "review_budget": budget, "review_wake_event_id": wake_id, "review_event_id": ev_id}
+        if eff_pool:
+            out["target_pool"] = eff_pool
+        return out
 
     def op_request_deliverable_review(self, op: dict, evidence: str) -> dict:
         """Owner manually triggers an independent Agent review on any SUBMITTED/ACKNOWLEDGED deliverable."""
@@ -2605,7 +2665,7 @@ class _Batch:
         from .reviews import DELIVERABLE_KINDS, pick_reviewer, workspace_review_policy
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         if self._is_standing_card(job["task_id"]):
             raise InvalidOperation("cannot submit_deliverable on a standing progress card")
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
@@ -2662,14 +2722,20 @@ class _Batch:
         rp = workspace_review_policy(self.c, self.ws)
         review_dispatch = None
         if rp.enabled and kind in rp.auto_review_kinds:
-            prio_reviewers = rp.project_device_priorities.get("__reviewer__")
+            from .executors import POOL_REVIEW
+            pool_review_cands = rp.project_device_priorities.get(POOL_REVIEW)
+            prio_reviewers = pool_review_cands or rp.project_device_priorities.get("__reviewer__")
             reviewer_id = pick_reviewer(
                 self.c, self.ws, exclude_principal=self.actor.principal_id,
                 priority_candidates=prio_reviewers,
+                now=self.now,
             )
             if reviewer_id:
+                eff_reviewer = POOL_REVIEW if pool_review_cands else reviewer_id
                 review_dispatch = self._dispatch_deliverable_review(
-                    task, did, revision, reviewer_id, executor_model, job["id"], evidence, auto=True)
+                    task, did, revision, eff_reviewer, executor_model, job["id"], evidence,
+                    auto=True, target_pool=(POOL_REVIEW if pool_review_cands else None),
+                )
         # When Auto-Reviewer is actively reviewing and quiet_rework is on, hold owner notification
         # until compliance verdict (passed / conditional / escalated) so the owner is only paged once.
         if not (review_dispatch and rp.quiet_rework):
@@ -2709,7 +2775,7 @@ class _Batch:
                               parse_review_row)
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = review_assignment(self.c, self.actor, op.get("assignment_id"))
+        job = review_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         did = job["deliverable_id"]
         task = self.task({"task_id": job["task_id"], "expected_version": job["version"]})
         submitter = deliverable_submitter(self.c, self.ws, did, task["id"])
@@ -3051,7 +3117,7 @@ class _Batch:
         from .executors import assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         chk_op = {
             "task_id": job["task_id"],
             "next_action": op.get("next_action"),
@@ -3074,7 +3140,7 @@ class _Batch:
         from .executors import assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        job = assignment(self.c, self.actor, op.get("assignment_id"))
+        job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         standing = self.c.execute(
             "SELECT 1 FROM coding_device_clients WHERE workspace_id=? AND card_id=?",
             (self.ws, job["task_id"])).fetchone()
@@ -3111,16 +3177,20 @@ class _Batch:
                 "event_id": res["event_id"], "executor_id": self.actor.principal_id}
 
     def op_executor_delegate(self, op: dict, evidence: str) -> dict:
-        from .executors import REPORT_WORK_CLASS, assignment
+        from .executors import REPORT_WORK_CLASS, assignment, ensure_pool_principal, is_pool_id
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        target = self.member(op.get("to_executor_id"), "to_executor_id")
+        raw_target = op.get("to_executor_id")
+        if is_pool_id(raw_target):
+            target = ensure_pool_principal(self.c, self.ws, str(raw_target), self.now)
+        else:
+            target = self.member(raw_target, "to_executor_id")
         if not self._is_agent(target) or target == self.actor.principal_id:
             raise InvalidOperation("delegate target must be another active Agent")
         parent_task_id = None
         project_id = op.get("project_id")
         if op.get("parent_assignment_id"):
-            parent_job = assignment(self.c, self.actor, op.get("parent_assignment_id"))
+            parent_job = assignment(self.c, self.actor, op.get("parent_assignment_id"), now=self.now)
             parent_task_id = parent_job["task_id"]
             if not project_id:
                 prow = self.c.execute("SELECT project_id FROM tasks WHERE workspace_id=? AND id=?",
@@ -3679,7 +3749,12 @@ class _Batch:
         level = op.get("autonomy_level")
         if level not in LEVELS:
             raise InvalidOperation("unsupported autonomy_level", field="autonomy_level", allowed=list(LEVELS))
-        executor = self.member(op.get("executor_id"), "executor_id")
+        from .executors import ensure_pool_principal, is_pool_id
+        raw_exec = op.get("executor_id")
+        if is_pool_id(raw_exec):
+            executor = ensure_pool_principal(self.c, self.ws, str(raw_exec), self.now)
+        else:
+            executor = self.member(raw_exec, "executor_id")
         work_class = _text(op.get("work_class"), "work_class", required=True)
         profile = self.c.execute(
             "SELECT * FROM delegation_profiles WHERE workspace_id=? AND work_class=? AND status='active'",
@@ -3801,7 +3876,16 @@ class _Batch:
         target_pool: str | None = None,
         cross_device_handoff: bool = False,
     ) -> str:
+        from .executors import is_pool_id
         self._supersede_dispatch(task_id)
+        eff_pool = target_pool
+        if eff_pool is None:
+            r = self.c.execute(
+                "SELECT current_executor_id FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                (self.ws, task_id),
+            ).fetchone()
+            if r and is_pool_id(r["current_executor_id"]):
+                eff_pool = r["current_executor_id"]
         wake_id = self.s._new_id("wake")
         wake_origin = origin or ("workbench.handoff" if kind == "agent_handoff" else "workbench.assignment")
         self.c.execute(
@@ -3810,7 +3894,7 @@ class _Batch:
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (wake_id, self.ws, task_id, wake_origin, event_id, kind,
              f"workdesk://{self.ws}/tasks/{task_id}/{event_id}",
-             available_at, target_pool, 1 if cross_device_handoff else 0, self.now, self.now))
+             available_at, eff_pool, 1 if cross_device_handoff else 0, self.now, self.now))
         return wake_id
 
     def op_set_responsibility_status(self, op: dict, evidence: str) -> dict:

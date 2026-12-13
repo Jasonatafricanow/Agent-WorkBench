@@ -308,11 +308,23 @@ def build_prompt(agent, job, config):
         return build_review_prompt(agent, job)
     chk = job.get("latest_checkpoint") or {}
     is_continue = job.get("origin") == "workbench.continue"
-    intro = (
-        f"你被 WorkBench 自 Loop 接力引擎自动唤醒（新一棒 · 全新上下文窗口），接力本机 `{agent}` 的开发任务。请先阅读下方 `latest_checkpoint` 并检查 `git status` / `git log -n 5` 后继续推进："
-        if is_continue
-        else f"你被 WorkBench 自动唤醒，接手一项指派/交接给本机 `{agent}` 的开发任务。请作为一个离散的 Always-On Run 独立完成并汇报："
-    )
+    is_cross_device = bool(job.get("cross_device_handoff"))
+    if is_cross_device:
+        prev_who = job.get("previous_executor_id") or job.get("fallback_from") or "另一台设备"
+        intro = (
+            f"你被 WorkBench 跨设备动态路由唤醒（从 `{prev_who}` 跨机接棒至本机 `{agent}` · 强制全新上下文窗口）。"
+            f"请务必先阅读下方 `latest_checkpoint`，并在本地仓库检查 `git status` 与 `git log -n 5` 后无缝续跑："
+        )
+    elif is_continue:
+        intro = (
+            f"你被 WorkBench 自 Loop 接力引擎自动唤醒（新一棒 · 全新上下文窗口），接力本机 `{agent}` 的开发任务。"
+            f"请先阅读下方 `latest_checkpoint` 并检查 `git status` / `git log -n 5` 后继续推进："
+        )
+    else:
+        intro = (
+            f"你被 WorkBench 自动唤醒，接手一项指派/交接给本机 `{agent}` 的开发任务。"
+            f"请作为一个离散的 Always-On Run 独立完成并汇报："
+        )
     lines = [
         intro,
         "",

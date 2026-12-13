@@ -12,6 +12,34 @@ from .storage import read_snapshot, utc_now, write_transaction
 
 REPORT_WORK_CLASS = "agent-reports"
 ONLINE_WINDOW_SECONDS = 600
+POOL_PREFIX = "pool:"
+POOL_DEV = "pool:dev"
+POOL_REVIEW = "pool:review"
+_POOL_ID_RE = re.compile(r"^pool:[a-z0-9][a-z0-9_-]{0,40}$")
+
+
+def is_pool_id(principal_id: str | None) -> bool:
+    return bool(isinstance(principal_id, str) and _POOL_ID_RE.fullmatch(principal_id.strip()))
+
+
+def ensure_pool_principal(conn, workspace_id: str, pool_id: str, now: str) -> str:
+    """Ensure a logical capability pool (e.g. `pool:dev`, `pool:review`) exists in principals/memberships
+    without creating an executor_bindings token row, so task_responsibilities FKs stay valid."""
+    clean = (pool_id or "").strip()
+    if not is_pool_id(clean):
+        raise InvalidOperation(
+            f"invalid logical pool id {pool_id!r}; expected 'pool:<name>'", field="executor_id"
+        )
+    label = f"Pool ({clean[len(POOL_PREFIX):]})"
+    conn.execute(
+        "INSERT OR IGNORE INTO principals(id,display_name,kind,active,created_at) VALUES(?,?,'agent',1,?)",
+        (clean, label, now),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO memberships(workspace_id,principal_id,role,active) VALUES(?,?,'editor',1)",
+        (workspace_id, clean),
+    )
+    return clean
 
 
 def roster(conn, workspace):
@@ -711,6 +739,227 @@ def roster_details(database, actor, *, now: str | None = None):
         return {"executor_id": actor.principal_id, "agents": agents}
 
 
+def _active_run_counts(conn, workspace: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    rows = conn.execute(
+        """SELECT host_run_ref FROM wake_events
+           WHERE workspace_id=? AND status='leased'
+             AND (host_run_ref LIKE 'executor:%' OR host_run_ref LIKE 'review:%')""",
+        (workspace,),
+    ).fetchall()
+    for r in rows:
+        parts = str(r["host_run_ref"] or "").split(":")
+        if len(parts) >= 2 and parts[1]:
+            counts[parts[1]] = counts.get(parts[1], 0) + 1
+    return counts
+
+
+def _previous_task_executor(conn, workspace_id: str, task_id: str) -> str | None:
+    """Return the last concrete (non-pool) executor that accepted or checkpointed `task_id`."""
+    row = conn.execute(
+        """SELECT json_extract(after_json, '$.executor_id') AS eid
+           FROM task_events
+           WHERE workspace_id=? AND task_id=? AND kind='executor_accepted'
+             AND COALESCE(json_extract(after_json, '$.review'), 0)=0
+           ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if row and row["eid"] and not is_pool_id(row["eid"]):
+        return str(row["eid"])
+    chk = conn.execute(
+        """SELECT c.author_id FROM work_checkpoints c
+           JOIN executor_bindings b ON b.workspace_id=c.workspace_id AND b.principal_id=c.author_id
+           WHERE c.workspace_id=? AND c.task_id=?
+           ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if chk and chk["author_id"] and not is_pool_id(chk["author_id"]):
+        return str(chk["author_id"])
+    return None
+
+
+def _is_review_only_executor(pid: str, hb: dict) -> bool:
+    caps = hb.get("capabilities") or {}
+    return pid == "reviewer" or pid.endswith("-reviewer") or bool(caps.get("review_only"))
+
+
+def _select_best_executor_conn(
+    conn,
+    workspace: str,
+    *,
+    project_title: str | None = None,
+    project_id: str | None = None,
+    preferred_order: list[str] | tuple[str, ...] | None = None,
+    exclude_principal: str | None = None,
+    require_repo: str | None = None,
+    required_runtime: str | None = None,
+    pool: str | None = None,
+    now: str | None = None,
+) -> dict:
+    """Internal connection-scoped executor selector used by `/v1/executor/route`, inbox, and claim."""
+    from .policy import load_workspace_policy
+
+    ref = now or utc_now()
+    pol = load_workspace_policy(conn, workspace)
+    prio_map = pol.review_policy.project_device_priorities
+    hbs = heartbeats_map(conn, workspace, ref)
+    run_counts = _active_run_counts(conn, workspace)
+    client_rows = conn.execute(
+        "SELECT principal_id, client FROM coding_device_clients WHERE workspace_id=?",
+        (workspace,),
+    ).fetchall()
+    client_map = {r["principal_id"]: str(r["client"] or "").strip().lower() for r in client_rows}
+
+    active_roster = [
+        pid for pid, _ in roster(conn, workspace)
+        if pid != exclude_principal and not is_pool_id(pid)
+    ]
+    active_set = set(active_roster)
+
+    pool_clean = (pool or "").strip().lower() or None
+    configured_order: list[str] = []
+    if preferred_order:
+        configured_order = [str(p).strip() for p in preferred_order if str(p).strip()]
+    elif pool_clean == POOL_REVIEW:
+        for key in (POOL_REVIEW, "__reviewer__"):
+            if key in prio_map:
+                configured_order = list(prio_map[key])
+                break
+    else:
+        for key in (project_title, project_id, pool_clean, "__default__"):
+            if key and key in prio_map:
+                configured_order = list(prio_map[key])
+                break
+
+    configured_set = set(configured_order)
+    if pool_clean == POOL_REVIEW:
+        review_tagged = [
+            pid for pid in active_roster
+            if pid in configured_set
+            or _is_review_only_executor(pid, hbs.get(pid) or {})
+            or "review" in ((hbs.get(pid) or {}).get("capabilities") or {}).get("roles", [])
+        ]
+        eligible_roster = review_tagged if review_tagged else list(active_roster)
+    elif pool_clean and pool_clean.startswith(POOL_PREFIX):
+        eligible_roster = [
+            pid for pid in active_roster
+            if pid in configured_set or not _is_review_only_executor(pid, hbs.get(pid) or {})
+        ]
+    else:
+        eligible_roster = list(active_roster)
+
+    eligible_set = set(eligible_roster)
+    ordered_ids = [pid for pid in configured_order if pid in eligible_set]
+    for pid in eligible_roster:
+        if pid not in ordered_ids:
+            ordered_ids.append(pid)
+
+    repo_needle = (require_repo or "").strip().lower()
+    rt_needle = (required_runtime or "").strip().lower()
+
+    def _repo_ok(hb: dict) -> bool:
+        if not repo_needle:
+            return True
+        caps = hb.get("capabilities") or {}
+        bindings = caps.get("repo_bindings") or hb.get("repos") or []
+        for b in bindings:
+            if isinstance(b, dict) and str(b.get("name") or "").strip().lower() == repo_needle:
+                return bool(b.get("path_ok", True))
+        return False
+
+    def _runtime_ok(pid: str, hb: dict) -> bool:
+        if not rt_needle:
+            return True
+        caps = hb.get("capabilities") or {}
+        known = {
+            client_map.get(pid, ""),
+            str(caps.get("cli") or "").strip().lower(),
+            str(caps.get("runtime") or "").strip().lower(),
+        }
+        if rt_needle in known:
+            return True
+        low_pid = pid.lower()
+        return low_pid == rt_needle or low_pid.endswith("-" + rt_needle) or low_pid.endswith("_" + rt_needle)
+
+    candidates = []
+    for idx, pid in enumerate(ordered_ids):
+        hb = hbs.get(pid) or {}
+        caps = hb.get("capabilities") or {}
+        online = bool(hb.get("online"))
+        status = hb.get("runner_status") or ("idle" if online else "offline")
+        repo_matched = _repo_ok(hb)
+        rt_matched = _runtime_ok(pid, hb)
+        active_runs = run_counts.get(pid, 0)
+        try:
+            max_conc = max(1, int(caps.get("max_concurrent_runs") or 1))
+        except (TypeError, ValueError):
+            max_conc = 1
+        under_cap = active_runs < max_conc
+        candidates.append({
+            "executor_id": pid,
+            "priority_rank": idx,
+            "online": online,
+            "runner_status": status,
+            "wake_enabled": bool(hb.get("wake_enabled")),
+            "repo_ok": repo_matched,
+            "runtime_ok": rt_matched,
+            "active_runs": active_runs,
+            "max_concurrent_runs": max_conc,
+            "under_concurrency_cap": under_cap,
+        })
+
+    chosen = None
+    reason = "no_registered_executor"
+    # Tier 1: online + idle + under concurrency cap + repo_ok + runtime_ok
+    for c in candidates:
+        if c["online"] and c["runner_status"] == "idle" and c["under_concurrency_cap"] and c["repo_ok"] and c["runtime_ok"]:
+            chosen = c
+            reason = "online_idle_preferred" if c["priority_rank"] == 0 else "online_idle_fallback"
+            break
+    # Tier 2: online + under cap + repo_ok + runtime_ok (busy within cap)
+    if chosen is None:
+        for c in candidates:
+            if c["online"] and c["under_concurrency_cap"] and c["repo_ok"] and c["runtime_ok"]:
+                chosen = c
+                reason = "online_busy_preferred" if c["priority_rank"] == 0 else "online_busy_fallback"
+                break
+    # Tier 3: online + under cap + runtime_ok (without local repo)
+    if chosen is None:
+        for c in candidates:
+            if c["online"] and c["under_concurrency_cap"] and c["runtime_ok"]:
+                chosen = c
+                reason = "online_without_local_repo"
+                break
+    # Tier 4: online + repo_ok (busy at cap, still preferred over offline)
+    if chosen is None:
+        for c in candidates:
+            if c["online"] and c["repo_ok"]:
+                chosen = c
+                reason = "online_busy_preferred" if c["priority_rank"] == 0 else "online_busy_fallback"
+                break
+    # Tier 5: any online device
+    if chosen is None:
+        for c in candidates:
+            if c["online"]:
+                chosen = c
+                reason = "online_without_local_repo"
+                break
+    # Tier 6: all offline -> queue on top priority device so it claims upon reconnect
+    if chosen is None and candidates:
+        chosen = candidates[0]
+        reason = "all_offline_queued_primary"
+
+    primary_id = ordered_ids[0] if ordered_ids else None
+    return {
+        "workspace_id": workspace,
+        "executor_id": chosen["executor_id"] if chosen else None,
+        "primary_executor_id": primary_id,
+        "fallback_used": bool(chosen and primary_id and chosen["executor_id"] != primary_id),
+        "reason": reason,
+        "candidates": candidates,
+    }
+
+
 def select_best_executor(
     database,
     workspace: str,
@@ -720,124 +969,146 @@ def select_best_executor(
     preferred_order: list[str] | tuple[str, ...] | None = None,
     exclude_principal: str | None = None,
     require_repo: str | None = None,
+    required_runtime: str | None = None,
+    pool: str | None = None,
     now: str | None = None,
 ) -> dict:
-    """Resolve the best available executor using project device priority and live online/repo status.
-
-    Priority order: explicit `preferred_order` -> `WorkspacePolicy.review_policy.project_device_priorities`
-    (keyed by `project_title`, `project_id`, or `'__default__'`) -> registered roster order.
-    When the primary device is offline, seamlessly falls back to the next online device.
-    """
-    from .policy import load_workspace_policy
-
-    ref = now or utc_now()
+    """Resolve the best available executor using project device priority, live online/repo status,
+    runtime compatibility, and concurrency limits."""
     with read_snapshot(database) as conn:
-        pol = load_workspace_policy(conn, workspace)
-        prio_map = pol.review_policy.project_device_priorities
-        hbs = heartbeats_map(conn, workspace, ref)
-        active_roster = [
-            pid for pid, _ in roster(conn, workspace)
-            if pid != exclude_principal
-        ]
-        active_set = set(active_roster)
+        return _select_best_executor_conn(
+            conn,
+            workspace,
+            project_title=project_title,
+            project_id=project_id,
+            preferred_order=preferred_order,
+            exclude_principal=exclude_principal,
+            require_repo=require_repo,
+            required_runtime=required_runtime,
+            pool=pool,
+            now=now,
+        )
 
-        configured_order: list[str] = []
-        if preferred_order:
-            configured_order = [str(p).strip() for p in preferred_order if str(p).strip()]
-        else:
-            for key in (project_title, project_id, "__default__"):
-                if key and key in prio_map:
-                    configured_order = list(prio_map[key])
-                    break
 
-        ordered_ids = [pid for pid in configured_order if pid in active_set]
-        for pid in active_roster:
-            if pid not in ordered_ids:
-                ordered_ids.append(pid)
+def _can_claim_dev_wake(conn, workspace: str, actor_id: str, row, hbs: dict, ref: str) -> tuple[bool, bool, str | None]:
+    """Return (allowed, is_fallback, pool_name) for a pending dev wake event."""
+    assigned = row["current_executor_id"]
+    target_pool = row["target_pool"]
+    if assigned == actor_id:
+        return True, False, target_pool
+    pool_name = target_pool if is_pool_id(target_pool) else (assigned if is_pool_id(assigned) else None)
+    if pool_name:
+        routed = _select_best_executor_conn(
+            conn, workspace,
+            project_title=row["project_title"],
+            project_id=row["project_id"],
+            pool=pool_name,
+            require_repo=row["project_title"],
+            now=ref,
+        )
+        return (routed["executor_id"] == actor_id), False, pool_name
+    # Concrete primary executor offline -> online standby fallback via select_best_executor
+    actor_hb = hbs.get(actor_id) or {}
+    primary_hb = hbs.get(assigned) or {}
+    if actor_hb.get("online") and not primary_hb.get("online") and not _is_review_only_executor(actor_id, actor_hb):
+        routed = _select_best_executor_conn(
+            conn, workspace,
+            project_title=row["project_title"],
+            project_id=row["project_id"],
+            pool=POOL_DEV,
+            require_repo=row["project_title"],
+            now=ref,
+        )
+        if routed["executor_id"] == actor_id:
+            return True, True, POOL_DEV
+    return False, False, None
 
-        repo_needle = (require_repo or "").strip().lower()
 
-        def _repo_ok(hb: dict) -> bool:
-            if not repo_needle:
-                return True
-            caps = hb.get("capabilities") or {}
-            bindings = caps.get("repo_bindings") or hb.get("repos") or []
-            for b in bindings:
-                if isinstance(b, dict) and str(b.get("name") or "").strip().lower() == repo_needle:
-                    return bool(b.get("path_ok", True))
-            return False
-
-        candidates = []
-        for idx, pid in enumerate(ordered_ids):
-            hb = hbs.get(pid) or {}
-            online = bool(hb.get("online"))
-            status = hb.get("runner_status") or ("idle" if online else "offline")
-            repo_matched = _repo_ok(hb)
-            candidates.append({
-                "executor_id": pid,
-                "priority_rank": idx,
-                "online": online,
-                "runner_status": status,
-                "wake_enabled": bool(hb.get("wake_enabled")),
-                "repo_ok": repo_matched,
-            })
-
-        chosen = None
-        reason = "no_registered_executor"
-        # Tier 1: online + idle + repo_ok in strict priority order
-        for c in candidates:
-            if c["online"] and c["runner_status"] == "idle" and c["repo_ok"]:
-                chosen = c
-                reason = "online_idle_preferred" if c["priority_rank"] == 0 else "online_idle_fallback"
-                break
-        # Tier 2: online + repo_ok (busy) in priority order
-        if chosen is None:
-            for c in candidates:
-                if c["online"] and c["repo_ok"]:
-                    chosen = c
-                    reason = "online_busy_preferred" if c["priority_rank"] == 0 else "online_busy_fallback"
-                    break
-        # Tier 3: any online device (repo can be cloned/resumed)
-        if chosen is None:
-            for c in candidates:
-                if c["online"]:
-                    chosen = c
-                    reason = "online_without_local_repo"
-                    break
-        # Tier 4: all offline -> queue on top priority device so it claims upon reconnect
-        if chosen is None and candidates:
-            chosen = candidates[0]
-            reason = "all_offline_queued_primary"
-
-        primary_id = ordered_ids[0] if ordered_ids else None
-        return {
-            "workspace_id": workspace,
-            "executor_id": chosen["executor_id"] if chosen else None,
-            "primary_executor_id": primary_id,
-            "fallback_used": bool(chosen and primary_id and chosen["executor_id"] != primary_id),
-            "reason": reason,
-            "candidates": candidates,
-        }
+def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: str | None, hbs: dict, ref: str) -> bool:
+    """Return True if `actor_id` is authorized and routed to claim a pending workbench.review wake."""
+    if submitter and submitter == actor_id:
+        return False  # separation of duties
+    rev_exec = row["review_executor_id"]
+    target_pool = row["target_pool"]
+    if rev_exec == actor_id:
+        return True
+    if rev_exec == POOL_REVIEW or target_pool == POOL_REVIEW:
+        routed = _select_best_executor_conn(
+            conn, workspace,
+            project_title=row["project_title"],
+            project_id=row["project_id"],
+            pool=POOL_REVIEW,
+            exclude_principal=submitter,
+            now=ref,
+        )
+        return routed["executor_id"] == actor_id
+    # Concrete assigned reviewer offline -> online standby reviewer in pool:review / __reviewer__
+    actor_hb = hbs.get(actor_id) or {}
+    assigned_hb = hbs.get(rev_exec) or {}
+    if actor_hb.get("online") and not assigned_hb.get("online"):
+        routed = _select_best_executor_conn(
+            conn, workspace,
+            project_title=row["project_title"],
+            project_id=row["project_id"],
+            pool=POOL_REVIEW,
+            exclude_principal=submitter,
+            now=ref,
+        )
+        return routed["executor_id"] == actor_id
+    return False
 
 
 def inbox(database, actor, *, now: str | None = None):
     ref = now or utc_now()
     with read_snapshot(database) as conn:
-        rows = conn.execute("""SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
-                         t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
-                         t.priority, t.state, w.status, w.created_at, w.available_at,
-                         w.target_pool, w.cross_device_handoff,
-                         pr.title AS project_title """ + DISPATCH_ROWS.replace(
-                             "FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id",
-                             "FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id"
-                         ) +
-                         " AND (w.status='leased' OR w.available_at IS NULL OR w.available_at<=?)"
-                         " ORDER BY (w.status='leased') DESC,t.priority,w.created_at,w.id",
-                         (actor.workspace_id, actor.principal_id, ref)).fetchall()
+        hbs = heartbeats_map(conn, actor.workspace_id, ref)
+        raw_rows = conn.execute(
+            """SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
+                      t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
+                      t.priority, t.state, w.status, w.created_at, w.available_at,
+                      w.target_pool, w.cross_device_handoff, w.host_run_ref,
+                      r.current_executor_id, r.version AS assignment_version,
+                      pr.title AS project_title
+               FROM wake_events w
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id
+               JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id
+               WHERE w.workspace_id=?
+                 AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
+                 AND r.status='active' AND r.autonomy_level!='human_executes'
+                 AND t.state NOT IN ('DONE','CANCELLED','BLOCKED')
+                 AND (
+                   (w.status='leased' AND w.host_run_ref='executor:'||?||':'||r.version)
+                   OR (w.status='pending' AND (w.available_at IS NULL OR w.available_at<=?))
+                 )
+               ORDER BY (w.status='leased') DESC, t.priority, w.created_at, w.id""",
+            (actor.workspace_id, actor.principal_id, ref),
+        ).fetchall()
+
         out = []
-        for row in rows:
+        for row in raw_rows:
+            is_fallback = False
+            if row["status"] == "pending":
+                allowed, is_fallback, _ = _can_claim_dev_wake(conn, actor.workspace_id, actor.principal_id, row, hbs, ref)
+                if not allowed:
+                    continue
             item = dict(row)
-            item["cross_device_handoff"] = bool(item.get("cross_device_handoff"))
+            assigned_exec = item.pop("current_executor_id", None)
+            item.pop("host_run_ref", None)
+            item.pop("assignment_version", None)
+            tid = item["task_id"]
+            prev_exec = _previous_task_executor(conn, actor.workspace_id, tid)
+            is_cross = (
+                bool(item.get("cross_device_handoff"))
+                or is_fallback
+                or (bool(prev_exec) and prev_exec != actor.principal_id)
+                or (bool(assigned_exec) and not is_pool_id(assigned_exec) and assigned_exec != actor.principal_id)
+            )
+            item["cross_device_handoff"] = is_cross
+            if prev_exec:
+                item["previous_executor_id"] = prev_exec
+            if is_fallback and assigned_exec:
+                item["fallback_from"] = assigned_exec
             tid = item["task_id"]
             chk = conn.execute(
                 """SELECT id, author_id, verified_at, repo_ref, completed_steps_json, unverified_json,
@@ -922,27 +1193,42 @@ def inbox(database, actor, *, now: str | None = None):
             item["resume_context"] = resume_ctx or None
             out.append(item)
 
-        # Independent deliverable review assignments (separate from task responsibility).
+        # Independent deliverable review assignments (direct, pool:review, or online standby fallback).
         from .reviews import deliverable_submitter, parse_review_row, select_review_model, workspace_review_policy
         rp = workspace_review_policy(conn, actor.workspace_id)
         rev_rows = conn.execute(
             """SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
                       t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
-                      t.priority, t.state, w.status, w.created_at, pr.title AS project_title,
+                      t.priority, t.state, w.status, w.created_at, w.target_pool, pr.title AS project_title,
                       d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
                       d.revision AS deliverable_revision, d.kind AS deliverable_kind,
-                      d.executor_model, d.status AS deliverable_status, d.review_status, d.rework_count
-               """ + REVIEW_DISPATCH_ROWS.replace(
-                   "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id",
-                   "JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id"
-               ) + " ORDER BY (w.status='leased') DESC, t.priority, w.created_at, w.id",
-            (actor.workspace_id, actor.principal_id)).fetchall()
+                      d.executor_model, d.status AS deliverable_status, d.review_status,
+                      d.review_executor_id, d.rework_count
+               FROM wake_events w
+               JOIN deliverables d ON d.workspace_id=w.workspace_id AND d.id=w.deferred_ref
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id
+               WHERE w.workspace_id=? AND w.origin='workbench.review'
+                 AND d.status IN ('SUBMITTED','ACKNOWLEDGED') AND d.review_status='in_review'
+                 AND t.state NOT IN ('DONE','CANCELLED')
+                 AND (
+                   (w.status='leased' AND w.host_run_ref='review:'||?||':v'||d.revision)
+                   OR w.status='pending'
+                 )
+               ORDER BY (w.status='leased') DESC, t.priority, w.created_at, w.id""",
+            (actor.workspace_id, actor.principal_id),
+        ).fetchall()
         for row in rev_rows:
-            r = dict(row)
-            did = r.pop("deliverable_id")
-            submitter = deliverable_submitter(conn, actor.workspace_id, did, r["task_id"])
+            did = row["deliverable_id"]
+            submitter = deliverable_submitter(conn, actor.workspace_id, did, row["task_id"])
             if submitter and submitter == actor.principal_id:
                 continue  # separation of duties: never surface self-produced deliverables to the submitter
+            if row["status"] == "pending":
+                if not _can_claim_review_wake(conn, actor.workspace_id, actor.principal_id, row, submitter, hbs, ref):
+                    continue
+            r = dict(row)
+            r.pop("deliverable_id")
+            r.pop("review_executor_id", None)
             prev = [parse_review_row(x) for x in conn.execute(
                 """SELECT * FROM deliverable_reviews WHERE workspace_id=? AND deliverable_id=?
                    ORDER BY deliverable_revision DESC, created_at DESC LIMIT 3""",
@@ -969,33 +1255,66 @@ def inbox(database, actor, *, now: str | None = None):
         return {"executor_id": actor.principal_id, "assignments": out}
 
 
-def review_assignment(conn, actor, assignment_id):
-    """Look up a pending/leased/unknown workbench.review wake event assigned to `actor`."""
-    rows_sql = REVIEW_DISPATCH_ROWS.replace(
-        "AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))",
-        "AND (w.status='pending' OR (w.status IN ('leased','unknown') AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))",
-    )
+def review_assignment(conn, actor, assignment_id, *, now: str | None = None):
+    """Look up a pending/leased/unknown workbench.review wake event routable to `actor`."""
+    from .reviews import deliverable_submitter
+
+    ref = now or utc_now()
     row = conn.execute(
-        """SELECT w.id, w.status, w.origin, t.id AS task_id, t.version,
+        """SELECT w.id, w.status, w.origin, w.host_run_ref, w.target_pool,
+                  t.id AS task_id, t.project_id, t.version, pr.title AS project_title,
                   d.id AS deliverable_id, d.title AS deliverable_title, d.artifact_ref,
                   d.revision, d.kind AS deliverable_kind, d.executor_model,
                   d.status AS deliverable_status, d.review_status, d.review_executor_id,
-                  d.rework_count """ +
-        rows_sql + " AND w.id=?",
-        (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
+                  d.rework_count
+           FROM wake_events w
+           JOIN deliverables d ON d.workspace_id=w.workspace_id AND d.id=w.deferred_ref
+           JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+           LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id
+           WHERE w.workspace_id=? AND w.id=? AND w.origin='workbench.review'
+             AND d.status IN ('SUBMITTED','ACKNOWLEDGED') AND d.review_status='in_review'
+             AND t.state NOT IN ('DONE','CANCELLED')""",
+        (actor.workspace_id, assignment_id),
+    ).fetchone()
     if row is None:
         raise NotFound("review assignment is no longer in this reviewer's inbox")
-    return row
+    expected_ref = f"review:{actor.principal_id}:v{row['revision']}"
+    if row["status"] in ("leased", "unknown") and row["host_run_ref"] == expected_ref:
+        return row
+    if row["status"] == "pending":
+        submitter = deliverable_submitter(conn, actor.workspace_id, row["deliverable_id"], row["task_id"])
+        hbs = heartbeats_map(conn, actor.workspace_id, ref)
+        if _can_claim_review_wake(conn, actor.workspace_id, actor.principal_id, row, submitter, hbs, ref):
+            return row
+    raise NotFound("review assignment is no longer in this reviewer's inbox")
 
 
-def assignment(conn, actor, assignment_id):
-    assign_rows = DISPATCH_ROWS.replace(
-        "AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
-        "AND (w.status='pending' OR (w.status IN ('leased','unknown') AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
-    )
-    row = conn.execute("SELECT w.id,w.status,w.available_at,w.origin,w.target_pool,w.cross_device_handoff,"
-                       "t.id AS task_id,t.version,r.version AS assignment_version " +
-                       assign_rows + " AND w.id=?", (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
+def assignment(conn, actor, assignment_id, *, now: str | None = None):
+    """Look up a pending/leased/unknown dev wake event owned by or dynamically routed to `actor`."""
+    ref = now or utc_now()
+    row = conn.execute(
+        """SELECT w.id, w.status, w.available_at, w.origin, w.target_pool,
+                  w.cross_device_handoff, w.host_run_ref,
+                  t.id AS task_id, t.project_id, t.version, pr.title AS project_title,
+                  r.current_executor_id, r.version AS assignment_version
+           FROM wake_events w
+           JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+           LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id
+           JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id
+           WHERE w.workspace_id=? AND w.id=?
+             AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
+             AND r.status='active' AND r.autonomy_level!='human_executes'
+             AND t.state NOT IN ('DONE','CANCELLED','BLOCKED')""",
+        (actor.workspace_id, assignment_id),
+    ).fetchone()
     if row is None:
         raise NotFound("assignment is no longer in this executor's inbox")
-    return row
+    expected_ref = f"executor:{actor.principal_id}:{row['assignment_version']}"
+    if row["status"] in ("leased", "unknown") and row["host_run_ref"] == expected_ref:
+        return row
+    if row["status"] == "pending":
+        hbs = heartbeats_map(conn, actor.workspace_id, ref)
+        allowed, _, _ = _can_claim_dev_wake(conn, actor.workspace_id, actor.principal_id, row, hbs, ref)
+        if allowed:
+            return row
+    raise NotFound("assignment is no longer in this executor's inbox")
