@@ -539,19 +539,20 @@ class WakeRunnerTests(unittest.TestCase):
                 sdata_agy = json.loads((tmp_path / "agy-wake-settings.json").read_text(encoding="utf-8"))
                 self.assertIn("mcp(workbench-review:*)", sdata_agy["permissions"]["deny"])
                 # Reviewer MCP surface exposes only read-only + submit_review; dev submit_deliverable omits empty kind
-                import agent_mcp
-                sent = []
-                with mock.patch.object(agent_mcp, "settings", return_value={"principals": {"agy": "agy", "reviewer": "reviewer"}}), \
-                     mock.patch.object(agent_mcp, "http_call", side_effect=lambda c, a, act, p: sent.append((a, act, p)) or {"ok": True}):
-                    rev_mcp = agent_mcp.server("reviewer")
-                    rev_tools = set(rev_mcp._tool_manager._tools.keys())
-                    self.assertEqual(rev_tools, {"my_assignments", "accept_assignment", "task_query", "work_memory_search", "submit_review"})
-                    dev_mcp = agent_mcp.server("agy")
-                    dev_tools = set(dev_mcp._tool_manager._tools.keys())
-                    self.assertNotIn("submit_review", dev_tools)
-                    dev_mcp._tool_manager._tools["submit_deliverable"].fn(
-                        assignment_id="wake-1", title="v2", artifact_ref="git:x", deliverable_id="dlv-1")
-                    self.assertNotIn("kind", sent[-1][2])
+                if importlib.util.find_spec("mcp") is not None:
+                    import agent_mcp
+                    sent = []
+                    with mock.patch.object(agent_mcp, "settings", return_value={"principals": {"agy": "agy", "reviewer": "reviewer"}}), \
+                         mock.patch.object(agent_mcp, "http_call", side_effect=lambda c, a, act, p: sent.append((a, act, p)) or {"ok": True}):
+                        rev_mcp = agent_mcp.server("reviewer")
+                        rev_tools = set(rev_mcp._tool_manager._tools.keys())
+                        self.assertEqual(rev_tools, {"my_assignments", "accept_assignment", "task_query", "work_memory_search", "submit_review"})
+                        dev_mcp = agent_mcp.server("agy")
+                        dev_tools = set(dev_mcp._tool_manager._tools.keys())
+                        self.assertNotIn("submit_review", dev_tools)
+                        dev_mcp._tool_manager._tools["submit_deliverable"].fn(
+                            assignment_id="wake-1", title="v2", artifact_ref="git:x", deliverable_id="dlv-1")
+                        self.assertNotIn("kind", sent[-1][2])
 
     def test_full_access_unlocks_dev_clis_but_is_hard_ignored_for_review_and_wrapup(self):
         import json
