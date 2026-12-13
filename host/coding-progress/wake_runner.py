@@ -682,14 +682,14 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         if is_review:
             settings_file = sd / f"agy-review-{agent}-settings.json"
             scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
-            mcp_allow = "mcp(workbench-review:*)" if agent == "reviewer" else "mcp(workbench-dev:*)"
-            mcp_deny = ["mcp(workbench-dev:*)"] if agent == "reviewer" else []
+            mcp_allow = "mcp(workbench-review/*)" if agent == "reviewer" else "mcp(workbench-dev/*)"
+            mcp_deny = ["mcp(workbench-dev/*)"] if agent == "reviewer" else []
             allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
-            deny = agent_cfg.get("deny") or [*mcp_deny, "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            deny = agent_cfg.get("deny") or [*mcp_deny, "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         elif full_access:
             settings_file = sd / "agy-wake-settings.json"
-            allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", "read_file(*)", "write_file(*)"]
-            base_deny = ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            allow = agent_cfg.get("allow") or ["mcp(workbench-dev/*)", "mcp(*)", "command(*)", "read_file(*)", "write_file(*)"]
+            base_deny = ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
             custom_deny = list(agent_cfg.get("deny") or [])
             deny = list(dict.fromkeys([*base_deny, *custom_deny]))
         else:
@@ -698,8 +698,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
             scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
                       for tool in ("read_file", "write_file")]
-            allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
-            deny = agent_cfg.get("deny") or ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            allow = agent_cfg.get("allow") or ["mcp(workbench-dev/*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
+            deny = agent_cfg.get("deny") or ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         # Windows terminal sandbox in headless agy adds ~90s latency per run_command; disable by default unless opted in.
         sandbox_enabled = bool(agent_cfg.get("enable_terminal_sandbox", False))
         settings_file.write_text(
@@ -827,11 +827,11 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
         if is_review and agent == "reviewer":
-            allow = ["mcp(workbench-review:*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-dev:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            allow = ["mcp(workbench-review/*)", *scoped_read, *sd_reads]
+            deny = ["mcp(workbench-dev/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         else:
-            allow = ["mcp(workbench-dev:*)", "mcp(*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            allow = ["mcp(workbench-dev/*)", "mcp(*)", *scoped_read, *sd_reads]
+            deny = ["mcp(workbench-review/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"] if is_review else ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         settings_file.write_text(
             json.dumps(
                 {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
