@@ -251,6 +251,8 @@ class WorkbenchApp:
                 preferred_order=body.get("preferred_order"),
                 exclude_principal=body.get("exclude_principal"),
                 require_repo=body.get("require_repo"),
+                required_runtime=body.get("required_runtime"),
+                pool=body.get("pool"),
                 now=now,
             ),
             "/v1/executor/patrol": lambda: __import__("workdesk.patrol", fromlist=["patrol_workspace"]).patrol_workspace(

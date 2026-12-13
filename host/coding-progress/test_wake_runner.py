@@ -822,6 +822,39 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(reports[0]["stop_reason"], "time_budget")
             self.assertEqual(len(reports[0]["progress_fingerprint"]), 64)
 
+    def test_cross_device_handoff_skips_local_resume_and_builds_handoff_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, state, root = Path(tmp) / "home", Path(tmp) / "state", Path(tmp) / "proj"
+            state.mkdir(); root.mkdir()
+            job_init = {"assignment_id": "w-d1", "task_id": "t-cross", "origin": "workbench.assignment"}
+            job_handoff = {
+                "assignment_id": "w-d2", "task_id": "t-cross", "origin": "workbench.assignment",
+                "cross_device_handoff": True, "previous_executor_id": "laptop-claude",
+                "latest_checkpoint": {"next_action": "run pytest and submit"},
+            }
+            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
+                 mock.patch.object(wake_runner.Path, "home", return_value=home):
+                cmd1, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job_init, {})
+                sid1 = cmd1[cmd1.index("--session-id") + 1]
+                (home / ".claude/projects/C--proj").mkdir(parents=True)
+                (home / f".claude/projects/C--proj/{sid1}.jsonl").write_text("{}", encoding="utf-8")
+
+                # Without cross_device_handoff, same task resumes sid1
+                cmd_same, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job_init, {})
+                self.assertIn("--resume", cmd_same)
+                self.assertEqual(cmd_same[cmd_same.index("--resume") + 1], sid1)
+
+                # With cross_device_handoff=True, MUST skip --resume and allocate a brand-new session UUID
+                cmd_cross, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job_handoff, {})
+                self.assertNotIn("--resume", cmd_cross)
+                self.assertIn("--session-id", cmd_cross)
+                self.assertNotEqual(cmd_cross[cmd_cross.index("--session-id") + 1], sid1)
+
+                prompt = wake_runner.build_prompt("claude", job_handoff, {"roots": [str(root)]})
+                self.assertIn("跨设备动态路由", prompt)
+                self.assertIn("laptop-claude", prompt)
+                self.assertIn("git log", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

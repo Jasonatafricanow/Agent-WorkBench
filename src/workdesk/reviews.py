@@ -90,14 +90,23 @@ def _active_executor_exists(conn, workspace_id: str, principal_id: str) -> bool:
 
 def pick_reviewer(conn, workspace_id: str, *, exclude_principal: str | None,
                   preferred: str | None = None,
-                  priority_candidates: tuple[str, ...] | list[str] | None = None) -> str | None:
-    """Resolve an active registered executor distinct from `exclude_principal`.
+                  priority_candidates: tuple[str, ...] | list[str] | None = None,
+                  now: str | None = None) -> str | None:
+    """Resolve an active registered executor (or `pool:review`) distinct from `exclude_principal`.
 
-    When `preferred` is given, invalid or self-reviewing choices raise immediately; when omitted,
-    checks `priority_candidates` (if supplied, preferring online reviewers first) then falls back
-    to `DEFAULT_REVIEWER_ID` if registered and distinct, else None (graceful no-op).
+    When `preferred` is given, invalid or self-reviewing choices raise immediately (`pool:review`
+    is accepted when at least one eligible registered executor distinct from `exclude_principal`
+    exists); when omitted, checks `priority_candidates` (preferring online reviewers first) then
+    falls back to `DEFAULT_REVIEWER_ID` if registered and distinct, else None (graceful no-op).
     """
+    from .executors import POOL_REVIEW, heartbeats_map, roster
+
     pref = (preferred or "").strip()
+    if pref == POOL_REVIEW:
+        eligible = [pid for pid, _ in roster(conn, workspace_id) if pid != exclude_principal]
+        if not eligible:
+            raise InvalidOperation("还没有注册可用的独立审核 Agent", field="reviewer_id")
+        return POOL_REVIEW
     if pref:
         if exclude_principal and pref == exclude_principal:
             raise Forbidden("the executor who produced a deliverable cannot review it")
@@ -105,8 +114,7 @@ def pick_reviewer(conn, workspace_id: str, *, exclude_principal: str | None,
             raise InvalidOperation(f"reviewer {pref!r} is not an active registered executor", field="reviewer_id")
         return pref
     if priority_candidates:
-        from .executors import heartbeats_map
-        hbs = heartbeats_map(conn, workspace_id)
+        hbs = heartbeats_map(conn, workspace_id, now)
         valid = [
             cand for cand in priority_candidates
             if cand and cand != exclude_principal and _active_executor_exists(conn, workspace_id, cand)

@@ -52,11 +52,14 @@ class Dispatcher:
                        FROM wake_events w WHERE workspace_id=? AND status='pending'
                        AND (w.available_at IS NULL OR w.available_at<=?)
                        AND w.origin != 'workbench.review'
-                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue') AND EXISTS (
-                           SELECT 1 FROM task_responsibilities r JOIN executor_bindings b
-                           ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
-                           WHERE r.workspace_id=w.workspace_id AND r.task_id=w.task_id
-                             AND r.status='active' AND r.autonomy_level!='human_executes'))
+                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue') AND (
+                           w.target_pool IS NOT NULL OR EXISTS (
+                             SELECT 1 FROM task_responsibilities r LEFT JOIN executor_bindings b
+                             ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
+                             WHERE r.workspace_id=w.workspace_id AND r.task_id=w.task_id
+                               AND (b.principal_id IS NOT NULL OR r.current_executor_id LIKE 'pool:%')
+                               AND r.status='active' AND r.autonomy_level!='human_executes'
+                           )))
                        ORDER BY created_at,id LIMIT 20""", (workspace_id, now)).fetchall():
                 try:
                     event = WakeEvent(*tuple(row))
