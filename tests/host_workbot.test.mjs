@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { compactSpool, extractAttachments, formatInboundText, openSpool } from '../host/pi-workbot/intake-helpers.mjs';
+import {
+  buildAcceptCardReplyMarkup,
+  compactSpool,
+  extractAttachments,
+  formatInboundText,
+  openSpool,
+  parseAcceptCallbackData,
+  resolveAcceptDeliverableId,
+} from '../host/pi-workbot/intake-helpers.mjs';
 import { retryMemoryWrites } from '../host/pi-workbot/memory-retry.mjs';
 
 test('extractAttachments handles photo, document, voice and formats prompt text', () => {
@@ -150,4 +158,15 @@ test('mind-runtime-companion workbench.mjs forwards reply_to_message_id and retu
     if (prevWs === undefined) delete process.env.WORKBENCH_WORKSPACE; else process.env.WORKBENCH_WORKSPACE = prevWs;
     if (prevBot === undefined) delete process.env.WORKBENCH_COMPANION_BOT_ID; else process.env.WORKBENCH_COMPANION_BOT_ID = prevBot;
   }
+});
+
+test('pi-workbot one-click accept helpers build inline keyboard and resolve deliverable_id', () => {
+  const markup = buildAcceptCardReplyMarkup({ one_click_accept: true, deliverable_id: 'dlv-abc123' });
+  assert.equal(markup.inline_keyboard[0][0].callback_data, 'accept:dlv-abc123');
+  assert.equal(buildAcceptCardReplyMarkup({ one_click_accept: false, deliverable_id: 'dlv-abc123' }), null);
+  assert.equal(parseAcceptCallbackData('accept:dlv-abc123'), 'dlv-abc123');
+  assert.equal(parseAcceptCallbackData('other:123'), null);
+  assert.equal(resolveAcceptDeliverableId('dlv-explicit extra', { deliverable_id: 'dlv-card' }), 'dlv-explicit');
+  assert.equal(resolveAcceptDeliverableId('', { deliverable_id: 'dlv-card' }), 'dlv-card');
+  assert.equal(resolveAcceptDeliverableId('', null), null);
 });

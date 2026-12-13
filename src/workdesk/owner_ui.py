@@ -387,11 +387,24 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
                             *, task_state: str = "", draft: bool = False, review_status: str = "none") -> str:
-    done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
-                if task_state != "DONE" else "")
-    accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
-                   f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-                   f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
+    if review_status == "passed" and not draft and task_state != "DONE":
+        quick_confirm = (
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='confirm_deliverable_close', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button class=primary>✅ 确认收货并结案</button></form>"
+        )
+        accept_only = (
+            quick_confirm
+            + f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button name=status value=ACCEPTED>仅验收通过</button></form>"
+        )
+    else:
+        done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
+                    if task_state != "DONE" else "")
+        accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
+                       f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+                       f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
     if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
         discard = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                    f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REJECTED', discard_draft='1')}"
@@ -845,6 +858,16 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         return [{"op": "register_deliverable", "task_id": form.get("task_id"), "expected_version": version,
                  "title": form.get("title", ""), "artifact_ref": form.get("artifact_ref", ""), **base,
                  "reason": "主人在网页工作台登记交付物"}], "已登记交付物"
+    if action == "confirm_deliverable_close":
+        tid = form.get("task_id")
+        did = (form.get("deliverable_id") or "").strip()
+        op = {"op": "owner_confirm_and_close", "deliverable_id": did, **base,
+              "reason": reason or "老板确认合规交付并结案"}
+        if tid:
+            op["task_id"] = tid
+        if version is not None:
+            op["expected_version"] = version
+        return [op], "已确认收货并结案"
     if action == "deliverable_review":
         tid = form.get("task_id")
         did = (form.get("deliverable_id") or "").strip()

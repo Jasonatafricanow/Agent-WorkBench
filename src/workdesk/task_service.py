@@ -447,7 +447,7 @@ class SqliteTaskService:
                     (ws, limit))],
                 "deliverables_pending": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
                     """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
-                              d.kind,d.executor_model,d.review_status,d.review_executor_id
+                              d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                        WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED')
@@ -1131,6 +1131,8 @@ class _Batch:
                 sets["acceptance_source_ref"] = op["source_ref"]
             if status == "ACCEPTED":
                 sets["accepted_at"] = self.now
+            if status == "REVIEW_REQUIRED" and self.role == "owner":
+                sets["rework_count"] = 0
         self.c.execute(
             f"UPDATE deliverables SET {', '.join(f'{k}=?' for k in sets)}, version=version+1, updated_at=? WHERE id=?",
             (*sets.values(), self.now, did))
@@ -1784,16 +1786,25 @@ class _Batch:
                                        (self.ws, job["task_id"]))
                         self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已完成汇报，待主人验收"),
                                    evidence, before={"state": "DOING"}, after={"state": "READY"})
-                    trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
-                                          (self.ws, job["task_id"])).fetchone()
-                    prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
-                                          (self.actor.principal_id,)).fetchone()
-                    who_name = prow["display_name"] if prow else self.actor.principal_id
-                    snippet = text.strip().replace("\n", " ")[:240]
-                    self._enqueue_owner_notice(
-                        job["task_id"],
-                        f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
-                        dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+                    from .reviews import workspace_review_policy
+                    rp_final = workspace_review_policy(self.c, self.ws)
+                    has_in_review = self.c.execute(
+                        """SELECT 1 FROM deliverables
+                           WHERE workspace_id=? AND task_id=? AND review_status='in_review'
+                           LIMIT 1""",
+                        (self.ws, job["task_id"]),
+                    ).fetchone() is not None
+                    if not (has_in_review and rp_final.quiet_rework):
+                        trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                              (self.ws, job["task_id"])).fetchone()
+                        prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                              (self.actor.principal_id,)).fetchone()
+                        who_name = prow["display_name"] if prow else self.actor.principal_id
+                        snippet = text.strip().replace("\n", " ")[:240]
+                        self._enqueue_owner_notice(
+                            job["task_id"],
+                            f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
+                            dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
                     self._resume_delegators(job["task_id"], event_id, evidence)
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
@@ -2191,7 +2202,8 @@ class _Batch:
     def _dispatch_deliverable_review(self, task, deliverable_id: str, revision: int, reviewer_id: str,
                                      executor_model: str | None, source_ref: str, evidence: str, *,
                                      auto: bool) -> dict:
-        from .reviews import select_review_model
+        from .reviews import select_review_model, workspace_review_policy
+        rp = workspace_review_policy(self.c, self.ws)
         self.c.execute(
             """UPDATE wake_events SET status='completed', host_run_ref='superseded', lease_until=NULL, updated_at=?
                WHERE workspace_id=? AND origin='workbench.review' AND deferred_ref=?
@@ -2207,16 +2219,17 @@ class _Batch:
                  deferred_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)""",
             (wake_id, self.ws, task["id"], "workbench.review", f"{deliverable_id}:v{revision}:{wake_id[-8:]}",
              "agent_handoff", source_ref, deliverable_id, self.now, self.now))
-        rec_model = select_review_model(executor_model)
+        rec_model = select_review_model(executor_model, policy=rp)
+        budget = rp.review_budget.to_dict()
         ev_id = self.event(
             task["id"], "deliverable_review_requested",
             {"reason": f"{'自动' if auto else '主人'}指派 {reviewer_id} 审核交付物 (v{revision})", "source_ref": source_ref},
             evidence,
             after={"deliverable_id": deliverable_id, "revision": revision, "reviewer_id": reviewer_id,
                    "executor_model": executor_model, "recommended_model": rec_model, "auto": auto,
-                   "wake_event_id": wake_id})
+                   "review_budget": budget, "wake_event_id": wake_id})
         return {"review_status": "in_review", "reviewer_id": reviewer_id, "recommended_model": rec_model,
-                "review_wake_event_id": wake_id, "review_event_id": ev_id}
+                "review_budget": budget, "review_wake_event_id": wake_id, "review_event_id": ev_id}
 
     def op_request_deliverable_review(self, op: dict, evidence: str) -> dict:
         """Owner manually triggers an independent Agent review on any SUBMITTED/ACKNOWLEDGED deliverable."""
@@ -2240,9 +2253,9 @@ class _Batch:
         return {"task_id": task["id"], "deliverable_id": did, **res}
 
     def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
-        """Register or revise a task deliverable directly as SUBMITTED and notify the owner for review."""
+        """Register or revise a task deliverable directly as SUBMITTED and auto-dispatch review when configured."""
         from .executors import assignment
-        from .reviews import AUTO_REVIEW_KINDS, DELIVERABLE_KINDS, pick_reviewer
+        from .reviews import DELIVERABLE_KINDS, pick_reviewer, workspace_review_policy
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
         job = assignment(self.c, self.actor, op.get("assignment_id"))
@@ -2299,22 +2312,30 @@ class _Batch:
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
+        rp = workspace_review_policy(self.c, self.ws)
         review_dispatch = None
-        if kind in AUTO_REVIEW_KINDS:
-            reviewer_id = pick_reviewer(self.c, self.ws, exclude_principal=self.actor.principal_id)
+        if rp.enabled and kind in rp.auto_review_kinds:
+            prio_reviewers = rp.project_device_priorities.get("__reviewer__")
+            reviewer_id = pick_reviewer(
+                self.c, self.ws, exclude_principal=self.actor.principal_id,
+                priority_candidates=prio_reviewers,
+            )
             if reviewer_id:
                 review_dispatch = self._dispatch_deliverable_review(
                     task, did, revision, reviewer_id, executor_model, job["id"], evidence, auto=True)
-        who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
-        who_name = who_row["display_name"] if who_row else self.actor.principal_id
-        msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
-        if review_dispatch:
-            msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（推荐模型 {review_dispatch['recommended_model']}）"
-        if summary:
-            msg += f"\n说明：{summary}"
-        self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
-                                   kind="deliverable_submitted", attachments=attachments,
-                                   extra={"assignment_id": job["id"], "deliverable_id": did})
+        # When Auto-Reviewer is actively reviewing and quiet_rework is on, hold owner notification
+        # until compliance verdict (passed / conditional / escalated) so the owner is only paged once.
+        if not (review_dispatch and rp.quiet_rework):
+            who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+            who_name = who_row["display_name"] if who_row else self.actor.principal_id
+            msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
+            if review_dispatch:
+                msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（推荐模型 {review_dispatch['recommended_model']}）"
+            if summary:
+                msg += f"\n说明：{summary}"
+            self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
+                                       kind="deliverable_submitted", attachments=attachments,
+                                       extra={"assignment_id": job["id"], "deliverable_id": did})
         out = {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                "status": "SUBMITTED", "revision": revision, "kind": kind, "event_id": ev_id,
                "executor_id": self.actor.principal_id}
@@ -2324,11 +2345,21 @@ class _Batch:
 
     def op_executor_submit_review(self, op: dict, evidence: str) -> dict:
         """Independent reviewer submits a structured verification verdict on a deliverable.
-        Passed/conditional stays SUBMITTED for owner confirmation; failed auto-returns to REVIEW_REQUIRED
-        and wakes the producing executor for rework."""
+
+        - `failed` with `rework_count < max_rework_rounds`: increments `rework_count`, emits
+          `workbench.rework` wake to the producing executor with issues list, and stays silent
+          to the owner (audit log only) when `quiet_rework=True`.
+        - `failed` at rework cap (`rework_count >= max_rework_rounds`): stops auto-rework and
+          escalates to the owner with cumulative compliance findings.
+        - `conditional`: stays SUBMITTED and escalates risk list to the owner.
+        - `passed`: stays SUBMITTED (`review_status='passed'`) and sends a compact final
+          confirmation card to the owner for one-click sign-off (`owner_confirm_and_close`).
+        """
         from .executors import review_assignment
+        from .policy import load_workspace_policy
         from .reviews import (REVIEW_VERDICTS, count_checks, deliverable_submitter,
-                              format_review_notice, normalize_checks, normalize_issues)
+                              format_review_notice, normalize_checks, normalize_issues,
+                              parse_review_row)
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
         job = review_assignment(self.c, self.actor, op.get("assignment_id"))
@@ -2351,6 +2382,11 @@ class _Batch:
         raw_model = op.get("reviewer_model")
         reviewer_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
         review_id = self.s._new_id("rev")
+
+        ws_policy = load_workspace_policy(self.c, self.ws)
+        rp = ws_policy.review_policy
+        current_rework = int(job["rework_count"] or 0)
+
         self.c.execute(
             """INSERT INTO deliverable_reviews(id,workspace_id,deliverable_id,task_id,deliverable_revision,
                  reviewer_principal_id,reviewer_model,verdict,summary,checks_json,issues_json,report_ref,
@@ -2361,54 +2397,215 @@ class _Batch:
             """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
                WHERE workspace_id=? AND id=?""",
             (f"review:{self.actor.principal_id}:done", self.now, self.ws, job["id"]))
+
         counts = count_checks(checks)
         new_dlv_status = "REVIEW_REQUIRED" if verdict == "failed" else job["deliverable_status"]
+        has_executor = self._has_active_agent_executor(task["id"])
+        can_auto_rework = (verdict == "failed") and (current_rework < rp.max_rework_rounds) and has_executor
+        escalated = (verdict == "failed") and not can_auto_rework
+        new_rework_count = current_rework + 1 if can_auto_rework else current_rework
+
         self.c.execute(
-            """UPDATE deliverables SET status=?, review_status=?, version=version+1, updated_at=?
+            """UPDATE deliverables SET status=?, review_status=?, rework_count=?, version=version+1, updated_at=?
                WHERE workspace_id=? AND id=?""",
-            (new_dlv_status, verdict, self.now, self.ws, did))
+            (new_dlv_status, verdict, new_rework_count, self.now, self.ws, did))
         ev_id = self.event(
             task["id"], "deliverable_reviewed",
             {"reason": f"审核结论 {verdict}：{summary[:240]}", "source_ref": job["id"]},
             evidence,
-            before={"review_status": job["review_status"], "status": job["deliverable_status"]},
+            before={"review_status": job["review_status"], "status": job["deliverable_status"], "rework_count": current_rework},
             after={"review_id": review_id, "deliverable_id": did, "revision": job["revision"],
                    "verdict": verdict, "reviewer_model": reviewer_model, "counts": counts,
-                   "issue_count": len(issues), "report_ref": report_ref, "status": new_dlv_status})
+                   "issue_count": len(issues), "report_ref": report_ref, "status": new_dlv_status,
+                   "rework_count": new_rework_count, "max_rework_rounds": rp.max_rework_rounds,
+                   "escalated": escalated})
+
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
+        sub_name = ""
+        if submitter:
+            srow = self.c.execute("SELECT display_name FROM principals WHERE id=?", (submitter,)).fetchone()
+            sub_name = srow["display_name"] if srow else submitter
         review_obj = {"id": review_id, "verdict": verdict, "summary": summary, "checks": checks,
                       "issues": issues, "counts": counts, "report_ref": report_ref, "reviewer_model": reviewer_model}
+
         rework_wake_id = None
+        owner_notified = False
         if verdict == "failed":
             issue_lines = "; ".join(f"[{i['severity']}] {i['title']}" for i in issues[:5])
             feedback = f"{summary}" + (f"（问题：{issue_lines}）" if issue_lines else "")
-            rework_next = f"审核退回返工（{job['deliverable_title']} v{job['revision']}）：{feedback}"[:MAX_TEXT]
-            self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
-                           (rework_next, self.ws, task["id"]))
-            self.event(
-                task["id"], "deliverable_review_required",
-                {"reason": f"审核 Agent ({who_name}) 退回：{feedback[:300]}", "source_ref": job["id"]},
-                evidence, before={"status": job["deliverable_status"]},
-                after={"deliverable_id": did, "status": "REVIEW_REQUIRED", "review_id": review_id})
-            self.op_save_checkpoint({
-                "task_id": task["id"],
-                "next_action": rework_next,
-                "blockers": [f"审核未通过（{job['deliverable_title']} v{job['revision']}）：{feedback[:300]}"],
-                "artifact_refs": [x for x in (job["artifact_ref"], report_ref) if x],
-                "source_ref": job["id"],
-            }, evidence)
-            if self._has_active_agent_executor(task["id"]):
-                rework_wake_id = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
-        self._enqueue_owner_notice(
-            task["id"],
-            format_review_notice(task["title"], job["deliverable_title"], job["revision"], who_name, review_obj),
-            dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
-            extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict})
+            if can_auto_rework:
+                rework_next = (
+                    f"合规退回自动返工（{new_rework_count}/{rp.max_rework_rounds} · "
+                    f"{job['deliverable_title']} v{job['revision']}）：{feedback}"
+                )[:MAX_TEXT]
+                self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                               (rework_next, self.ws, task["id"]))
+                self.event(
+                    task["id"], "deliverable_review_required",
+                    {"reason": f"合规总监 ({who_name}) 自动打回第 {new_rework_count}/{rp.max_rework_rounds} 轮：{feedback[:300]}",
+                     "source_ref": job["id"]},
+                    evidence, before={"status": job["deliverable_status"]},
+                    after={"deliverable_id": did, "status": "REVIEW_REQUIRED", "review_id": review_id,
+                           "rework_count": new_rework_count, "max_rework_rounds": rp.max_rework_rounds})
+                self.op_save_checkpoint({
+                    "task_id": task["id"],
+                    "next_action": rework_next,
+                    "blockers": [f"合规未通过（{job['deliverable_title']} v{job['revision']}）：{feedback[:300]}"],
+                    "artifact_refs": [x for x in (job["artifact_ref"], report_ref) if x],
+                    "source_ref": job["id"],
+                }, evidence)
+                rework_wake_id = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.rework")
+                if not rp.quiet_rework:
+                    self._enqueue_owner_notice(
+                        task["id"],
+                        format_review_notice(
+                            task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                            deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                            rework_count=new_rework_count, max_rework_rounds=rp.max_rework_rounds,
+                        ),
+                        dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+                        extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict},
+                    )
+                    owner_notified = True
+            else:
+                esc_next = (
+                    f"合规返工达上限待老板拍板（{current_rework}/{rp.max_rework_rounds} · "
+                    f"{job['deliverable_title']} v{job['revision']}）：{feedback}"
+                )[:MAX_TEXT]
+                self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                               (esc_next, self.ws, task["id"]))
+                self.event(
+                    task["id"], "deliverable_review_escalated",
+                    {"reason": f"合规审核连续未通过达到上限（{current_rework}/{rp.max_rework_rounds}），升级老板拍板：{feedback[:300]}",
+                     "source_ref": job["id"]},
+                    evidence, before={"status": job["deliverable_status"]},
+                    after={"deliverable_id": did, "status": "REVIEW_REQUIRED", "review_id": review_id,
+                           "rework_count": current_rework, "max_rework_rounds": rp.max_rework_rounds,
+                           "escalated": True})
+                prev_revs = [parse_review_row(x) for x in self.c.execute(
+                    """SELECT * FROM deliverable_reviews WHERE workspace_id=? AND deliverable_id=?
+                       ORDER BY deliverable_revision DESC, created_at DESC LIMIT 5""",
+                    (self.ws, did))]
+                self._enqueue_owner_notice(
+                    task["id"],
+                    format_review_notice(
+                        task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                        deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                        escalated=True, rework_count=current_rework, max_rework_rounds=rp.max_rework_rounds,
+                        previous_reviews=prev_revs,
+                    ),
+                    dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_review_escalated",
+                    extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
+                           "escalated": True, "rework_count": current_rework,
+                           "max_rework_rounds": rp.max_rework_rounds},
+                )
+                owner_notified = True
+        else:
+            one_click = (verdict == "passed")
+            self._enqueue_owner_notice(
+                task["id"],
+                format_review_notice(
+                    task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                    deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                    one_click_hint=one_click,
+                ),
+                dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+                extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
+                       "one_click_accept": one_click},
+            )
+            owner_notified = True
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "review_id": review_id, "verdict": verdict, "deliverable_status": new_dlv_status,
-                "counts": counts, "rework_wake_event_id": rework_wake_id, "event_id": ev_id,
+                "counts": counts, "rework_count": new_rework_count, "max_rework_rounds": rp.max_rework_rounds,
+                "escalated": escalated, "owner_notified": owner_notified,
+                "rework_wake_event_id": rework_wake_id, "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
+
+    def op_owner_confirm_and_close(self, op: dict, evidence: str) -> dict:
+        """Lightweight owner-only final sign-off for a compliance-passed deliverable (ADR-0006).
+
+        Requires `role == 'owner'` and `channel in ('owner', 'telegram', 'cli')`. In one atomic
+        transaction marks the passed deliverable `ACCEPTED` (recording provenance channel) and,
+        when no other unsettled deliverables remain on the task, transitions the task to `DONE`.
+        """
+        if self.role != "owner" or self.actor.source not in ("owner", "telegram", "cli"):
+            raise Forbidden("only the workspace owner via owner/telegram/cli may confirm and close deliverables")
+        if self.actor.source == "telegram":
+            if evidence not in STRONG_EVIDENCE or not op.get("source_ref"):
+                raise EvidenceRequired("telegram confirmation needs explicit_user evidence and source_ref")
+            self.cites_message(op, "confirm and close deliverable", sender=self.actor.principal_id)
+        did = self.ref(op.get("deliverable_id"))
+        if not isinstance(did, str) or not did.strip():
+            raise InvalidOperation("deliverable_id is required", field="deliverable_id")
+        row = self.c.execute(
+            "SELECT * FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
+        ).fetchone()
+        if row is None:
+            raise NotFound("deliverable not found")
+        task = self.task(dict(op, task_id=row["task_id"]), check_version=("expected_version" in op))
+        if row["status"] == "ACCEPTED":
+            raise InvalidOperation("deliverable is already ACCEPTED", field="deliverable_id")
+        if row["status"] not in ("SUBMITTED", "ACKNOWLEDGED"):
+            raise InvalidOperation(
+                f"deliverable is {row['status']} and cannot be confirmed", field="deliverable_id"
+            )
+        if row["review_status"] != "passed":
+            raise InvalidOperation(
+                f"deliverable has not passed compliance review (review_status={row['review_status']})",
+                field="deliverable_id",
+            )
+        reason = _text(op.get("reason"), "reason") or "老板最终确认收货并结案"
+        source_ref = op.get("source_ref") or f"{self.actor.source}:confirm:{did}"
+        ev_op = dict(op, reason=reason, source_ref=source_ref)
+
+        self.c.execute(
+            """UPDATE deliverables
+               SET status='ACCEPTED', accepted_at=?, acceptance_source_ref=?, version=version+1, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (self.now, source_ref, self.now, self.ws, did),
+        )
+        self._supersede_deliverable_reviews(deliverable_id=did)
+        acc_ev_id = self.event(
+            task["id"], "deliverable_accepted", ev_op, evidence,
+            before={"status": row["status"], "review_status": row["review_status"]},
+            after={"deliverable_id": did, "status": "ACCEPTED", "review_status": "passed",
+                   "acceptance_source_ref": source_ref, "accepted_at": self.now, "confirm_and_close": True},
+        )
+        remaining = [dict(r) for r in self.c.execute(
+            f"""SELECT id, title, status FROM deliverables
+                WHERE workspace_id=? AND task_id=?
+                  AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})
+                ORDER BY created_at, id""",
+            (self.ws, task["id"], *self.SETTLED_DELIVERABLES),
+        )]
+        closed = False
+        close_ev_id = None
+        final_state = task["state"]
+        if not remaining and task["state"] != "DONE":
+            self.c.execute(
+                "UPDATE tasks SET state='DONE', completed_at=? WHERE workspace_id=? AND id=?",
+                (self.now, self.ws, task["id"]),
+            )
+            self._close_task(task["id"], cancel_dependencies=False)
+            close_ev_id = self.event(
+                task["id"], "state_changed", ev_op, evidence,
+                before={"state": task["state"]},
+                after={"state": "DONE", "confirmed_deliverable_id": did},
+            )
+            closed = True
+            final_state = "DONE"
+        return {
+            "task_id": task["id"],
+            "deliverable_id": did,
+            "status": "ACCEPTED",
+            "task_state": final_state,
+            "closed": closed,
+            "remaining_pending": [r["id"] for r in remaining],
+            "channel": self.actor.source,
+            "event_id": acc_ev_id,
+            "close_event_id": close_ev_id,
+        }
 
     def op_rework_task(self, op: dict, evidence: str) -> dict:
         """Owner sends a task back to its assigned Agent with revision feedback, automatically waking the Agent."""
@@ -2418,6 +2615,10 @@ class _Batch:
             raise InvalidOperation("cannot rework a standing progress card")
         feedback = _text(op.get("feedback") or op.get("reason"), "feedback", required=True)
         self._supersede_deliverable_reviews(task_id=task["id"])
+        self.c.execute(
+            "UPDATE deliverables SET rework_count=0, updated_at=? WHERE workspace_id=? AND task_id=? AND status='REVIEW_REQUIRED'",
+            (self.now, self.ws, task["id"]),
+        )
         rework_next = f"返工修改：{feedback}"[:MAX_TEXT]
         if task["state"] in ("DONE", "CANCELLED", "WAITING", "BLOCKED"):
             self.c.execute("UPDATE tasks SET state='READY', completed_at=NULL, next_action=? WHERE workspace_id=? AND id=?",
@@ -3053,7 +3254,7 @@ class _Batch:
         self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
                           WHERE workspace_id=? AND task_id=? AND (status='pending' OR
                           (status IN ('leased','unknown') AND host_run_ref LIKE 'executor:%'))
-                          AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume')""", (self.now, self.ws, task_id))
+                          AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')""", (self.now, self.ws, task_id))
 
     def _notify_executor(self, task_id: str, event_id: str, kind: str, *, origin: str | None = None) -> str:
         self._supersede_dispatch(task_id)

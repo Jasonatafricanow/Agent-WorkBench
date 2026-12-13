@@ -51,7 +51,7 @@ class Dispatcher:
                     """SELECT workspace_id,id,origin,origin_event_id,kind,source_ref,created_at,task_id
                        FROM wake_events w WHERE workspace_id=? AND status='pending'
                        AND w.origin != 'workbench.review'
-                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume') AND EXISTS (
+                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework') AND EXISTS (
                            SELECT 1 FROM task_responsibilities r JOIN executor_bindings b
                            ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
                            WHERE r.workspace_id=w.workspace_id AND r.task_id=w.task_id

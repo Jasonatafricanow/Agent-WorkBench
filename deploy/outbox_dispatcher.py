@@ -15,6 +15,7 @@ from workdesk.outbox_dispatcher import (  # noqa: E402, F401
     _split_for_telegram,
     _tg_opener,
     build_outbound_card_payload,
+    build_telegram_reply_markup,
     dispatch_once,
     format_telegram_text,
     notify_mind_runtime_receipt,

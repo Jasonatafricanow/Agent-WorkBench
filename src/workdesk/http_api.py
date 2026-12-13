@@ -147,7 +147,8 @@ class WorkbenchApp:
                 chat_id=str(body.get("chat_id", "")), message_id=str(body.get("message_id", "")),
                 kind=str(body.get("kind", "plain")), task_id=body.get("task_id"),
                 human_request_id=body.get("human_request_id"), approval_id=body.get("approval_id"),
-                assignment_id=body.get("assignment_id"), delivery_id=body.get("delivery_id")),
+                assignment_id=body.get("assignment_id"), delivery_id=body.get("delivery_id"),
+                deliverable_id=body.get("deliverable_id")),
             "/v1/intake/edited": lambda: record_edit(self.db, clock=self.clock, **{k: body[k] for k in (
                 "workspace_id", "platform", "bot_id", "update_id", "chat_id", "message_id",
                 "external_user_id", "raw_source_ref")}),
@@ -775,6 +776,17 @@ class WorkbenchApp:
                     "task_id": res.get("task_id"),
                     "wake_event_id": res.get("resume_wake_event_id") or res.get("wake_event_id"),
                     "today": self.mobile_today()}
+        if action == "confirm_deliverable_close":
+            did = str(body.get("deliverable_id") or "").strip()
+            if not did:
+                raise InvalidOperation("deliverable_id is required", field="deliverable_id")
+            res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
+                "op": "owner_confirm_and_close", "deliverable_id": did, **base,
+                "reason": reason or "手机端一键确认收货并结案",
+            }])[0]
+            return {"ok": True, "action": action, "deliverable_id": did,
+                    "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
+                    "task_state": res.get("task_state"), "today": self.mobile_today()}
         if not tid:
             raise InvalidOperation("task_id is required", field="task_id")
         with closing(connect(self.db)) as conn:
