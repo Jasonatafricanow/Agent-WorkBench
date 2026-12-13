@@ -111,7 +111,7 @@ class GovernancePolicyUnitTests(unittest.TestCase):
                     "--agent", "assistant", "--agent-name", "Assistant",
                 ])
             self.assertEqual(rc, 0)
-            self.assertEqual(schema_version(db), 20)
+            self.assertEqual(schema_version(db), 21)
 
             pol = get_workspace_policy(db, "home")
             self.assertEqual(pol.governance_mode, "solo")

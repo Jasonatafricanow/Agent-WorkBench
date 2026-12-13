@@ -154,6 +154,79 @@ def _enqueue_patrol_notice(
         )
 
 
+def reconcile_wrapped_up_continues(
+    database: str | Path,
+    workspace: str,
+    *,
+    now: str | None = None,
+) -> list[dict[str, Any]]:
+    """Trigger idempotent auto-continue evaluation when a patrol-requested graceful wrap_up finishes."""
+    from .contracts import ActorContext
+    from .errors import WorkbenchError
+    from .policy import load_workspace_policy
+    from .task_service import SqliteTaskService, normalize_continue_stop_reason
+
+    stamp = now or utc_now()
+    with read_snapshot(database) as conn:
+        if not load_workspace_policy(conn, workspace).loop_policy.auto_continue_enabled:
+            return []
+        hbs = executors.heartbeats_map(conn, workspace, stamp)
+        rows = conn.execute(
+            """SELECT c.assignment_id, c.executor_id, c.reason, w.task_id, w.status AS wake_status
+               FROM executor_run_controls c
+               JOIN wake_events w ON w.workspace_id=c.workspace_id AND w.id=c.assignment_id
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               WHERE c.workspace_id=? AND c.action='wrap_up' AND c.status='acked'
+                 AND w.status IN ('leased', 'unknown')
+                 AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
+                 AND t.state NOT IN ('DONE', 'CANCELLED')
+                 AND NOT EXISTS (
+                   SELECT 1 FROM task_events e
+                   WHERE e.workspace_id=c.workspace_id AND e.task_id=w.task_id
+                     AND e.source_ref=c.assignment_id
+                     AND e.kind IN ('auto_continue_scheduled', 'loop_halted')
+                 )""",
+            (workspace,),
+        ).fetchall()
+
+    svc = SqliteTaskService(database, clock=lambda: stamp)
+    outcomes: list[dict[str, Any]] = []
+    for r in rows:
+        norm_stop = normalize_continue_stop_reason(r["reason"])
+        if not norm_stop:
+            continue
+        hb = hbs.get(r["executor_id"]) or {}
+        if hb.get("runner_status") == "busy" and hb.get("active_assignment_id") == r["assignment_id"]:
+            continue  # wrap_up turn is still actively running
+        actor = ActorContext(workspace, r["executor_id"], "editor", "executor")
+        try:
+            res = svc.apply(
+                actor=actor,
+                idempotency_key=f"patrol-continue:{r['assignment_id']}",
+                operations=[{
+                    "op": "executor_receipt",
+                    "assignment_id": r["assignment_id"],
+                    "action": "report",
+                    "text": f"主脑巡检确认收尾完成（{norm_stop}），自动进入续棒评估",
+                    "final": False,
+                    "failed": False,
+                    "stop_reason": norm_stop,
+                    "evidence_type": "system",
+                }],
+            )
+            ac = res[0].get("auto_continue") if res else None
+            if ac:
+                outcomes.append({
+                    "assignment_id": r["assignment_id"],
+                    "task_id": r["task_id"],
+                    "executor_id": r["executor_id"],
+                    **ac,
+                })
+        except WorkbenchError:
+            continue
+    return outcomes
+
+
 def patrol_workspace(
     database: str | Path,
     workspace: str,
@@ -252,12 +325,14 @@ def patrol_workspace(
             )
             intervened.append({**entry, "control": ctrl})
 
+    continued = reconcile_wrapped_up_continues(database, workspace, now=stamp) if auto_intervene else []
     return {
         "workspace_id": workspace,
         "checked_at": stamp,
         "checked": len(runs),
         "flagged": flagged,
         "intervened": intervened,
+        "continued": continued,
     }
 
 

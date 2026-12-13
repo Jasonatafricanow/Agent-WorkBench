@@ -6,6 +6,7 @@ for one bounded discrete Run with full `latest_checkpoint` context, and posts a 
 report if the Run exits without reporting back.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -247,12 +248,73 @@ def build_review_prompt(agent, job):
     return "\n".join(lines)
 
 
+def _normalize_continue_stop_reason(raw):
+    """Map runner stop reasons to canonical WorkBench self-loop stop reasons, or None if not eligible."""
+    if not isinstance(raw, str):
+        return None
+    low = raw.strip().lower()
+    if not low:
+        return None
+    if low in ("time_budget", "soft_timeout") or low.startswith(
+        ("time_budget:", "soft_timeout:", "coordinator_wrap_up:time_budget", "coordinator_wrap_up:soft_timeout")
+    ):
+        return "time_budget"
+    if low == "context_near_limit" or low.startswith(
+        ("context_near_limit:", "coordinator_wrap_up:context_near_limit")
+    ):
+        return "context_near_limit"
+    return None
+
+
+def compute_repo_progress_fingerprint(cwd, error_signature=""):
+    """Compute sha256(git_head|changed_files_digest|error_signature) for zero-progress detection."""
+    git_head = ""
+    changed_digest = ""
+    if cwd and Path(cwd).is_dir() and getattr(subprocess.run, "__module__", "") == "subprocess":
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            r_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True,
+                timeout=5, creationflags=cflags,
+            )
+            if r_head.returncode == 0:
+                git_head = (r_head.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            r_stat = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True,
+                timeout=5, creationflags=cflags,
+            )
+            if r_stat.returncode == 0:
+                status_text = (r_stat.stdout or "").strip()
+                changed_digest = hashlib.sha256(status_text.encode("utf-8")).hexdigest()[:32] if status_text else ""
+        except (OSError, subprocess.SubprocessError):
+            pass
+    err_sig = sanitize_text(str(error_signature or ""), 160).strip()
+    raw = f"{git_head}|{changed_digest}|{err_sig}"
+    fp = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return fp, git_head, changed_digest, err_sig
+
+
+def _should_start_fresh_session(job):
+    """Force a fresh context window on self-loop continuation batons or cross-device handoffs."""
+    job = job or {}
+    return job.get("origin") == "workbench.continue" or bool(job.get("cross_device_handoff"))
+
+
 def build_prompt(agent, job, config):
     if job.get("origin") == "workbench.review" or job.get("review_context"):
         return build_review_prompt(agent, job)
     chk = job.get("latest_checkpoint") or {}
+    is_continue = job.get("origin") == "workbench.continue"
+    intro = (
+        f"你被 WorkBench 自 Loop 接力引擎自动唤醒（新一棒 · 全新上下文窗口），接力本机 `{agent}` 的开发任务。请先阅读下方 `latest_checkpoint` 并检查 `git status` / `git log -n 5` 后继续推进："
+        if is_continue
+        else f"你被 WorkBench 自动唤醒，接手一项指派/交接给本机 `{agent}` 的开发任务。请作为一个离散的 Always-On Run 独立完成并汇报："
+    )
     lines = [
-        f"你被 WorkBench 自动唤醒，接手一项指派/交接给本机 `{agent}` 的开发任务。请作为一个离散的 Always-On Run 独立完成并汇报：",
+        intro,
         "",
         f"- **Assignment ID**: `{job.get('assignment_id')}`",
         f"- **Task ID**: `{job.get('task_id')}`",
@@ -396,9 +458,9 @@ def _claude_mcp_config():
     return str(cfg_path)
 
 
-def _claude_session(task_id, cwd):
-    """One Claude conversation per task: a re-wake of the same task (answer, rework, a Run cut short) resumes it,
-    so what the last Run read and planned is still there. Returns the CLI args and the cwd the session lives in."""
+def _claude_session(task_id, cwd, *, force_fresh=False):
+    """One Claude conversation per task; starts a brand-new context window when `force_fresh=True`
+    (self-loop `workbench.continue` batons or cross-device handoffs)."""
     if not task_id:
         return [], cwd
     import uuid
@@ -408,7 +470,7 @@ def _claude_session(task_id, cwd):
     except (OSError, ValueError):
         sessions = {}
     known = sessions.get(task_id) or {}
-    if known.get("session") and _claude_transcript_exists(known["session"]):
+    if not force_fresh and known.get("session") and _claude_transcript_exists(known["session"]):
         # --resume finds the transcript through the project folder of its original cwd
         return ["--resume", known["session"]], known.get("cwd") or cwd
     session = str(uuid.uuid4())
@@ -686,7 +748,9 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             model = agent_cfg.get("model")
             cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
             strict_default = True
-        session_args, cwd = _claude_session(job.get("task_id"), cwd)
+        session_args, cwd = _claude_session(
+            job.get("task_id"), cwd, force_fresh=_should_start_fresh_session(job)
+        )
         cmd += session_args
         for r in roots[:4]:
             cmd += ["--add-dir", r]
@@ -1432,30 +1496,53 @@ def execute_assignment(agent, assignment_id, call=http_call):
             final_status = "reported_fallback"
 
         if still_open:
+            norm_continue_stop = _normalize_continue_stop_reason(stop_reason) if wrapped_up_ok else None
             reason_tag = f" · reason={stop_reason}" if stop_reason else ""
-            if wrapped_up_ok:
+            if norm_continue_stop:
+                fp, git_head, changed_digest, err_sig = compute_repo_progress_fingerprint(cwd, error_summary)
                 note = (
-                    f"【自动唤醒 Run 已收尾交接】{agent} · exit={exit_code}{reason_tag}\n"
+                    f"【自动唤醒 Run 优雅收尾 · 请求续棒评估】{agent} · exit={exit_code} · reason={norm_continue_stop}\n"
                     f"输出摘要：{error_summary}\n"
-                    f"状态：已通过收尾回合保存进度，待核对或继续续跑"
+                    f"状态：已通过收尾回合保存断点，提交进度指纹供自 Loop 引擎评估下一棒"
                 )
+                report_payload = {
+                    "assignment_id": assignment_id,
+                    "idempotency_key": "wakerun-wrapup-" + digest(assignment_id)[:24],
+                    "text": note,
+                    "final": False,
+                    "failed": False,
+                    "exit_code": int(exit_code),
+                    "stop_reason": norm_continue_stop,
+                    "error_summary": error_summary,
+                    "progress_fingerprint": fp,
+                    "git_head": git_head,
+                    "changed_files_digest": changed_digest,
+                    "error_signature": err_sig,
+                }
             else:
-                note = (
-                    f"【自动唤醒 Run 结束】{agent} · exit={exit_code}{reason_tag}\n"
-                    f"输出摘要：{error_summary}\n"
-                    f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
-                )
-            report_payload = {
-                "assignment_id": assignment_id,
-                "idempotency_key": "wakerun-fail-" + digest(assignment_id)[:24],
-                "text": note,
-                "final": False,
-                "failed": True,
-                "exit_code": int(exit_code),
-                "error_summary": error_summary,
-            }
-            if stop_reason:
-                report_payload["stop_reason"] = str(stop_reason)[:160]
+                if wrapped_up_ok:
+                    note = (
+                        f"【自动唤醒 Run 已收尾交接】{agent} · exit={exit_code}{reason_tag}\n"
+                        f"输出摘要：{error_summary}\n"
+                        f"状态：已通过收尾回合保存进度，待核对或继续续跑"
+                    )
+                else:
+                    note = (
+                        f"【自动唤醒 Run 结束】{agent} · exit={exit_code}{reason_tag}\n"
+                        f"输出摘要：{error_summary}\n"
+                        f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
+                    )
+                report_payload = {
+                    "assignment_id": assignment_id,
+                    "idempotency_key": "wakerun-fail-" + digest(assignment_id)[:24],
+                    "text": note,
+                    "final": False,
+                    "failed": True,
+                    "exit_code": int(exit_code),
+                    "error_summary": error_summary,
+                }
+                if stop_reason:
+                    report_payload["stop_reason"] = str(stop_reason)[:160]
             try:
                 call(config, agent, "report", report_payload)
             except TransportError:

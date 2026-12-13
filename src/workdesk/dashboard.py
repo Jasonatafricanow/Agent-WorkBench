@@ -358,6 +358,7 @@ KIND_LABELS = {
     "event_redacted": "记录删除", "event_revised": "记录编辑", "approved_ops_applied": "执行已批准的修改",
     "deliverable_review_requested": "派发审核", "deliverable_reviewed": "Agent 审核",
     "deliverable_review_escalated": "审核超限升级",
+    "auto_continue_scheduled": "自动续棒", "loop_halted": "自 Loop 熔断", "loop_fallback_switched": "切换备选执行器",
 }
 
 REVIEW_STATUS_BADGES = {
@@ -484,7 +485,7 @@ def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
                JOIN principals p ON p.id=r.current_executor_id AND p.kind='agent'
                JOIN wake_events w
                  ON w.workspace_id=t.workspace_id AND w.task_id=t.id
-                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
                 AND w.status='completed'
                WHERE t.workspace_id=?
                  AND t.state NOT IN ('DONE','CANCELLED')
@@ -496,7 +497,7 @@ def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
                  AND NOT EXISTS (
                    SELECT 1 FROM wake_events w2
                    WHERE w2.workspace_id=t.workspace_id AND w2.task_id=t.id
-                     AND w2.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
+                     AND w2.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
                      AND w2.status IN ('pending','leased','deferred')
                  )
                GROUP BY t.id

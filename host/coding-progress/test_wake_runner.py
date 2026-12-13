@@ -768,6 +768,60 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(hb_payloads[0]["repo_bindings"][0]["name"], "Agent-WorkBench")
             self.assertTrue(hb_payloads[0]["repo_bindings"][0]["path_ok"])
 
+    def test_workbench_continue_starts_fresh_claude_session_and_graceful_wrapup_reports_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, state, root = Path(tmp) / "home", Path(tmp) / "state", Path(tmp) / "proj"
+            state.mkdir(); root.mkdir()
+            job_norm = {"assignment_id": "w-1", "task_id": "t-loop", "origin": "workbench.assignment"}
+            job_cont = {"assignment_id": "w-2", "task_id": "t-loop", "origin": "workbench.continue"}
+            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
+                 mock.patch.object(wake_runner.Path, "home", return_value=home):
+                first, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job_norm, {})
+                sid1 = first[first.index("--session-id") + 1]
+                (home / ".claude/projects/C--proj").mkdir(parents=True)
+                (home / f".claude/projects/C--proj/{sid1}.jsonl").write_text("{}", encoding="utf-8")
+                # workbench.continue MUST ignore old session and start a brand-new context window
+                cont_cmd, _, _ = wake_runner.build_command("claude", "/c", "p", {"roots": [str(root)]}, job_cont, {})
+                self.assertNotIn("--resume", cont_cmd)
+                self.assertIn("--session-id", cont_cmd)
+                self.assertNotEqual(cont_cmd[cont_cmd.index("--session-id") + 1], sid1)
+                cont_prompt = wake_runner.build_prompt("claude", job_cont, {"roots": [str(root)]})
+                self.assertIn("自 Loop 接力引擎", cont_prompt)
+
+            # Graceful wrap_up on soft_timeout reports final=False, failed=False, stop_reason='time_budget', progress_fingerprint
+            fake_exe = state / "fake_agy.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            cfg = {
+                "principals": {"agy": "dev-agy"},
+                "assignments": {"agy": "wake-stand"},
+                "wake_runner": {"enabled": True, "timeout_seconds": 300, "grace_seconds": 60,
+                                "agents": {"agy": {"enabled": True, "exe": str(fake_exe)}}},
+                "roots": [str(root)],
+            }
+            calls = []
+            def fake_call(c, a, act, payload):
+                calls.append((act, payload))
+                if act == "inbox":
+                    return {"assignments": [{"assignment_id": "w-cont-1", "task_id": "t-loop", "status": "pending",
+                                             "origin": "workbench.continue", "title": "接力测试"}]}
+                return {"ok": True}
+
+            monitored_returns = [
+                {"exit_code": 124, "output_text": "working...", "stop_reason": "soft_timeout", "allow_wrap_up": True, "session_id": "s1"},
+                {"exit_code": 0, "output_text": "saved checkpoint", "stop_reason": None, "allow_wrap_up": False, "session_id": "s1"},
+            ]
+            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
+                 mock.patch.object(wake_runner, "settings", return_value=cfg), \
+                 mock.patch.object(wake_runner, "_run_monitored_process", side_effect=monitored_returns):
+                res = wake_runner.execute_assignment("agy", "w-cont-1", call=fake_call)
+            self.assertEqual(res["status"], "wrapped_up")
+            reports = [p for act, p in calls if act == "report"]
+            self.assertEqual(len(reports), 1)
+            self.assertIs(reports[0]["final"], False)
+            self.assertIs(reports[0]["failed"], False)
+            self.assertEqual(reports[0]["stop_reason"], "time_budget")
+            self.assertEqual(len(reports[0]["progress_fingerprint"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

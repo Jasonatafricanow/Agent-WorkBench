@@ -21,12 +21,20 @@ def roster(conn, workspace):
         ORDER BY p.display_name,p.id""", (workspace,))]
 
 
+EXECUTOR_WAKE_ORIGINS = (
+    "workbench.assignment",
+    "workbench.handoff",
+    "workbench.resume",
+    "workbench.rework",
+    "workbench.continue",
+)
+
 DISPATCH_ROWS = """FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
     JOIN task_responsibilities r ON r.workspace_id=t.workspace_id AND r.task_id=t.id
     JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
     JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
     JOIN principals p ON p.id=m.principal_id
-    WHERE w.workspace_id=? AND b.principal_id=? AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
+    WHERE w.workspace_id=? AND b.principal_id=? AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
     AND r.status='active' AND r.autonomy_level!='human_executes' AND t.state NOT IN ('DONE','CANCELLED')
     AND m.active=1 AND m.role='editor' AND p.active=1 AND p.kind='agent'
     AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))"""
@@ -88,7 +96,7 @@ def register_digest(database, workspace, principal, name, digest, *, connection=
             WHERE r.workspace_id=? AND r.current_executor_id=? AND r.status='active' AND r.autonomy_level!='human_executes'
               AND t.state NOT IN ('DONE','CANCELLED') AND NOT EXISTS (SELECT 1 FROM wake_events w
                 WHERE w.workspace_id=r.workspace_id AND w.task_id=r.task_id
-                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')
+                AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
                 AND w.status IN ('pending','leased','unknown','deferred'))""",
                      (now, now, workspace, principal))
 
@@ -812,20 +820,24 @@ def select_best_executor(
         }
 
 
-def inbox(database, actor):
+def inbox(database, actor, *, now: str | None = None):
+    ref = now or utc_now()
     with read_snapshot(database) as conn:
         rows = conn.execute("""SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind,
                          t.id AS task_id, t.project_id, t.title, t.goal, t.next_action, t.done_summary,
-                         t.priority, t.state, w.status, w.created_at,
+                         t.priority, t.state, w.status, w.created_at, w.available_at,
+                         w.target_pool, w.cross_device_handoff,
                          pr.title AS project_title """ + DISPATCH_ROWS.replace(
                              "FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id",
                              "FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id LEFT JOIN projects pr ON pr.workspace_id=t.workspace_id AND pr.id=t.project_id"
                          ) +
+                         " AND (w.status='leased' OR w.available_at IS NULL OR w.available_at<=?)"
                          " ORDER BY (w.status='leased') DESC,t.priority,w.created_at,w.id",
-                         (actor.workspace_id, actor.principal_id)).fetchall()
+                         (actor.workspace_id, actor.principal_id, ref)).fetchall()
         out = []
         for row in rows:
             item = dict(row)
+            item["cross_device_handoff"] = bool(item.get("cross_device_handoff"))
             tid = item["task_id"]
             chk = conn.execute(
                 """SELECT id, author_id, verified_at, repo_ref, completed_steps_json, unverified_json,
@@ -981,7 +993,8 @@ def assignment(conn, actor, assignment_id):
         "AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
         "AND (w.status='pending' OR (w.status IN ('leased','unknown') AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))",
     )
-    row = conn.execute("SELECT w.id,w.status,t.id AS task_id,t.version,r.version AS assignment_version " +
+    row = conn.execute("SELECT w.id,w.status,w.available_at,w.origin,w.target_pool,w.cross_device_handoff,"
+                       "t.id AS task_id,t.version,r.version AS assignment_version " +
                        assign_rows + " AND w.id=?", (actor.workspace_id, actor.principal_id, assignment_id)).fetchone()
     if row is None:
         raise NotFound("assignment is no longer in this executor's inbox")

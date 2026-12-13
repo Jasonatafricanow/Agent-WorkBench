@@ -50,13 +50,14 @@ class Dispatcher:
             for row in conn.execute(
                     """SELECT workspace_id,id,origin,origin_event_id,kind,source_ref,created_at,task_id
                        FROM wake_events w WHERE workspace_id=? AND status='pending'
+                       AND (w.available_at IS NULL OR w.available_at<=?)
                        AND w.origin != 'workbench.review'
-                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework') AND EXISTS (
+                       AND NOT (w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue') AND EXISTS (
                            SELECT 1 FROM task_responsibilities r JOIN executor_bindings b
                            ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
                            WHERE r.workspace_id=w.workspace_id AND r.task_id=w.task_id
                              AND r.status='active' AND r.autonomy_level!='human_executes'))
-                       ORDER BY created_at,id LIMIT 20""", (workspace_id,)).fetchall():
+                       ORDER BY created_at,id LIMIT 20""", (workspace_id, now)).fetchall():
                 try:
                     event = WakeEvent(*tuple(row))
                 except ValueError:  # a malformed row must not block the whole inbox
