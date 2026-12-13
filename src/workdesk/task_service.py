@@ -78,6 +78,34 @@ MAX_TEXT = 4000
 _VERSION_SUFFIX_RE = re.compile(r"(?:\s*\(v\d+\))+\s*$")
 
 
+def compute_progress_fingerprint(
+    git_head: str = "",
+    changed_files_digest: str = "",
+    error_signature: str = "",
+) -> str:
+    """Deterministic SHA-256 progress fingerprint for zero-progress circuit breaking (ADR-0007)."""
+    raw = f"{(git_head or '').strip()}|{(changed_files_digest or '').strip()}|{(error_signature or '').strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def normalize_continue_stop_reason(raw: Any) -> str | None:
+    """Return canonical auto-continue stop reason ('time_budget' | 'context_near_limit') or None."""
+    if not isinstance(raw, str):
+        return None
+    low = raw.strip().lower()
+    if not low:
+        return None
+    if low in ("time_budget", "soft_timeout") or low.startswith(
+        ("time_budget:", "soft_timeout:", "coordinator_wrap_up:time_budget", "coordinator_wrap_up:soft_timeout")
+    ):
+        return "time_budget"
+    if low == "context_near_limit" or low.startswith(
+        ("context_near_limit:", "coordinator_wrap_up:context_near_limit")
+    ):
+        return "context_near_limit"
+    return None
+
+
 def _strip_version_suffix(title: str) -> str:
     """Remove trailing `(vN)` markers an agent copied back from a prior deliverable title.
     The system appends its own `(v{revision})` in the owner notice, so repeating it in
@@ -1745,6 +1773,10 @@ class _Batch:
         if op["action"] == "claim":
             if job["status"] != "pending":
                 raise VersionConflict("assignment has already been accepted")
+            if not is_review and job["available_at"] and job["available_at"] > self.now:
+                raise InvalidOperation(
+                    f"assignment is in cooldown until {job['available_at']}", field="assignment_id"
+                )
             task = self.task(task_op)
             run = (f"review:{self.actor.principal_id}:v{job['revision']}" if is_review
                    else f"executor:{self.actor.principal_id}:{job['assignment_version']}")
@@ -1755,10 +1787,16 @@ class _Batch:
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
             self.c.execute("""UPDATE wake_events SET status='leased',host_run_ref=?,lease_until=?,attempts=attempts+1,updated_at=?
                               WHERE workspace_id=? AND id=?""", (run, lease_until, self.now, self.ws, job["id"]))
-            if not is_standing and not is_review and task["state"] == "READY":
-                self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
-                self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
-                           evidence, before={"state": "READY"}, after={"state": "DOING"})
+            if not is_standing and not is_review:
+                if task["loop_started_at"] is None:
+                    self.c.execute(
+                        "UPDATE tasks SET loop_started_at=? WHERE workspace_id=? AND id=? AND loop_started_at IS NULL",
+                        (self.now, self.ws, job["task_id"]),
+                    )
+                if task["state"] == "READY":
+                    self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
+                    self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
+                               evidence, before={"state": "READY"}, after={"state": "DOING"})
             after_accept = {"executor_id": self.actor.principal_id}
             if is_review:
                 after_accept.update(review=True, deliverable_id=job["deliverable_id"], revision=job["revision"])
@@ -1894,12 +1932,288 @@ class _Batch:
                         "error_summary": error_summary,
                     },
                 )
+            elif not is_review and not is_standing and not op.get("failed") and normalize_continue_stop_reason(op.get("stop_reason")):
+                auto_continue = self._evaluate_auto_continue(task, job, op, text, event_id, evidence)
+                return {
+                    "task_id": job["task_id"],
+                    "assignment_id": job["id"],
+                    "event_id": event_id,
+                    "executor_id": self.actor.principal_id,
+                    "auto_continue": auto_continue,
+                }
             elif not is_standing and job["status"] == "leased":
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=1800)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 self.c.execute("UPDATE wake_events SET lease_until=?,updated_at=? WHERE workspace_id=? AND id=?",
                                (lease_until, self.now, self.ws, job["id"]))
         return {"task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
                 "executor_id": self.actor.principal_id}
+
+    def _pick_fallback_coding_executor(self, *, exclude_principal: str) -> str | None:
+        """Pick one distinct active non-reviewer coding executor (preferring online devices)."""
+        from .executors import heartbeats_map, roster
+        from .reviews import DEFAULT_REVIEWER_ID
+
+        hbs = heartbeats_map(self.c, self.ws, self.now)
+        candidates = [
+            pid for pid, _ in roster(self.c, self.ws)
+            if pid != exclude_principal and pid != DEFAULT_REVIEWER_ID
+        ]
+        if not candidates:
+            return None
+        for pid in candidates:
+            hb = hbs.get(pid) or {}
+            caps = hb.get("capabilities") or {}
+            if hb.get("online") and not caps.get("review_only"):
+                return pid
+        for pid in candidates:
+            caps = (hbs.get(pid) or {}).get("capabilities") or {}
+            if not caps.get("review_only"):
+                return pid
+        return None
+
+    def _evaluate_auto_continue(
+        self,
+        task,
+        job,
+        op: dict,
+        text: str,
+        event_id: str | None,
+        evidence: str,
+    ) -> dict[str, Any]:
+        """Evaluate ADR-0007 wrap_up -> workbench.continue auto-continuation and dual circuit breakers."""
+        from .policy import load_workspace_policy
+
+        norm_stop = normalize_continue_stop_reason(op.get("stop_reason"))
+        if not norm_stop:
+            return {"status": "skipped", "reason": "ineligible_stop_reason"}
+
+        task_id = task["id"]
+        job_id = job["id"]
+        # Mark the gracefully wrapped-up Run complete and return task to READY
+        self.c.execute(
+            "UPDATE wake_events SET status='completed', lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=?",
+            (self.now, self.ws, job_id),
+        )
+        if task["state"] == "DOING":
+            self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?", (self.ws, task_id))
+            self.event(
+                task_id, "state_changed",
+                {"reason": f"本棒因 {norm_stop} 优雅收尾", "source_ref": job_id},
+                evidence, before={"state": "DOING"}, after={"state": "READY"},
+            )
+
+        ws_policy = load_workspace_policy(self.c, self.ws)
+        lp = ws_policy.loop_policy
+        if not lp.auto_continue_enabled:
+            return {"status": "disabled", "reason": "auto_continue_disabled", "stop_reason": norm_stop}
+
+        # Rule 1: latest_checkpoint.next_action must be non-empty AND blockers must be empty
+        chk = self.c.execute(
+            """SELECT id, repo_ref, completed_steps_json, next_action, blockers_json
+               FROM work_checkpoints WHERE workspace_id=? AND task_id=?
+               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+            (self.ws, task_id),
+        ).fetchone()
+        next_action = (chk["next_action"] or "").strip() if chk else ""
+        blockers: list[str] = []
+        if chk:
+            try:
+                raw_blk = json.loads(chk["blockers_json"] or "[]")
+                if isinstance(raw_blk, list):
+                    blockers = [str(b).strip() for b in raw_blk if str(b).strip()]
+            except ValueError:
+                blockers = []
+        if not next_action:
+            return {"status": "skipped", "reason": "missing_checkpoint_next_action", "stop_reason": norm_stop}
+        if blockers:
+            return {
+                "status": "skipped",
+                "reason": "has_blockers",
+                "blockers": blockers,
+                "stop_reason": norm_stop,
+            }
+
+        # Rule 2: Progress fingerprint comparison
+        raw_fp = op.get("progress_fingerprint")
+        if isinstance(raw_fp, str) and raw_fp.strip():
+            fp = raw_fp.strip()[:128]
+        elif any(op.get(k) is not None for k in ("git_head", "changed_files_digest", "error_signature")):
+            fp = compute_progress_fingerprint(
+                str(op.get("git_head") or ""),
+                str(op.get("changed_files_digest") or ""),
+                str(op.get("error_signature") or ""),
+            )
+        else:
+            fp = compute_progress_fingerprint(
+                str(chk["repo_ref"] or ""),
+                str(chk["completed_steps_json"] or ""),
+                str(op.get("error_summary") or ""),
+            )
+
+        prev_fp = (task["last_progress_fingerprint"] or "").strip()
+        cur_stuck = int(task["stuck_repeat_count"] or 0)
+        new_stuck = (cur_stuck + 1) if (prev_fp and fp == prev_fp) else 0
+        cur_count = int(task["auto_continue_count"] or 0)
+        loop_started_at = task["loop_started_at"] or self.now
+        try:
+            now_dt = datetime.fromisoformat(self.now[:-1] + "+00:00")
+            start_dt = datetime.fromisoformat(loop_started_at[:-1] + "+00:00")
+            elapsed_s = max(0, int((now_dt - start_dt).total_seconds()))
+        except ValueError:
+            elapsed_s = 0
+
+        # Rule 3: Dual circuit breakers (budget breaker + zero-progress breaker with optional single fallback)
+        halt_reason: str | None = None
+        fallback_target: str | None = None
+        if cur_count >= lp.max_auto_continues:
+            halt_reason = "max_auto_continues"
+        elif elapsed_s >= lp.max_task_elapsed_seconds:
+            halt_reason = "max_task_elapsed_seconds"
+        elif new_stuck >= lp.max_stuck_repeats:
+            already_switched = self.c.execute(
+                """SELECT 1 FROM task_events
+                   WHERE workspace_id=? AND task_id=? AND kind='loop_fallback_switched' AND occurred_at>=?
+                   LIMIT 1""",
+                (self.ws, task_id, loop_started_at),
+            ).fetchone() is not None
+            if lp.fallback_executor_on_stuck and not already_switched:
+                fallback_target = self._pick_fallback_coding_executor(exclude_principal=self.actor.principal_id)
+            if fallback_target:
+                resp = self.c.execute(
+                    "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                    (self.ws, task_id),
+                ).fetchone()
+                if resp is not None:
+                    self.c.execute(
+                        """UPDATE task_responsibilities
+                           SET current_executor_id=?, version=version+1, updated_by_principal_id=?, updated_at=?
+                           WHERE workspace_id=? AND task_id=?""",
+                        (fallback_target, self.actor.principal_id, self.now, self.ws, task_id),
+                    )
+                    profile = self.s._profile(self.c, self.ws, resp["profile_id"]) if resp["profile_id"] else None
+                    self._responsibility_event(
+                        task_id, "delegated",
+                        {"reason": f"连续 {new_stuck} 棒无进展，自动切换备选执行器 {fallback_target} 试跑 1 棒",
+                         "source_ref": job_id},
+                        resp, fallback_target, resp["autonomy_level"], profile,
+                    )
+                    self.event(
+                        task_id, "loop_fallback_switched",
+                        {"reason": f"零进展切换备选执行器：{self.actor.principal_id} -> {fallback_target}",
+                         "source_ref": job_id},
+                        evidence,
+                        before={"executor_id": self.actor.principal_id},
+                        after={"from_executor_id": self.actor.principal_id, "to_executor_id": fallback_target,
+                               "stuck_repeat_count": new_stuck, "progress_fingerprint": fp},
+                    )
+                else:
+                    fallback_target = None
+                    halt_reason = "stuck_no_progress"
+            else:
+                halt_reason = "stuck_no_progress"
+
+        if halt_reason:
+            self.c.execute(
+                """UPDATE tasks
+                   SET stuck_repeat_count=?, last_progress_fingerprint=?, loop_started_at=?
+                   WHERE workspace_id=? AND id=?""",
+                (new_stuck, fp, loop_started_at, self.ws, task_id),
+            )
+            halt_after = {
+                "halt_reason": halt_reason,
+                "stop_reason": norm_stop,
+                "auto_continue_count": cur_count,
+                "max_auto_continues": lp.max_auto_continues,
+                "stuck_repeat_count": new_stuck,
+                "max_stuck_repeats": lp.max_stuck_repeats,
+                "elapsed_seconds": elapsed_s,
+                "max_task_elapsed_seconds": lp.max_task_elapsed_seconds,
+                "progress_fingerprint": fp,
+                "next_action": next_action[:400],
+            }
+            halt_ev_id = self.event(
+                task_id, "loop_halted",
+                {"reason": f"自 Loop 触发熔断：{halt_reason}", "source_ref": job_id},
+                evidence, after=halt_after,
+            )
+            breaker_desc = {
+                "max_auto_continues": f"预算熔断（连续自动续棒已达上限 {cur_count}/{lp.max_auto_continues}）",
+                "max_task_elapsed_seconds": f"预算熔断（累计运行已达上限 {elapsed_s}s/{lp.max_task_elapsed_seconds}s）",
+                "stuck_no_progress": f"零进展熔断（连续 {new_stuck}/{lp.max_stuck_repeats} 棒进度指纹无变化）",
+            }.get(halt_reason, halt_reason)
+            snippet = (text or task["done_summary"] or "").strip().replace("\n", " ")[:240]
+            msg = (
+                f"🛑 自 Loop 熔断升级（需老板介入）\n"
+                f"任务：{task['title']}（{task_id}）\n"
+                f"原因：{breaker_desc}\n"
+                f"累计：续棒 {cur_count}/{lp.max_auto_continues} 次 · 耗时 {elapsed_s}s\n"
+                f"最后进度：{snippet or '（无）'}\n"
+                f"当前卡点/下一步：{next_action[:200]}\n"
+                f"建议：核对日志后调整指令或手动返工继续。"
+            )
+            self._enqueue_owner_notice(
+                task_id, msg, dedupe_key=f"loop-halt:{job_id}", kind="loop_halted",
+                extra={"assignment_id": job_id, "halt_reason": halt_reason,
+                       "auto_continue_count": cur_count, "stuck_repeat_count": new_stuck},
+            )
+            return {
+                "status": "halted",
+                "halt_reason": halt_reason,
+                "stop_reason": norm_stop,
+                "auto_continue_count": cur_count,
+                "stuck_repeat_count": new_stuck,
+                "elapsed_seconds": elapsed_s,
+                "progress_fingerprint": fp,
+                "event_id": halt_ev_id,
+            }
+
+        # Rule 4: Schedule next baton with cooldown
+        new_count = cur_count + 1
+        available_at = (
+            datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lp.continue_cooldown_seconds)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.c.execute(
+            """UPDATE tasks
+               SET auto_continue_count=?, stuck_repeat_count=?, last_progress_fingerprint=?, loop_started_at=?
+               WHERE workspace_id=? AND id=?""",
+            (new_count, new_stuck, fp, loop_started_at, self.ws, task_id),
+        )
+        trigger_ev_id = event_id or job_id
+        next_wake_id = self._notify_executor(
+            task_id,
+            trigger_ev_id,
+            "agent_handoff",
+            origin="workbench.continue",
+            available_at=available_at,
+            cross_device_handoff=bool(fallback_target),
+        )
+        sched_ev_id = self.event(
+            task_id, "auto_continue_scheduled",
+            {"reason": f"因 {norm_stop} 自动续棒第 {new_count}/{lp.max_auto_continues} 棒",
+             "source_ref": job_id},
+            evidence,
+            after={
+                "wake_event_id": next_wake_id,
+                "stop_reason": norm_stop,
+                "auto_continue_count": new_count,
+                "max_auto_continues": lp.max_auto_continues,
+                "stuck_repeat_count": new_stuck,
+                "available_at": available_at,
+                "progress_fingerprint": fp,
+                "fallback_switched_to": fallback_target,
+            },
+        )
+        return {
+            "status": "scheduled",
+            "wake_event_id": next_wake_id,
+            "stop_reason": norm_stop,
+            "auto_continue_count": new_count,
+            "stuck_repeat_count": new_stuck,
+            "available_at": available_at,
+            "progress_fingerprint": fp,
+            "fallback_switched_to": fallback_target,
+            "event_id": sched_ev_id,
+        }
 
     def _is_standing_card(self, task_id: str) -> bool:
         if self.c.execute("SELECT 1 FROM coding_device_clients WHERE workspace_id=? AND card_id=?",
@@ -2616,6 +2930,10 @@ class _Batch:
         feedback = _text(op.get("feedback") or op.get("reason"), "feedback", required=True)
         self._supersede_deliverable_reviews(task_id=task["id"])
         self.c.execute(
+            "UPDATE tasks SET auto_continue_count=0, stuck_repeat_count=0, last_progress_fingerprint='', loop_started_at=NULL WHERE workspace_id=? AND id=?",
+            (self.ws, task["id"]),
+        )
+        self.c.execute(
             "UPDATE deliverables SET rework_count=0, updated_at=? WHERE workspace_id=? AND task_id=? AND status='REVIEW_REQUIRED'",
             (self.now, self.ws, task["id"]),
         )
@@ -3254,17 +3572,29 @@ class _Batch:
         self.c.execute("""UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
                           WHERE workspace_id=? AND task_id=? AND (status='pending' OR
                           (status IN ('leased','unknown') AND host_run_ref LIKE 'executor:%'))
-                          AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')""", (self.now, self.ws, task_id))
+                          AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')""", (self.now, self.ws, task_id))
 
-    def _notify_executor(self, task_id: str, event_id: str, kind: str, *, origin: str | None = None) -> str:
+    def _notify_executor(
+        self,
+        task_id: str,
+        event_id: str,
+        kind: str,
+        *,
+        origin: str | None = None,
+        available_at: str | None = None,
+        target_pool: str | None = None,
+        cross_device_handoff: bool = False,
+    ) -> str:
         self._supersede_dispatch(task_id)
         wake_id = self.s._new_id("wake")
         wake_origin = origin or ("workbench.handoff" if kind == "agent_handoff" else "workbench.assignment")
         self.c.execute(
-            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (wake_id, self.ws, task_id, wake_origin, event_id, kind, f"workdesk://{self.ws}/tasks/{task_id}/{event_id}",
-             self.now, self.now))
+            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
+                 available_at,target_pool,cross_device_handoff,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (wake_id, self.ws, task_id, wake_origin, event_id, kind,
+             f"workdesk://{self.ws}/tasks/{task_id}/{event_id}",
+             available_at, target_pool, 1 if cross_device_handoff else 0, self.now, self.now))
         return wake_id
 
     def op_set_responsibility_status(self, op: dict, evidence: str) -> dict:

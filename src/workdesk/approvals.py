@@ -147,7 +147,7 @@ class ApprovalService:
                         """UPDATE wake_events SET status='completed', host_run_ref='superseded', updated_at=?
                            WHERE workspace_id=? AND task_id=? AND (status='pending' OR
                              (status IN ('leased','unknown') AND host_run_ref LIKE 'executor:%'))
-                             AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework')""",
+                             AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')""",
                         (now, approver.workspace_id, row["task_id"]))
                 wake_id = f"wake-{uuid.uuid4().hex}"
                 conn.execute(

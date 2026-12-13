@@ -1276,7 +1276,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 if executor:
                     action = route.rsplit("/", 1)[1]
                     if action == "inbox":
-                        result = executors.inbox(app.db, executor)
+                        result = executors.inbox(app.db, executor, now=app.clock())
                     elif action == "roster":
                         result = executors.roster_details(app.db, executor, now=app.clock())
                     elif action == "heartbeat":
@@ -1312,7 +1312,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             if action == "report":
                                 op.update(text=body.get("text"), final=body.get("final", False),
                                           failed=bool(body.get("failed", False)))
-                                for extra_key in ("exit_code", "stop_reason", "error_summary"):
+                                for extra_key in (
+                                    "exit_code", "stop_reason", "error_summary",
+                                    "progress_fingerprint", "git_head", "changed_files_digest", "error_signature",
+                                ):
                                     if extra_key in body and body[extra_key] is not None:
                                         op[extra_key] = body[extra_key]
                         elif action == "checkpoint":

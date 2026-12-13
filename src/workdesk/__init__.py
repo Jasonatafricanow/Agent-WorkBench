@@ -2,12 +2,12 @@
 
 from .contracts import ActorContext, IdentityProvider, TaskService, WorkbenchTools
 from .errors import WorkbenchError
-from .policy import ReviewBudget, ReviewPolicy, WorkspacePolicy
+from .policy import LoopPolicy, ReviewBudget, ReviewPolicy, WorkspacePolicy
 from .profiles import DelegationProfileAdmin
 from .storage import init_database
 from .task_service import SqliteTaskService
 
 __all__ = [
-    "ActorContext", "DelegationProfileAdmin", "IdentityProvider", "ReviewBudget", "ReviewPolicy",
+    "ActorContext", "DelegationProfileAdmin", "IdentityProvider", "LoopPolicy", "ReviewBudget", "ReviewPolicy",
     "SqliteTaskService", "TaskService", "WorkbenchError", "WorkbenchTools", "WorkspacePolicy", "init_database",
 ]

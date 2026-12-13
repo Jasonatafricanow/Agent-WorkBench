@@ -181,6 +181,97 @@ class ReviewPolicy:
 
 
 @dataclass(frozen=True)
+class LoopPolicy:
+    """Workspace-configurable Always-On self-loop auto-continue & dual circuit breaker policy (ADR-0007)."""
+    auto_continue_enabled: bool = False
+    max_auto_continues: int = 3
+    continue_cooldown_seconds: int = 30
+    max_stuck_repeats: int = 2
+    max_task_elapsed_seconds: int = 3600
+    fallback_executor_on_stuck: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "auto_continue_enabled": self.auto_continue_enabled,
+            "max_auto_continues": self.max_auto_continues,
+            "continue_cooldown_seconds": self.continue_cooldown_seconds,
+            "max_stuck_repeats": self.max_stuck_repeats,
+            "max_task_elapsed_seconds": self.max_task_elapsed_seconds,
+            "fallback_executor_on_stuck": self.fallback_executor_on_stuck,
+        }
+
+    @classmethod
+    def for_mode(cls, mode: str, raw: dict[str, Any] | str | None = None) -> "LoopPolicy":
+        norm = normalize_governance_mode(mode)
+        base = cls(**_LOOP_MODE_PRESETS[norm])
+        if raw is None or raw == "" or raw == "{}":
+            return base
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise InvalidOperation("loop_policy_json must be valid JSON", field="loop_policy") from exc
+        else:
+            parsed = raw
+        if not isinstance(parsed, dict):
+            raise InvalidOperation("loop_policy must be a JSON object", field="loop_policy")
+
+        kwargs: dict[str, Any] = {}
+        for bool_key in ("auto_continue_enabled", "fallback_executor_on_stuck"):
+            if bool_key in parsed and parsed[bool_key] is not None:
+                val = parsed[bool_key]
+                if not isinstance(val, bool):
+                    raise InvalidOperation(f"loop_policy.{bool_key} must be boolean", field=bool_key)
+                kwargs[bool_key] = val
+
+        int_limits = {
+            "max_auto_continues": (0, 50),
+            "continue_cooldown_seconds": (0, 3600),
+            "max_stuck_repeats": (1, 20),
+            "max_task_elapsed_seconds": (60, 86400),
+        }
+        for int_key, (lo, hi) in int_limits.items():
+            if int_key in parsed and parsed[int_key] is not None:
+                val = parsed[int_key]
+                if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                    raise InvalidOperation(
+                        f"loop_policy.{int_key} must be an integer between {lo} and {hi}",
+                        field=int_key,
+                    )
+                kwargs[int_key] = val
+
+        return replace(base, **kwargs)
+
+
+_LOOP_MODE_PRESETS: dict[str, dict[str, Any]] = {
+    "solo": {
+        "auto_continue_enabled": True,
+        "max_auto_continues": 5,
+        "continue_cooldown_seconds": 15,
+        "max_stuck_repeats": 2,
+        "max_task_elapsed_seconds": 5400,
+        "fallback_executor_on_stuck": True,
+    },
+    "team": {
+        "auto_continue_enabled": False,
+        "max_auto_continues": 3,
+        "continue_cooldown_seconds": 30,
+        "max_stuck_repeats": 2,
+        "max_task_elapsed_seconds": 3600,
+        "fallback_executor_on_stuck": False,
+    },
+    "org": {
+        "auto_continue_enabled": False,
+        "max_auto_continues": 3,
+        "continue_cooldown_seconds": 30,
+        "max_stuck_repeats": 2,
+        "max_task_elapsed_seconds": 3600,
+        "fallback_executor_on_stuck": False,
+    },
+}
+
+
+@dataclass(frozen=True)
 class WorkspacePolicy:
     """Read-only resolved governance policy for one workspace."""
     workspace_id: str
@@ -192,6 +283,7 @@ class WorkspacePolicy:
     telegram_one_click_confirm: bool
     require_owner_final_acceptance: bool = True
     review_policy: ReviewPolicy = field(default_factory=ReviewPolicy)
+    loop_policy: LoopPolicy = field(default_factory=LoopPolicy)
 
     def __post_init__(self) -> None:
         if self.governance_mode not in GOVERNANCE_MODES:
@@ -219,6 +311,7 @@ class WorkspacePolicy:
             "telegram_one_click_confirm": self.telegram_one_click_confirm,
             "require_owner_final_acceptance": self.require_owner_final_acceptance,
             "review_policy": self.review_policy.to_dict(),
+            "loop_policy": self.loop_policy.to_dict(),
         }
 
 
@@ -269,12 +362,14 @@ def policy_for_mode(
     *,
     workspace_id: str = "",
     review_policy: dict[str, Any] | str | ReviewPolicy | None = None,
+    loop_policy: dict[str, Any] | str | LoopPolicy | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> WorkspacePolicy:
     """Resolve a WorkspacePolicy from a mode preset (`solo`/`team`/`org`) plus optional field overrides."""
     norm = normalize_governance_mode(mode)
     params = dict(_MODE_PRESETS[norm])
     rp = review_policy if isinstance(review_policy, ReviewPolicy) else ReviewPolicy.from_raw(review_policy)
+    lp = loop_policy if isinstance(loop_policy, LoopPolicy) else LoopPolicy.for_mode(norm, loop_policy)
 
     # Allow single-field policy overrides inside `overrides` or top-level `policy_overrides` in review_policy_json
     extra: dict[str, Any] = {}
@@ -304,26 +399,31 @@ def policy_for_mode(
         governance_mode=norm,
         require_owner_final_acceptance=True,
         review_policy=rp,
+        loop_policy=lp,
         **params,
     )
 
 
 def load_workspace_policy(conn, workspace_id: str) -> WorkspacePolicy:
-    """Load `WorkspacePolicy` using an open SQLite connection (tolerates pre-v20 schemas safely)."""
+    """Load `WorkspacePolicy` using an open SQLite connection (tolerates pre-v20/v21 schemas safely)."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(workspaces)").fetchall()}
     has_mode = "governance_mode" in cols
     has_rp = "review_policy_json" in cols
+    has_lp = "loop_policy_json" in cols
     sel = ["id"]
     if has_mode:
         sel.append("governance_mode")
     if has_rp:
         sel.append("review_policy_json")
+    if has_lp:
+        sel.append("loop_policy_json")
     row = conn.execute(f"SELECT {', '.join(sel)} FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
     if row is None:
         return policy_for_mode(DEFAULT_GOVERNANCE_MODE, workspace_id=workspace_id)
     mode = row["governance_mode"] if has_mode else DEFAULT_GOVERNANCE_MODE
     rp_raw = row["review_policy_json"] if has_rp else "{}"
-    return policy_for_mode(mode, workspace_id=workspace_id, review_policy=rp_raw)
+    lp_raw = row["loop_policy_json"] if has_lp else "{}"
+    return policy_for_mode(mode, workspace_id=workspace_id, review_policy=rp_raw, loop_policy=lp_raw)
 
 
 def get_workspace_policy(database: str | Path, workspace_id: str) -> WorkspacePolicy:
@@ -337,12 +437,17 @@ def set_workspace_policy(
     *,
     governance_mode: str | None = None,
     review_policy: dict[str, Any] | str | None = None,
+    loop_policy: dict[str, Any] | str | None = None,
     merge_review_policy: bool = True,
+    merge_loop_policy: bool = True,
 ) -> WorkspacePolicy:
-    """Validate and persist workspace governance mode and/or review_policy_json."""
+    """Validate and persist workspace governance mode, review_policy_json, and/or loop_policy_json."""
     with write_transaction(database) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(workspaces)").fetchall()}
+        has_lp = "loop_policy_json" in cols
+        sel_cols = "governance_mode, review_policy_json" + (", loop_policy_json" if has_lp else "")
         row = conn.execute(
-            "SELECT governance_mode, review_policy_json FROM workspaces WHERE id=?",
+            f"SELECT {sel_cols} FROM workspaces WHERE id=?",
             (workspace_id,),
         ).fetchone()
         if row is None:
@@ -380,13 +485,44 @@ def set_workspace_policy(
                 candidate = merged
             else:
                 candidate = incoming
-            # Validate full policy before writing
             policy_for_mode(new_mode, workspace_id=workspace_id, review_policy=candidate)
             new_rp_json = json.dumps(candidate, ensure_ascii=False, sort_keys=True)
 
-        resolved = policy_for_mode(new_mode, workspace_id=workspace_id, review_policy=new_rp_json)
-        conn.execute(
-            "UPDATE workspaces SET governance_mode=?, review_policy_json=? WHERE id=?",
-            (resolved.governance_mode, new_rp_json, workspace_id),
+        existing_lp_raw = (row["loop_policy_json"] or "{}") if has_lp else "{}"
+        if loop_policy is None:
+            new_lp_json = existing_lp_raw
+        else:
+            if isinstance(loop_policy, str):
+                try:
+                    incoming_lp = json.loads(loop_policy)
+                except ValueError as exc:
+                    raise InvalidOperation("loop_policy must be valid JSON", field="loop_policy") from exc
+            else:
+                incoming_lp = loop_policy
+            if not isinstance(incoming_lp, dict):
+                raise InvalidOperation("loop_policy must be a JSON object", field="loop_policy")
+            if merge_loop_policy:
+                try:
+                    existing_lp = json.loads(existing_lp_raw)
+                except ValueError:
+                    existing_lp = {}
+                candidate_lp = {**(existing_lp if isinstance(existing_lp, dict) else {}), **incoming_lp}
+            else:
+                candidate_lp = incoming_lp
+            LoopPolicy.for_mode(new_mode, candidate_lp)
+            new_lp_json = json.dumps(candidate_lp, ensure_ascii=False, sort_keys=True)
+
+        resolved = policy_for_mode(
+            new_mode, workspace_id=workspace_id, review_policy=new_rp_json, loop_policy=new_lp_json
         )
+        if has_lp:
+            conn.execute(
+                "UPDATE workspaces SET governance_mode=?, review_policy_json=?, loop_policy_json=? WHERE id=?",
+                (resolved.governance_mode, new_rp_json, new_lp_json, workspace_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE workspaces SET governance_mode=?, review_policy_json=? WHERE id=?",
+                (resolved.governance_mode, new_rp_json, workspace_id),
+            )
         return resolved

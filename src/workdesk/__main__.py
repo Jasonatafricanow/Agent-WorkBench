@@ -32,10 +32,11 @@ def main(argv=None) -> int:
     b.add_argument("--owner-name", required=True)
     b.add_argument("--agent", required=True)
     b.add_argument("--agent-name", required=True)
-    sm = sub.add_parser("set-mode", help="switch workspace governance mode and/or review policy")
+    sm = sub.add_parser("set-mode", help="switch workspace governance mode and/or review/loop policy")
     sm.add_argument("--workspace", required=True)
     sm.add_argument("--mode", choices=["solo", "team", "org"], default=None)
     sm.add_argument("--review-policy-json", default=None, help="JSON object overriding review_policy fields")
+    sm.add_argument("--loop-policy-json", default=None, help="JSON object overriding loop_policy fields")
     mem = sub.add_parser("add-member")
     mem.add_argument("--workspace", required=True)
     mem.add_argument("--principal", required=True)
@@ -117,7 +118,8 @@ def main(argv=None) -> int:
         from .policy import set_workspace_policy
         migrate(a.db)
         pol = set_workspace_policy(
-            a.db, a.workspace, governance_mode=a.mode, review_policy=a.review_policy_json
+            a.db, a.workspace, governance_mode=a.mode, review_policy=a.review_policy_json,
+            loop_policy=a.loop_policy_json,
         )
         print(json.dumps(pol.to_dict(), ensure_ascii=False, indent=2))
     elif a.cmd == "add-member":
