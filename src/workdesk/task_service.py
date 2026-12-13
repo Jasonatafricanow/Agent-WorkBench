@@ -64,8 +64,9 @@ DELAY_KINDS = frozenset({
     "unavailable", "scope_changed", "other",
 })
 LEVELS = tuple(level.name.lower() for level in AutonomyLevel)
+STEP_KINDS = ("deliverable", "internal_step")
 PATCHABLE = ("title", "goal", "next_action", "priority", "soft_due_at",
-             "planned_start_at", "official_due_at", "project_id", "assignee_id")
+             "planned_start_at", "official_due_at", "project_id", "assignee_id", "step_kind")
 DUE_FIELDS = ("soft_due_at", "official_due_at")
 # respond_human_action / update_deliverable: a requester answers what was asked of them or reviews deliverables on their own request.
 REQUESTER_OPS = frozenset({"create_task", "append_progress", "request_human_action", "link_inbox",
@@ -475,11 +476,19 @@ class SqliteTaskService:
                     (ws, limit))],
                 "deliverables_pending": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
                     """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
-                              d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count
+                              d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
+                              t.step_kind
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                        WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED')
                          AND t.state NOT IN ('DONE','CANCELLED')
+                         AND NOT (
+                           t.step_kind='internal_step' AND d.review_status='passed'
+                           AND EXISTS (
+                             SELECT 1 FROM task_events ev
+                             WHERE ev.workspace_id=d.workspace_id AND ev.task_id=d.task_id AND ev.kind='step_verified'
+                           )
+                         )
                        ORDER BY d.updated_at DESC LIMIT ?""",
                     (ws, limit))]),
                 "my_approvals": [dict(r) for r in conn.execute(
@@ -871,8 +880,9 @@ class _Batch:
         task_id = self.s._new_id("task")
         if self.role == "requester":
             requester, assignee, state = self.actor.principal_id, self.owner_id, "INBOX"
-            if any(op.get(k) is not None for k in ("soft_due_at", "planned_start_at", "assignee_id", "state", "waiting_on")):
+            if any(op.get(k) is not None for k in ("soft_due_at", "planned_start_at", "assignee_id", "state", "waiting_on", "step_kind")):
                 raise Forbidden("requesters cannot set internal planning fields")
+            step_kind = "deliverable"
         else:
             requester = op.get("requester_id")
             if requester is not None:
@@ -883,9 +893,13 @@ class _Batch:
             if state == "WAITING" and op.get("waiting_on") is None:
                 raise InvalidOperation("a new task starts in WAITING only with waiting_on {awaited_outcome, "
                                        "responsible_principal_id?}", field="waiting_on")
-            if state not in ("INBOX", "READY", "DOING", "WAITING"):
-                raise InvalidOperation("new tasks start in INBOX, READY or DOING (WAITING with waiting_on)",
-                                       field="state", allowed=list(("INBOX", "READY", "DOING", "WAITING")))
+            if state not in ("INBOX", "READY", "DOING", "WAITING", "BLOCKED"):
+                raise InvalidOperation("new tasks start in INBOX, READY, DOING or BLOCKED (WAITING with waiting_on)",
+                                       field="state", allowed=["INBOX", "READY", "DOING", "WAITING", "BLOCKED"])
+            raw_sk = op.get("step_kind")
+            step_kind = (str(raw_sk).strip().lower() if raw_sk is not None else "deliverable") or "deliverable"
+            if step_kind not in STEP_KINDS:
+                raise InvalidOperation(f"step_kind must be one of {', '.join(STEP_KINDS)}", field="step_kind", allowed=list(STEP_KINDS))
         priority = op.get("priority", 2)
         if type(priority) is not int or not 0 <= priority <= 4:
             raise InvalidOperation("priority must be 0..4", field="priority")
@@ -893,7 +907,7 @@ class _Batch:
             "title": _text(op.get("title"), "title", required=True),
             "goal": _text(op.get("goal"), "goal"),
             "next_action": _text(op.get("next_action"), "next_action"),
-            "state": state, "priority": priority,
+            "state": state, "priority": priority, "step_kind": step_kind,
             "official_due_at": _opt_utc(op.get("official_due_at"), "official_due_at"),
             "soft_due_at": _opt_utc(op.get("soft_due_at"), "soft_due_at"),
             "planned_start_at": _opt_utc(op.get("planned_start_at"), "planned_start_at"),
@@ -941,6 +955,11 @@ class _Batch:
                 value = self.member(value, "assignee_id", ("owner", "editor"))
             elif key == "project_id":
                 value = self.project(self.ref(value) or None)
+            elif key == "step_kind":
+                val_sk = str(value or "").strip().lower()
+                if val_sk not in STEP_KINDS:
+                    raise InvalidOperation(f"step_kind must be one of {', '.join(STEP_KINDS)}", field="step_kind", allowed=list(STEP_KINDS))
+                value = val_sk
             else:
                 value = _text(value, key, required=(key == "title"))
             if value != task[key]:
@@ -1111,6 +1130,8 @@ class _Batch:
         direct_requester = self.actor.source == "requester" and self.role == "requester"
         task = self.task(dict(op, task_id=row["task_id"]), check_version=(not direct_requester))
         status = op.get("status")
+        if status == "ACCEPTED" and self.actor.source == "executor":
+            raise Forbidden("executors cannot self-sign ACCEPTED on deliverables")
         if self.role == "requester" and status not in ("ACKNOWLEDGED", "REVIEW_REQUIRED", "ACCEPTED", "REJECTED"):
             raise Forbidden("requesters may only acknowledge, accept, or request changes on deliverables")
         allowed = self.DELIVERABLE_FLOW.get(row["status"], set())
@@ -1389,11 +1410,22 @@ class _Batch:
                        (target, completed, self.ws, task["id"]))
         if target in ("DONE", "CANCELLED"):
             self._close_task(task["id"], cancel_dependencies=(target == "CANCELLED"))
+        unlocked: list[dict[str, Any]] = []
+        if target == "DONE":
+            unlocked = self._unlock_dependent_tasks(
+                task["id"],
+                source_ref=op.get("source_ref") or f"task-done:{task['id']}",
+                evidence=evidence,
+                summary=f"前置任务「{task['title']}」已完成",
+            )
         after: dict[str, Any] = {"state": target}
         if waived:
             after["acceptance_waived"] = waived
-        return {"task_id": task["id"], "event_id": self.event(
+        out_res: dict[str, Any] = {"task_id": task["id"], "event_id": self.event(
             task["id"], "state_changed", op, evidence, before={"state": current}, after=after)}
+        if unlocked:
+            out_res["unlocked_tasks"] = unlocked
+        return out_res
 
     # Deliverables in these states are settled: accepted, or turned down for good.
     SETTLED_DELIVERABLES = ("ACCEPTED", "REJECTED")
@@ -1843,7 +1875,8 @@ class _Batch:
                             job["task_id"],
                             f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
                             dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
-                    self._resume_delegators(job["task_id"], event_id, evidence)
+                    if not (has_in_review and (task["step_kind"] or "deliverable") == "internal_step"):
+                        self._resume_delegators(job["task_id"], event_id, evidence)
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
@@ -2745,6 +2778,8 @@ class _Batch:
 
         rework_wake_id = None
         owner_notified = False
+        step_verified = False
+        unlocked_tasks: list[dict[str, Any]] = []
         if verdict == "failed":
             issue_lines = "; ".join(f"[{i['severity']}] {i['title']}" for i in issues[:5])
             feedback = f"{summary}" + (f"（问题：{issue_lines}）" if issue_lines else "")
@@ -2816,23 +2851,68 @@ class _Batch:
                 )
                 owner_notified = True
         else:
-            one_click = (verdict == "passed")
-            self._enqueue_owner_notice(
-                task["id"],
-                format_review_notice(
-                    task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                    deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
-                    one_click_hint=one_click,
-                ),
-                dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
-                extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
-                       "one_click_accept": one_click},
-            )
-            owner_notified = True
+            step_kind = (task["step_kind"] or "deliverable").strip().lower()
+            has_high_issue = any(i.get("severity") == "high" for i in issues)
+            has_dependent = self.c.execute(
+                """SELECT 1 FROM dependencies
+                   WHERE workspace_id=? AND kind='prerequisite_task' AND related_task_id=? AND status='open'
+                   LIMIT 1""",
+                (self.ws, task["id"]),
+            ).fetchone() is not None
+            belongs_to_milestone = bool(task["project_id"]) or has_dependent
+            if (
+                verdict == "passed"
+                and ws_policy.governance_mode == "solo"
+                and step_kind == "internal_step"
+                and not has_high_issue
+                and belongs_to_milestone
+            ):
+                step_verified = True
+                self.event(
+                    task["id"], "step_verified",
+                    {"reason": f"内部子步骤通过合规核验（{who_name}），自动解锁下游依赖", "source_ref": review_id},
+                    evidence,
+                    after={"deliverable_id": did, "review_id": review_id, "step_kind": "internal_step",
+                           "reviewer_id": self.actor.principal_id, "reviewer_model": reviewer_model},
+                )
+                unlocked_tasks = self._unlock_dependent_tasks(
+                    task["id"],
+                    source_ref=review_id,
+                    evidence=evidence,
+                    summary=f"内部子步骤「{task['title']}」已通过合规核验（{who_name} · {summary[:160]}）",
+                )
+                if not rp.quiet_rework:
+                    self._enqueue_owner_notice(
+                        task["id"],
+                        format_review_notice(
+                            task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                            deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                            one_click_hint=False,
+                        ),
+                        dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+                        extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
+                               "step_verified": True},
+                    )
+                    owner_notified = True
+            else:
+                one_click = (verdict == "passed")
+                self._enqueue_owner_notice(
+                    task["id"],
+                    format_review_notice(
+                        task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                        deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                        one_click_hint=one_click,
+                    ),
+                    dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+                    extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
+                           "one_click_accept": one_click},
+                )
+                owner_notified = True
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "review_id": review_id, "verdict": verdict, "deliverable_status": new_dlv_status,
                 "counts": counts, "rework_count": new_rework_count, "max_rework_rounds": rp.max_rework_rounds,
                 "escalated": escalated, "owner_notified": owner_notified,
+                "step_verified": step_verified, "unlocked_tasks": unlocked_tasks,
                 "rework_wake_event_id": rework_wake_id, "event_id": ev_id,
                 "executor_id": self.actor.principal_id}
 
@@ -2896,6 +2976,7 @@ class _Batch:
         closed = False
         close_ev_id = None
         final_state = task["state"]
+        unlocked_tasks: list[dict[str, Any]] = []
         if not remaining and task["state"] != "DONE":
             self.c.execute(
                 "UPDATE tasks SET state='DONE', completed_at=? WHERE workspace_id=? AND id=?",
@@ -2909,6 +2990,12 @@ class _Batch:
             )
             closed = True
             final_state = "DONE"
+            unlocked_tasks = self._unlock_dependent_tasks(
+                task["id"],
+                source_ref=source_ref,
+                evidence=evidence,
+                summary=f"前置任务「{task['title']}」已验收结案",
+            )
         return {
             "task_id": task["id"],
             "deliverable_id": did,
@@ -2916,6 +3003,7 @@ class _Batch:
             "task_state": final_state,
             "closed": closed,
             "remaining_pending": [r["id"] for r in remaining],
+            "unlocked_tasks": unlocked_tasks,
             "channel": self.actor.source,
             "event_id": acc_ev_id,
             "close_event_id": close_ev_id,
@@ -3055,6 +3143,7 @@ class _Batch:
             "next_action": next_action,
             "state": "READY",
             "priority": op.get("priority", 2),
+            "step_kind": op.get("step_kind") or "deliverable",
             "project_id": project_id,
             "assignee_id": owner_id,
             "reason": op.get("reason") or f"由 {self.actor.principal_id} 派发给 {target}",
@@ -3135,6 +3224,123 @@ class _Batch:
             self.c.execute("""UPDATE wake_events SET status='deferred', deferred_ref=?, lease_until=NULL, updated_at=?
                               WHERE workspace_id=? AND id=?""", (child_id, self.now, self.ws, parent_job["id"]))
         return {"parent_task_id": parent["id"], "parent_dependency_id": dep_id, "parent_status": "deferred"}
+
+    def _unlock_dependent_tasks(
+        self,
+        completed_task_id: str,
+        *,
+        source_ref: str,
+        evidence: str,
+        summary: str = "",
+    ) -> list[dict[str, Any]]:
+        """Dependency-driven self-loop unlocker (ADR-0007).
+
+        Resolves open `prerequisite_task` dependencies pointing at `completed_task_id`, rolls up
+        progress summary onto waiting parent/downstream tasks, and whenever a downstream task has
+        zero remaining open dependencies and is in BLOCKED / INBOX / WAITING, moves it to READY
+        and enqueues a `workbench.assignment` wake event if it has an active Agent executor.
+        """
+        unlocked: list[dict[str, Any]] = []
+        deps = self.c.execute(
+            """SELECT id, task_id FROM dependencies
+               WHERE workspace_id=? AND kind='prerequisite_task'
+                 AND related_task_id=? AND status='open'
+               ORDER BY created_at, id""",
+            (self.ws, completed_task_id),
+        ).fetchall()
+        for dep in deps:
+            downstream = self.c.execute(
+                "SELECT * FROM tasks WHERE workspace_id=? AND id=?",
+                (self.ws, dep["task_id"]),
+            ).fetchone()
+            if downstream is None or downstream["state"] in ("DONE", "CANCELLED"):
+                continue
+            ds_id = downstream["id"]
+            self.touched.setdefault(ds_id, downstream["version"])
+            dep_op = {"source_ref": source_ref, "reason": summary or "前置任务已完成/通过合规核验"}
+            self.c.execute(
+                "UPDATE dependencies SET status='resolved', resolved_source_ref=?, resolved_at=? WHERE id=?",
+                (source_ref, self.now, dep["id"]),
+            )
+            self.c.execute(
+                """UPDATE reminders SET status='cancelled', updated_at=?
+                   WHERE workspace_id=? AND status='scheduled' AND dependency_id=?""",
+                (self.now, self.ws, dep["id"]),
+            )
+            self.event(
+                ds_id, "dependency_resolved", dep_op, evidence,
+                before={"status": "open"},
+                after={"dependency_id": dep["id"], "status": "resolved", "related_task_id": completed_task_id},
+            )
+            if summary:
+                prev_sum = (downstream["done_summary"] or "").strip()
+                rollup = (prev_sum + "\n\n" + summary).strip() if prev_sum else summary
+                if len(rollup) > MAX_TEXT:
+                    rollup = rollup[-MAX_TEXT:]
+                self.c.execute(
+                    "UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
+                    (rollup, self.ws, ds_id),
+                )
+
+            still_open = self.c.execute(
+                "SELECT 1 FROM dependencies WHERE workspace_id=? AND task_id=? AND status='open' LIMIT 1",
+                (self.ws, ds_id),
+            ).fetchone()
+            if still_open is not None:
+                continue
+
+            prev_state = downstream["state"]
+            wake_id = None
+            if prev_state in ("BLOCKED", "INBOX", "WAITING"):
+                self.c.execute(
+                    "UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                    (self.ws, ds_id),
+                )
+                self.event(
+                    ds_id, "state_changed",
+                    {"reason": "前置依赖已全部满足，自动解锁为待开工", "source_ref": source_ref},
+                    evidence, before={"state": prev_state}, after={"state": "READY"},
+                )
+                unlock_ev = self.event(
+                    ds_id, "dependency_auto_unlocked", dep_op, evidence,
+                    after={"unlocked_by_task_id": completed_task_id, "dependency_id": dep["id"],
+                           "prev_state": prev_state, "state": "READY"},
+                )
+                if self._has_active_agent_executor(ds_id):
+                    wake_id = self._notify_executor(
+                        ds_id, unlock_ev, "responsibility_changed", origin="workbench.assignment"
+                    )
+                unlocked.append({
+                    "task_id": ds_id,
+                    "prev_state": prev_state,
+                    "state": "READY",
+                    "wake_event_id": wake_id,
+                })
+            elif prev_state == "READY" and self._has_active_agent_executor(ds_id):
+                has_live_wake = self.c.execute(
+                    """SELECT 1 FROM wake_events
+                       WHERE workspace_id=? AND task_id=?
+                         AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
+                         AND status IN ('pending','leased')
+                       LIMIT 1""",
+                    (self.ws, ds_id),
+                ).fetchone()
+                if has_live_wake is None:
+                    unlock_ev = self.event(
+                        ds_id, "dependency_auto_unlocked", dep_op, evidence,
+                        after={"unlocked_by_task_id": completed_task_id, "dependency_id": dep["id"],
+                               "prev_state": prev_state, "state": "READY"},
+                    )
+                    wake_id = self._notify_executor(
+                        ds_id, unlock_ev, "responsibility_changed", origin="workbench.assignment"
+                    )
+                    unlocked.append({
+                        "task_id": ds_id,
+                        "prev_state": prev_state,
+                        "state": "READY",
+                        "wake_event_id": wake_id,
+                    })
+        return unlocked
 
     def _resume_delegators(self, child_id: str, event_id: str, evidence: str) -> list[str]:
         """A delegated child finished: release every parent waiting on it and wake the parent's Agent."""
@@ -3529,7 +3735,17 @@ class _Batch:
             "profile_version": row["profile_version"], "responsibility_event": event_type})
         result = {"task_id": task["id"], "responsibility_event": event_type, "event_id": event_id}
         if self._is_agent(executor) and level != "human_executes" and task["state"] not in ("DONE", "CANCELLED"):
-            result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
+            has_open_prereq = self.c.execute(
+                """SELECT 1 FROM dependencies
+                   WHERE workspace_id=? AND task_id=? AND kind='prerequisite_task' AND status='open'
+                   LIMIT 1""",
+                (self.ws, task["id"]),
+            ).fetchone() is not None
+            blocked_by_dep = task["state"] == "BLOCKED" or (
+                task["state"] in ("INBOX", "WAITING") and has_open_prereq
+            )
+            if not blocked_by_dep:
+                result["wake_event_id"] = self._notify_executor(task["id"], event_id, "responsibility_changed")
         else:
             self._supersede_dispatch(task["id"])
             self._supersede_deliverable_reviews(task_id=task["id"])

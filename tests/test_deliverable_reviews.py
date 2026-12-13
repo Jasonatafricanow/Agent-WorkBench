@@ -515,3 +515,27 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(s_dev["recommended_model"], "gemini-4-carbon-fast")
         self.assertEqual(s_dev["review_budget"]["idle_timeout_s"], 90)
         self.assertEqual(s_dev["review_budget"]["total_timeout_s"], 240)
+
+    def test_dashboard_distinguishes_internal_step_and_final_deliverable_task_cards(self):
+        from workdesk.policy import set_workspace_policy
+        set_workspace_policy(self.db, "ws", governance_mode="solo")
+
+        st1, _ = self.fixture.post_form(self.fixture.form(
+            action="create", nonce="n-int", title="Internal Substep Card",
+            executor_id="agent", step_kind="internal_step", ask="do substep",
+        ))
+        self.assertEqual(st1, 303)
+        st2, _ = self.fixture.post_form(self.fixture.form(
+            action="create", nonce="n-fin", title="Final Deliverable Card",
+            executor_id="agent", step_kind="deliverable", ask="do release",
+        ))
+        self.assertEqual(st2, 303)
+        jobs = self.call("agent", "inbox")["assignments"]
+        tid_int = next(j["task_id"] for j in jobs if j["title"] == "Internal Substep Card")
+        tid_fin = next(j["task_id"] for j in jobs if j["title"] == "Final Deliverable Card")
+
+        int_html = self.fixture.get(f"/task/{tid_int}", self.fixture.owner_auth)
+        fin_html = self.fixture.get(f"/task/{tid_fin}", self.fixture.owner_auth)
+        self.assertIn("⚙️ 内部子步骤", int_html)
+        self.assertIn("📦 最终交付任务", fin_html)
+        self.assertIn("内部子步骤（合规通过后自动解锁下游）", int_html)

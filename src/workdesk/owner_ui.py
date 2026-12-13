@@ -30,6 +30,10 @@ DELAY_LABELS = {"external_wait": "等外部", "reprioritized": "调整优先级"
 REMINDER_KIND_LABELS = {"followup": "跟进催促", "official_due": "官方截止前", "soft_due": "内部节点前", "checkin": "进展确认"}
 FREQ_LABELS = {"daily": "每天", "weekly": "每周", "monthly": "每月"}
 WATCH_KIND_LABELS = {"github_ci": "GitHub CI", "github_pr": "GitHub PR"}
+STEP_KIND_LABELS = {
+    "deliverable": "最终交付任务（需老板最终签收）",
+    "internal_step": "内部子步骤（合规通过后自动解锁下游）",
+}
 
 
 def e(value) -> str:
@@ -501,6 +505,12 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
     delay = _delay_options()
     official_val = (task.get("official_due_local") or _utc_to_input(task.get("official_due_at"), tz))[:10]
     proj_select = _project_select(task.get("projects", ()), task.get("project_id"), "未归入项目") if task.get("projects") else ""
+    cur_sk = (task.get("step_kind") or "deliverable").strip().lower()
+    sk_opts = "".join(
+        f"<option value={k}{' selected' if cur_sk == k else ''}>{e(lbl)}</option>"
+        for k, lbl in STEP_KIND_LABELS.items()
+    )
+    sk_select = f"<select name=step_kind aria-label='任务层级'>{sk_opts}</select>"
     extra_edit = {"has_project": "1"} if task.get("projects") else {}
     edit = "<details class=edit><summary>修改标题、下一步、计划、截止、项目、优先级</summary>" + _post(csrf, back,
                  f"<input type=text name=title value='{e(task['title'])}' required maxlength=200>"
@@ -508,7 +518,7 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
                  f"<label class=meta>计划开始 <input type=datetime-local name=planned_start value='{_utc_to_input(task.get('planned_start_at'), tz)}'></label>"
                  f"<label class=meta>期望完成 <input type=datetime-local name=soft_due value='{_utc_to_input(task.get('soft_due_at'), tz)}'></label>"
                  f"<label class=meta>官方截止 <input type=date name=official_due value='{e(official_val)}'></label>"
-                 f"{proj_select}<select name=priority>{priorities}</select>"
+                 f"{proj_select}{sk_select}<select name=priority>{priorities}</select>"
                  f"<select name=delay_kind><option value=''>（往后推时选原因）</option>{delay}</select>"
                  "<input type=text name=reason placeholder='往后推的原因' maxlength=400>"
                  "<button>保存修改</button>", action="edit", prev_official_due=official_val, **extra_edit, **common) + "</details>"
@@ -691,6 +701,8 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             op["next_action"] = form["next_action"]
         if form.get("project_id"):
             op["project_id"] = form["project_id"]
+        if form.get("step_kind") in STEP_KIND_LABELS:
+            op["step_kind"] = form["step_kind"]
         planned = _local_input_to_utc(form.get("planned_start", ""), tz)
         if planned:
             op["planned_start_at"] = planned
@@ -772,6 +784,8 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
                   "soft_due_at": _local_input_to_utc(form.get("soft_due", ""), tz)}
         if form.get("has_project") == "1" or "project_id" in form:
             fields["project_id"] = form.get("project_id") or None
+        if form.get("step_kind") in STEP_KIND_LABELS:
+            fields["step_kind"] = form["step_kind"]
         prev_official = (form.get("prev_official_due") or "").strip()
         new_official = (form.get("official_due") or "").strip()
         if prev_official and not new_official:

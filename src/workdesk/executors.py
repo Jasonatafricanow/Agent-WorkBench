@@ -35,7 +35,7 @@ DISPATCH_ROWS = """FROM wake_events w JOIN tasks t ON t.workspace_id=w.workspace
     JOIN memberships m ON m.workspace_id=b.workspace_id AND m.principal_id=b.principal_id
     JOIN principals p ON p.id=m.principal_id
     WHERE w.workspace_id=? AND b.principal_id=? AND w.origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
-    AND r.status='active' AND r.autonomy_level!='human_executes' AND t.state NOT IN ('DONE','CANCELLED')
+    AND r.status='active' AND r.autonomy_level!='human_executes' AND t.state NOT IN ('DONE','CANCELLED','BLOCKED')
     AND m.active=1 AND m.role='editor' AND p.active=1 AND p.kind='agent'
     AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='executor:'||b.principal_id||':'||r.version))"""
 
