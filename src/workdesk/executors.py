@@ -141,14 +141,39 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
         if isinstance(item, str) and item.strip():
             repos.append({"name": item.strip()[:120], "branch": "", "dirty": False})
         elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            br = str(item.get("git_branch") or item.get("branch") or "").strip()[:80]
             entry = {
                 "name": str(item["name"]).strip()[:120],
-                "branch": str(item.get("branch") or "").strip()[:80],
+                "branch": br,
+                "git_branch": br,
                 "dirty": bool(item.get("dirty")),
+                "path_ok": bool(item.get("path_ok", True)),
             }
             if item.get("remote"):
                 entry["remote"] = str(item["remote"]).strip()[:160]
             repos.append(entry)
+    raw_bindings = data.get("repo_bindings")
+    repo_bindings = []
+    if isinstance(raw_bindings, list):
+        for item in raw_bindings[:60]:
+            if isinstance(item, dict) and str(item.get("name") or "").strip():
+                br = str(item.get("git_branch") or item.get("branch") or "").strip()[:80]
+                repo_bindings.append({
+                    "name": str(item["name"]).strip()[:120],
+                    "path_ok": bool(item.get("path_ok", True)),
+                    "git_branch": br,
+                    "dirty": bool(item.get("dirty")),
+                })
+    raw_models = data.get("models_catalog")
+    models_catalog: list[str] | dict[str, list[str]] | None = None
+    if isinstance(raw_models, list):
+        models_catalog = [str(m).strip()[:120] for m in raw_models[:40] if str(m).strip()]
+    elif isinstance(raw_models, dict):
+        models_catalog = {
+            str(k).strip()[:60]: [str(m).strip()[:120] for m in v[:30] if str(m).strip()]
+            for k, v in list(raw_models.items())[:16]
+            if str(k).strip() and isinstance(v, list)
+        }
     raw_caps = data.get("capabilities") or {}
     if not isinstance(raw_caps, dict):
         raise InvalidOperation("capabilities must be an object", field="capabilities")
@@ -165,6 +190,11 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
             caps[key] = {str(sk)[:40]: (str(sv)[:200] if isinstance(sv, str) else sv)
                          for sk, sv in list(v.items())[:16]
                          if isinstance(sv, (str, int, float, bool)) or sv is None}
+
+    if repo_bindings:
+        caps["repo_bindings"] = repo_bindings
+    if models_catalog is not None:
+        caps["models_catalog"] = models_catalog
 
     raw_tel = data.get("run_telemetry")
     if isinstance(raw_tel, dict):
@@ -252,15 +282,26 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
 def _sanitize_run_telemetry(raw: dict) -> dict:
     """Keep a bounded, typed snapshot of active Run telemetry for patrol and coordinator inspection."""
     out: dict = {}
-    for int_key in ("elapsed_seconds", "step_count", "idle_seconds", "repeat_count", "grace_seconds"):
+    for int_key in (
+        "elapsed_seconds", "step_count", "idle_seconds", "repeat_count", "grace_seconds",
+        "queue_timeout_s", "idle_timeout_s", "total_timeout_s",
+        "context_tokens", "input_tokens", "output_tokens", "context_window",
+    ):
         val = raw.get(int_key)
         if val is not None and not isinstance(val, bool):
             try:
                 out[int_key] = max(0, int(val))
             except (TypeError, ValueError):
                 pass
-    if "subproc_active" in raw:
-        out["subproc_active"] = bool(raw.get("subproc_active"))
+    raw_pct = raw.get("context_percent")
+    if raw_pct is not None and not isinstance(raw_pct, bool):
+        try:
+            out["context_percent"] = round(max(0.0, min(100.0, float(raw_pct))), 2)
+        except (TypeError, ValueError):
+            pass
+    for bool_key in ("subproc_active", "has_real_activity"):
+        if bool_key in raw:
+            out[bool_key] = bool(raw.get(bool_key))
     phase = str(raw.get("phase") or "").strip().lower()
     if phase in ("main", "wrap_up"):
         out["phase"] = phase
@@ -280,8 +321,8 @@ def classify_run_health(
 ) -> tuple[str, list[str]]:
     """Deterministic Level-1 health classification for an active executor Run.
 
-    Distinguishes normal slow subcommands (e.g. Docker build / full pytest) from true idle stalls
-    and mechanical tool/error retry loops.
+    Distinguishes normal slow subcommands (e.g. Docker build / full pytest) from true queue/idle
+    stalls, mechanical tool/error retry loops, and context window saturation.
     """
     tel = telemetry if isinstance(telemetry, dict) else {}
     signals: list[str] = []
@@ -290,6 +331,10 @@ def classify_run_health(
     repeat_n = int(tel.get("repeat_count") or 0)
     elapsed_s = int(tel.get("elapsed_seconds") or 0)
     subproc = bool(tel.get("subproc_active"))
+    run_idle_limit = int(tel.get("idle_timeout_s") or 0)
+    eff_base_idle = min(idle_threshold_s, run_idle_limit) if run_idle_limit > 0 else idle_threshold_s
+    queue_limit = int(tel.get("queue_timeout_s") or 0)
+    has_activity = tel.get("has_real_activity")
 
     if phase == "wrap_up" and idle_s >= wrap_up_max_s:
         signals.append(f"wrap_up_stalled:{idle_s}s")
@@ -299,12 +344,24 @@ def classify_run_health(
         signals.append(f"repeated_action:{repeat_n}")
         return "looping", signals
 
-    effective_idle_limit = idle_threshold_s * 2 if subproc else idle_threshold_s
+    if queue_limit > 0 and has_activity is False and elapsed_s >= queue_limit:
+        signals.append(f"queue_timeout:{elapsed_s}s>={queue_limit}s")
+        return "stalled", signals
+
+    effective_idle_limit = eff_base_idle * 2 if subproc else eff_base_idle
     if idle_s >= effective_idle_limit:
         signals.append(f"idle:{idle_s}s>={effective_idle_limit}s")
         return "stalled", signals
 
-    if subproc and idle_s >= max(120, idle_threshold_s // 3):
+    ctx_pct = tel.get("context_percent")
+    if isinstance(ctx_pct, (int, float)) and not isinstance(ctx_pct, bool):
+        if ctx_pct >= 95.0:
+            signals.append(f"context_near_limit:{ctx_pct:.1f}%")
+            return "context_near_limit", signals
+        if ctx_pct >= 90.0:
+            signals.append(f"high_context_usage:{ctx_pct:.1f}%")
+
+    if subproc and idle_s >= max(120, eff_base_idle // 3):
         signals.append(f"slow_command:{idle_s}s")
         return "slow_command", signals
 
@@ -639,9 +696,120 @@ def roster_details(database, actor, *, now: str | None = None):
                 "active_task_id": hb.get("active_task_id"),
                 "active_run_telemetry": caps.get("run_telemetry"),
                 "repos": hb.get("repos") or [],
+                "repo_bindings": caps.get("repo_bindings") or hb.get("repos") or [],
+                "models_catalog": caps.get("models_catalog") or [],
                 "recent_run": caps.get("recent_run"),
             })
         return {"executor_id": actor.principal_id, "agents": agents}
+
+
+def select_best_executor(
+    database,
+    workspace: str,
+    *,
+    project_title: str | None = None,
+    project_id: str | None = None,
+    preferred_order: list[str] | tuple[str, ...] | None = None,
+    exclude_principal: str | None = None,
+    require_repo: str | None = None,
+    now: str | None = None,
+) -> dict:
+    """Resolve the best available executor using project device priority and live online/repo status.
+
+    Priority order: explicit `preferred_order` -> `WorkspacePolicy.review_policy.project_device_priorities`
+    (keyed by `project_title`, `project_id`, or `'__default__'`) -> registered roster order.
+    When the primary device is offline, seamlessly falls back to the next online device.
+    """
+    from .policy import load_workspace_policy
+
+    ref = now or utc_now()
+    with read_snapshot(database) as conn:
+        pol = load_workspace_policy(conn, workspace)
+        prio_map = pol.review_policy.project_device_priorities
+        hbs = heartbeats_map(conn, workspace, ref)
+        active_roster = [
+            pid for pid, _ in roster(conn, workspace)
+            if pid != exclude_principal
+        ]
+        active_set = set(active_roster)
+
+        configured_order: list[str] = []
+        if preferred_order:
+            configured_order = [str(p).strip() for p in preferred_order if str(p).strip()]
+        else:
+            for key in (project_title, project_id, "__default__"):
+                if key and key in prio_map:
+                    configured_order = list(prio_map[key])
+                    break
+
+        ordered_ids = [pid for pid in configured_order if pid in active_set]
+        for pid in active_roster:
+            if pid not in ordered_ids:
+                ordered_ids.append(pid)
+
+        repo_needle = (require_repo or "").strip().lower()
+
+        def _repo_ok(hb: dict) -> bool:
+            if not repo_needle:
+                return True
+            caps = hb.get("capabilities") or {}
+            bindings = caps.get("repo_bindings") or hb.get("repos") or []
+            for b in bindings:
+                if isinstance(b, dict) and str(b.get("name") or "").strip().lower() == repo_needle:
+                    return bool(b.get("path_ok", True))
+            return False
+
+        candidates = []
+        for idx, pid in enumerate(ordered_ids):
+            hb = hbs.get(pid) or {}
+            online = bool(hb.get("online"))
+            status = hb.get("runner_status") or ("idle" if online else "offline")
+            repo_matched = _repo_ok(hb)
+            candidates.append({
+                "executor_id": pid,
+                "priority_rank": idx,
+                "online": online,
+                "runner_status": status,
+                "wake_enabled": bool(hb.get("wake_enabled")),
+                "repo_ok": repo_matched,
+            })
+
+        chosen = None
+        reason = "no_registered_executor"
+        # Tier 1: online + idle + repo_ok in strict priority order
+        for c in candidates:
+            if c["online"] and c["runner_status"] == "idle" and c["repo_ok"]:
+                chosen = c
+                reason = "online_idle_preferred" if c["priority_rank"] == 0 else "online_idle_fallback"
+                break
+        # Tier 2: online + repo_ok (busy) in priority order
+        if chosen is None:
+            for c in candidates:
+                if c["online"] and c["repo_ok"]:
+                    chosen = c
+                    reason = "online_busy_preferred" if c["priority_rank"] == 0 else "online_busy_fallback"
+                    break
+        # Tier 3: any online device (repo can be cloned/resumed)
+        if chosen is None:
+            for c in candidates:
+                if c["online"]:
+                    chosen = c
+                    reason = "online_without_local_repo"
+                    break
+        # Tier 4: all offline -> queue on top priority device so it claims upon reconnect
+        if chosen is None and candidates:
+            chosen = candidates[0]
+            reason = "all_offline_queued_primary"
+
+        primary_id = ordered_ids[0] if ordered_ids else None
+        return {
+            "workspace_id": workspace,
+            "executor_id": chosen["executor_id"] if chosen else None,
+            "primary_executor_id": primary_id,
+            "fallback_used": bool(chosen and primary_id and chosen["executor_id"] != primary_id),
+            "reason": reason,
+            "candidates": candidates,
+        }
 
 
 def inbox(database, actor):

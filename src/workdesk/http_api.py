@@ -244,6 +244,15 @@ class WorkbenchApp:
                 source_ref=body["source_ref"], now=now),
             "/v1/executor/runs": lambda: self._executor_runs(body, now=now),
             "/v1/executor/control": lambda: self._executor_control(body, now=now),
+            "/v1/executor/route": lambda: executors.select_best_executor(
+                self.db, ws,
+                project_title=body.get("project_title"),
+                project_id=body.get("project_id"),
+                preferred_order=body.get("preferred_order"),
+                exclude_principal=body.get("exclude_principal"),
+                require_repo=body.get("require_repo"),
+                now=now,
+            ),
             "/v1/executor/patrol": lambda: __import__("workdesk.patrol", fromlist=["patrol_workspace"]).patrol_workspace(
                 self.db, ws, now=now,
                 idle_threshold_s=int(body.get("idle_threshold_s", 900)),
