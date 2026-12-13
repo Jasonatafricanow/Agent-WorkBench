@@ -88,6 +88,9 @@ def main(argv=None) -> int:
     pat.add_argument("--dry-run", action="store_true")
     pat.add_argument("--idle-seconds", type=int, default=900)
     pat.add_argument("--repeat-threshold", type=int, default=5)
+    cp = sub.add_parser("cred-proxy", help="run NAS-side credential-injecting reverse proxy for executors")
+    cp.add_argument("--config", required=True, help="path to 0600 JSON route config")
+    cp.add_argument("--bind", default="127.0.0.1:8795", help="bind address host:port (default 127.0.0.1:8795)")
     a = p.parse_args(argv)
 
     if a.cmd == "migrate":
@@ -234,6 +237,10 @@ def main(argv=None) -> int:
                 auto_intervene=not a.dry_run,
             )
         print(json.dumps(res, ensure_ascii=False, indent=1))
+    elif a.cmd == "cred-proxy":
+        from .cred_proxy import serve_cred_proxy
+        migrate(a.db)
+        serve_cred_proxy(a.db, a.config, bind=a.bind)
     return 0
 
 
