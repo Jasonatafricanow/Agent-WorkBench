@@ -359,7 +359,21 @@ KIND_LABELS = {
     "deliverable_review_requested": "派发审核", "deliverable_reviewed": "Agent 审核",
     "deliverable_review_escalated": "审核超限升级",
     "auto_continue_scheduled": "自动续棒", "loop_halted": "自 Loop 熔断", "loop_fallback_switched": "切换备选执行器",
+    "step_verified": "子步骤合规通过", "dependency_auto_unlocked": "依赖自动解锁",
 }
+
+STEP_KIND_BADGES = {
+    "deliverable": ("📦 最终交付任务", "do"),
+    "internal_step": ("⚙️ 内部子步骤", ""),
+}
+
+
+def _step_kind_badge(step_kind: str | None, chip_cls: str = "chip") -> str:
+    sk = (step_kind or "deliverable").strip().lower()
+    if sk not in STEP_KIND_BADGES:
+        return ""
+    lbl, cls = STEP_KIND_BADGES[sk]
+    return f"<span class='{chip_cls}{' ' + cls if cls else ''}'>{escape(lbl)}</span>"
 
 REVIEW_STATUS_BADGES = {
     "in_review": ("🔍 Agent 审核中", "do"),
@@ -876,7 +890,8 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
     def item(t, meta, cls=""):
         sel = " sel" if t["id"] == selected else ""
         slot = f"<span class='chip do'>{e(slot_of[t['id']])}</span> " if t["id"] in slot_of else ""
-        return (f"<a class='it{cls}{sel}' href='{e(url_for('/task/' + t['id']))}{link_suffix}'><span class=t>{slot}{e(t['title'])}</span>"
+        sk_tag = "<span class='chip'>子步骤</span> " if t.get("step_kind") == "internal_step" else ""
+        return (f"<a class='it{cls}{sel}' href='{e(url_for('/task/' + t['id']))}{link_suffix}'><span class=t>{slot}{sk_tag}{e(t['title'])}</span>"
                 f"<span class=m>{meta}</span></a>")
 
     def due_or_age(t):
@@ -1353,9 +1368,10 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         rev_html = _review_summary_card(d, names)
         rw = int(d.get("rework_count") or 0)
         rw_chip = f" <span class='wd-chip warn'>已自动返工 {rw} 轮</span>" if rw > 0 else ""
+        sk_chip = (" " + _step_kind_badge(d.get("step_kind"), "wd-chip")) if d.get("step_kind") else ""
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
                  f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>"
-                 f"{_review_badge(d, 'wd-chip')}{rw_chip}")
+                 f"{sk_chip}{_review_badge(d, 'wd-chip')}{rw_chip}")
         return _row("ok" if d.get("review_status") == "passed" else "", title, ref_html, act, rev_html + atts_html, stacked=bool(act))
 
     def companion_pending_item(m):
@@ -1614,6 +1630,7 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
     state = STATE_LABELS.get(t["state"], t["state"])
     chip = {"WAITING": "warn", "DOING": "do", "READY": "do", "DONE": "ok", "BLOCKED": "bad"}.get(t["state"], "")
     focus = f"<span class='chip do'>{e(view['focus'][0])}</span>" if view.get("focus") else ""
+    step_chip = _step_kind_badge(t.get("step_kind"), "chip")
     first_src = next((ev["source_ref"] for ev in view["events"] if ev.get("source_ref")), "")
     who = [("负责", holder or "我"), ("请求", names.get(t["requester_id"], "")), ("来自", _source_word(first_src))]
     who_html = "".join(f"<span>{k} <b>{e(v)}</b></span>" for k, v in who if v)
@@ -1832,7 +1849,7 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
         bookmark = (f"<h3 class=sub-h>工作书签</h3><div class=pcard><b>下一步：</b>{e(chk['next_action'])}"
                     f"<div class=meta>已完成：{e(c_done)} · 待验证：{e(c_unv)}{c_repo}</div>{blk_line}</div>")
     return (f"<div class=head><div><h2>{e(t['title'])}</h2><div class=who>{who_html}</div></div>"
-            f"<div class=chips>{focus}<span class='chip {chip}'>{e(state)}</span></div></div>{wait}{hitl_html}"
+            f"<div class=chips>{focus}{step_chip}<span class='chip {chip}'>{e(state)}</span></div></div>{wait}{hitl_html}"
             f"{'<dl class=facts>' + facts_html + '</dl>' if facts_html else ''}{done_html}"
             f"{dlv_html}{resp_html}{deps_html}{rem_html}{com_html}{watch_html}{src_html}"
             f"{bookmark}<h3 class=sub-h>经过</h3>{thread_html}{panel}")

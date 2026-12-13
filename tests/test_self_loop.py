@@ -12,7 +12,7 @@ from pathlib import Path
 from workdesk import LoopPolicy, executors
 from workdesk.contracts import ActorContext
 from workdesk.dispatcher import Dispatcher
-from workdesk.errors import InvalidOperation
+from workdesk.errors import Forbidden, InvalidOperation
 from workdesk.patrol import patrol_workspace
 from workdesk.policy import get_workspace_policy, policy_for_mode, set_workspace_policy
 from workdesk.profiles import DelegationProfileAdmin
@@ -22,7 +22,7 @@ from workdesk.task_service import SqliteTaskService, compute_progress_fingerprin
 
 class SelfLoopEngineTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db = str(Path(self.tmp.name) / "wb.sqlite")
         migrate(self.db)
         self.now_dt = datetime(2026, 12, 13, 10, 0, 0, tzinfo=timezone.utc)
@@ -395,6 +395,223 @@ class SelfLoopEngineTests(unittest.TestCase):
         self.advance(5)
         p3 = patrol_workspace(self.db, "work", now=self.now())
         self.assertEqual(p3["continued"], [])
+
+    def test_dependency_auto_unlock_chain_and_parent_deliverable_requires_owner_accept(self):
+        set_workspace_policy(self.db, "work", governance_mode="solo")
+        reviewer = ActorContext("work", "reviewer", "editor", "executor")
+
+        # Create project + A(internal_step, READY) -> B(internal_step, BLOCKED) -> Parent(deliverable, BLOCKED)
+        created = self.svc.apply(
+            actor=self.owner,
+            idempotency_key="chain-setup",
+            operations=[
+                {"op": "create_project", "ref": "prj", "title": "SelfLoopProj", "evidence_type": "explicit_user",
+                 "source_ref": "owner:test", "reason": "proj"},
+                {"op": "create_task", "ref": "stepA", "title": "Step A: schema", "state": "READY",
+                 "step_kind": "internal_step", "project_id": "$prj",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "step A"},
+                {"op": "create_task", "ref": "stepB", "title": "Step B: service", "state": "BLOCKED",
+                 "step_kind": "internal_step", "project_id": "$prj",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "waits on A"},
+                {"op": "create_task", "ref": "parent", "title": "Parent: Release Feature", "state": "BLOCKED",
+                 "step_kind": "deliverable", "project_id": "$prj",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "waits on B"},
+                {"op": "add_dependency", "task_id": "$stepB", "kind": "prerequisite_task",
+                 "related_task_id": "$stepA", "awaited_outcome": "Step A verified",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "A before B"},
+                {"op": "add_dependency", "task_id": "$parent", "kind": "prerequisite_task",
+                 "related_task_id": "$stepB", "awaited_outcome": "Step B verified",
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "B before Parent"},
+                {"op": "assign_responsibility", "task_id": "$stepA", "executor_id": "dev1",
+                 "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_bounded",
+                 "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "a"},
+                {"op": "assign_responsibility", "task_id": "$stepB", "executor_id": "dev1",
+                 "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_bounded",
+                 "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "b"},
+                {"op": "assign_responsibility", "task_id": "$parent", "executor_id": "dev1",
+                 "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_bounded",
+                 "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "p"},
+            ],
+        )
+        tid_a = created[1]["task_id"]
+        tid_b = created[2]["task_id"]
+        tid_p = created[3]["task_id"]
+
+        # Only Step A is in dev1 inbox initially (Step B and Parent are BLOCKED)
+        inbox0 = executors.inbox(self.db, self.dev1, now=self.now())["assignments"]
+        self.assertEqual([j["task_id"] for j in inbox0], [tid_a])
+        aid_a = inbox0[0]["assignment_id"]
+
+        # Step A claims, submits code deliverable, finishes report -> Auto-Reviewer passes A
+        self.svc.apply(actor=self.dev1, idempotency_key="claim-a", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_a, "action": "claim", "evidence_type": "system"},
+        ])
+        sub_a = self.svc.apply(actor=self.dev1, idempotency_key="sub-a", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid_a, "title": "Schema migration",
+             "artifact_ref": "git:repo@a1", "kind": "code", "executor_model": "claude-opus-5-5-high",
+             "evidence_type": "reported_third_party"},
+        ])[0]
+        self.svc.apply(actor=self.dev1, idempotency_key="rep-a", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_a, "action": "report",
+             "text": "Step A done", "final": True, "evidence_type": "reported_third_party"},
+        ])
+        # While A is still in_review, Step B MUST remain BLOCKED
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_b)["task"]["state"], "BLOCKED")
+
+        # Reviewer passes Step A -> step_verified + unlocks Step B -> READY + wakes dev1 (Parent still BLOCKED)
+        rev_a = self.svc.apply(actor=reviewer, idempotency_key="rev-a", operations=[
+            {"op": "executor_receipt", "assignment_id": sub_a["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
+            {"op": "executor_submit_review", "assignment_id": sub_a["review_wake_event_id"],
+             "verdict": "passed", "summary": "Schema looks clean", "checks": [{"item": "sql", "result": "pass"}],
+             "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
+        ])[1]
+        self.assertTrue(rev_a["step_verified"])
+        self.assertFalse(rev_a["owner_notified"])
+        self.assertEqual([u["task_id"] for u in rev_a["unlocked_tasks"]], [tid_b])
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_b)["task"]["state"], "READY")
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "BLOCKED")
+
+        # Step B is now in dev1 inbox with origin='workbench.assignment'
+        inbox1 = executors.inbox(self.db, self.dev1, now=self.now())["assignments"]
+        self.assertEqual([j["task_id"] for j in inbox1], [tid_b])
+        self.assertEqual(inbox1[0]["origin"], "workbench.assignment")
+        aid_b = inbox1[0]["assignment_id"]
+
+        # Step B claims, submits code deliverable, finishes report -> Auto-Reviewer passes B -> unlocks Parent!
+        self.svc.apply(actor=self.dev1, idempotency_key="claim-b", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_b, "action": "claim", "evidence_type": "system"},
+        ])
+        sub_b = self.svc.apply(actor=self.dev1, idempotency_key="sub-b", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid_b, "title": "Service layer",
+             "artifact_ref": "git:repo@b2", "kind": "code", "executor_model": "claude-opus-5-5-high",
+             "evidence_type": "reported_third_party"},
+        ])[0]
+        self.svc.apply(actor=self.dev1, idempotency_key="rep-b", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_b, "action": "report",
+             "text": "Step B done", "final": True, "evidence_type": "reported_third_party"},
+        ])
+        rev_b = self.svc.apply(actor=reviewer, idempotency_key="rev-b", operations=[
+            {"op": "executor_receipt", "assignment_id": sub_b["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
+            {"op": "executor_submit_review", "assignment_id": sub_b["review_wake_event_id"],
+             "verdict": "passed", "summary": "Service tests pass", "checks": [{"item": "pytest", "result": "pass"}],
+             "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
+        ])[1]
+        self.assertTrue(rev_b["step_verified"])
+        self.assertEqual([u["task_id"] for u in rev_b["unlocked_tasks"]], [tid_p])
+
+        parent_view = self.svc.read(actor=self.owner, task_id=tid_p)
+        self.assertEqual(parent_view["task"]["state"], "READY")
+        self.assertIn("Step B: service", parent_view["task"]["done_summary"])
+
+        # Parent (deliverable) claims, submits final deliverable -> Auto-Reviewer passes Parent
+        inbox2 = executors.inbox(self.db, self.dev1, now=self.now())["assignments"]
+        self.assertEqual([j["task_id"] for j in inbox2], [tid_p])
+        aid_p = inbox2[0]["assignment_id"]
+        self.svc.apply(actor=self.dev1, idempotency_key="claim-p", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_p, "action": "claim", "evidence_type": "system"},
+        ])
+        sub_p = self.svc.apply(actor=self.dev1, idempotency_key="sub-p", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid_p, "title": "Final Feature Release",
+             "artifact_ref": "git:repo@p3", "kind": "code", "executor_model": "claude-opus-5-5-high",
+             "evidence_type": "reported_third_party"},
+        ])[0]
+        did_p = sub_p["deliverable_id"]
+        self.svc.apply(actor=self.dev1, idempotency_key="rep-p", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_p, "action": "report",
+             "text": "Release ready", "final": True, "evidence_type": "reported_third_party"},
+        ])
+        rev_p = self.svc.apply(actor=reviewer, idempotency_key="rev-p", operations=[
+            {"op": "executor_receipt", "assignment_id": sub_p["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
+            {"op": "executor_submit_review", "assignment_id": sub_p["review_wake_event_id"],
+             "verdict": "passed", "summary": "Release fully verified", "checks": [{"item": "e2e", "result": "pass"}],
+             "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
+        ])[1]
+
+        # CORE RED LINE: Parent (deliverable) MUST NOT auto-verify or auto-close; owner is notified for 1-click sign-off!
+        self.assertFalse(rev_p["step_verified"])
+        self.assertTrue(rev_p["owner_notified"])
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "READY")
+
+        # Executors (dev1 or reviewer) attempting to self-sign ACCEPTED MUST raise Forbidden!
+        for rogue in (self.dev1, reviewer):
+            with self.assertRaises(Forbidden):
+                self.svc.apply(actor=rogue, idempotency_key=f"rogue-confirm-{rogue.principal_id}", operations=[
+                    {"op": "owner_confirm_and_close", "deliverable_id": did_p,
+                     "evidence_type": "explicit_user", "source_ref": "fake"},
+                ])
+            with self.assertRaises(Forbidden):
+                self.svc.apply(actor=rogue, idempotency_key=f"rogue-upd-{rogue.principal_id}", operations=[
+                    {"op": "update_deliverable", "deliverable_id": did_p, "status": "ACCEPTED",
+                     "expected_version": self.svc.read(actor=self.owner, task_id=tid_p)["task"]["version"],
+                     "evidence_type": "explicit_user", "source_ref": "fake", "reason": "self sign"},
+                ])
+
+        # Owner performs final one-click sign-off -> ACCEPTED + DONE
+        closed = self.svc.apply(actor=self.owner, idempotency_key="owner-sign-p", operations=[
+            {"op": "owner_confirm_and_close", "deliverable_id": did_p, "evidence_type": "explicit_user"},
+        ])[0]
+        self.assertEqual(closed["status"], "ACCEPTED")
+        self.assertTrue(closed["closed"])
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "DONE")
+
+    def test_internal_step_with_high_issue_or_org_mode_does_not_auto_verify(self):
+        reviewer = ActorContext("work", "reviewer", "editor", "executor")
+        # 1. In org mode: internal_step passing review still requires owner notice & does NOT auto-verify
+        res = self.svc.apply(actor=self.owner, idempotency_key="org-step", operations=[
+            {"op": "create_project", "ref": "prj", "title": "OrgProj", "evidence_type": "explicit_user",
+             "source_ref": "owner:test", "reason": "p"},
+            {"op": "create_task", "ref": "s1", "title": "Org internal step", "state": "READY",
+             "step_kind": "internal_step", "project_id": "$prj",
+             "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "s1"},
+            {"op": "assign_responsibility", "task_id": "$s1", "executor_id": "dev1",
+             "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_bounded",
+             "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "a"},
+        ])
+        tid_s1 = res[1]["task_id"]
+        aid_s1 = next(j["assignment_id"] for j in executors.inbox(self.db, self.dev1, now=self.now())["assignments"] if j["task_id"] == tid_s1)
+        self.svc.apply(actor=self.dev1, idempotency_key="claim-org-s1", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_s1, "action": "claim", "evidence_type": "system"},
+        ])
+        sub = self.svc.apply(actor=self.dev1, idempotency_key="sub-org-s1", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid_s1, "title": "Org step",
+             "artifact_ref": "git:x@1", "kind": "code", "evidence_type": "reported_third_party"},
+        ])[0]
+        rev = self.svc.apply(actor=reviewer, idempotency_key="rev-org-s1", operations=[
+            {"op": "executor_receipt", "assignment_id": sub["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
+            {"op": "executor_submit_review", "assignment_id": sub["review_wake_event_id"],
+             "verdict": "passed", "summary": "ok", "issues": [], "evidence_type": "reported_third_party"},
+        ])[1]
+        self.assertFalse(rev["step_verified"])
+        self.assertTrue(rev["owner_notified"])
+
+        # 2. In solo mode, if a high-severity issue is attached -> does NOT auto-verify!
+        set_workspace_policy(self.db, "work", governance_mode="solo")
+        res2 = self.svc.apply(actor=self.owner, idempotency_key="solo-high", operations=[
+            {"op": "create_task", "ref": "s2", "title": "Solo step with high issue", "state": "READY",
+             "step_kind": "internal_step", "project_id": res[0]["project_id"],
+             "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "s2"},
+            {"op": "assign_responsibility", "task_id": "$s2", "executor_id": "dev1",
+             "work_class": executors.REPORT_WORK_CLASS, "autonomy_level": "agent_bounded",
+             "allowed_actions": [], "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "a"},
+        ])
+        tid_s2 = res2[0]["task_id"]
+        aid_s2 = next(j["assignment_id"] for j in executors.inbox(self.db, self.dev1, now=self.now())["assignments"] if j["task_id"] == tid_s2)
+        self.svc.apply(actor=self.dev1, idempotency_key="claim-s2", operations=[
+            {"op": "executor_receipt", "assignment_id": aid_s2, "action": "claim", "evidence_type": "system"},
+        ])
+        sub2 = self.svc.apply(actor=self.dev1, idempotency_key="sub-s2", operations=[
+            {"op": "executor_submit_deliverable", "assignment_id": aid_s2, "title": "High risk step",
+             "artifact_ref": "git:x@2", "kind": "code", "evidence_type": "reported_third_party"},
+        ])[0]
+        rev2 = self.svc.apply(actor=reviewer, idempotency_key="rev-s2", operations=[
+            {"op": "executor_receipt", "assignment_id": sub2["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
+            {"op": "executor_submit_review", "assignment_id": sub2["review_wake_event_id"],
+             "verdict": "passed", "summary": "has high risk",
+             "issues": [{"severity": "high", "title": "Potential race"}],
+             "evidence_type": "reported_third_party"},
+        ])[1]
+        self.assertFalse(rev2["step_verified"])
+        self.assertTrue(rev2["owner_notified"])
 
 
 if __name__ == "__main__":
