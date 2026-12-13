@@ -342,13 +342,51 @@ def poll_peer_inbox(config, db=None, call=http_call):
     return sum(len(v) for v in found.values())
 
 
+def discover_models_catalog(config, agent=None):
+    """Build a compact catalog of locally configured models for heartbeat reporting."""
+    raw = config.get("models_catalog")
+    if isinstance(raw, dict):
+        if agent and isinstance(raw.get(agent), list):
+            return [str(m).strip()[:120] for m in raw[agent] if str(m).strip()][:30]
+        if not agent:
+            return {
+                str(k)[:40]: [str(m).strip()[:120] for m in v if str(m).strip()][:30]
+                for k, v in raw.items()
+                if isinstance(v, list)
+            }
+    elif isinstance(raw, list):
+        return [str(m).strip()[:120] for m in raw if str(m).strip()][:30]
+    wr_agents = ((config.get("wake_runner") or {}).get("agents") or {})
+    acfg = wr_agents.get(agent) or {} if agent else {}
+    models = []
+    for k in ("model", "force_model"):
+        val = str(acfg.get(k) or "").strip()
+        if val and val not in models:
+            models.append(val[:120])
+    if isinstance(acfg.get("models"), list):
+        for m in acfg["models"]:
+            s = str(m).strip()[:120]
+            if s and s not in models:
+                models.append(s)
+    return models[:30]
+
+
 def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
                     active_assignment_id=None, active_task_id=None, run_telemetry=None,
                     renew_lease_seconds=None, ack_control_assignment_id=None, return_responses=False):
-    """Report liveness, wake_runner readiness, busy/idle state, run telemetry, and local git repos to WorkBench."""
+    """Report liveness, wake_runner readiness, busy/idle state, run telemetry, models catalog, and repo bindings."""
     import socket
     hostname = config.get("label") or socket.gethostname()
     repos = discover_repos(config.get("roots") or [])
+    repo_bindings = [
+        {
+            "name": r.get("name", ""),
+            "path_ok": bool(r.get("path_ok", True)),
+            "git_branch": r.get("git_branch", r.get("branch", "")),
+            "dirty": bool(r.get("dirty", False)),
+        }
+        for r in repos
+    ]
     wr = config.get("wake_runner") or {}
     sent = 0
     responses = {}
@@ -380,6 +418,7 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
                         recent_run = dict(last_r)
             except sqlite3.Error:
                 pass
+        models_cat = discover_models_catalog(config, agent=agent)
         payload = {
             "status": st,
             "wake_enabled": wake_on,
@@ -387,8 +426,11 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
             "active_task_id": act_tid,
             "hostname": hostname,
             "repos": repos,
+            "repo_bindings": repo_bindings,
+            "models_catalog": models_cat,
             "capabilities": {
                 "mode": acfg.get("mode", ""),
+                "full_access": bool(acfg.get("full_access", wr.get("full_access", False))) if agent != "reviewer" else False,
                 "timeout_seconds": int(acfg.get("timeout_seconds") or wr.get("timeout_seconds") or 900),
                 **({"recent_run": recent_run} if recent_run else {}),
             },

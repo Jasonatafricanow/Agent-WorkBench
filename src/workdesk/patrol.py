@@ -43,6 +43,10 @@ def _default_llm_judge(run: dict[str, Any]) -> dict[str, str]:
         "focus": tel.get("focus", ""),
         "last_action": tel.get("last_action", ""),
         "recent_steps": tel.get("recent_steps", ""),
+        "context_tokens": tel.get("context_tokens"),
+        "context_percent": tel.get("context_percent"),
+        "queue_timeout_s": tel.get("queue_timeout_s"),
+        "idle_timeout_s": tel.get("idle_timeout_s"),
     }
     payload = {
         "model": model,
@@ -200,6 +204,9 @@ def patrol_workspace(
         elif health == "stalled":
             decision_action = "kill" if phase == "wrap_up" else "wrap_up"
             decision_reason = "stalled: " + ", ".join(signals)
+        elif health == "context_near_limit":
+            decision_action = "continue" if phase == "wrap_up" else "wrap_up"
+            decision_reason = "context_near_limit: " + ", ".join(signals)
         elif _is_suspicious_for_semantic_check(run):
             verdict = judge(run) or {}
             v_action = str(verdict.get("action") or "continue").strip().lower()

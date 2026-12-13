@@ -434,6 +434,153 @@ def compute_time_budget(config, agent_cfg):
     return soft_s, grace_s, total_s
 
 
+def compute_three_stage_timeouts(config, agent_cfg, job=None):
+    """Resolve three-stage timeouts (queue / idle / total + soft/grace) honoring review budgets."""
+    wr = (config or {}).get("wake_runner") or {}
+    acfg = agent_cfg or {}
+    job = job or {}
+    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context"))
+    rc_budget = (job.get("review_context") or {}).get("review_budget") or {}
+
+    if is_review and acfg.get("timeout_seconds") is None and rc_budget.get("total_timeout_s"):
+        eff_acfg = dict(acfg, timeout_seconds=int(rc_budget["total_timeout_s"]))
+    else:
+        eff_acfg = acfg
+    soft_s, grace_s, total_s = compute_time_budget(config, eff_acfg)
+
+    if acfg.get("queue_timeout_seconds") is not None:
+        queue_s = max(0, int(acfg["queue_timeout_seconds"]))
+    elif is_review and rc_budget.get("queue_timeout_s") is not None:
+        queue_s = max(0, int(rc_budget["queue_timeout_s"]))
+    elif wr.get("queue_timeout_seconds") is not None:
+        queue_s = max(0, int(wr["queue_timeout_seconds"]))
+    else:
+        queue_s = 180
+
+    if acfg.get("idle_timeout_seconds") is not None:
+        idle_s = max(0, int(acfg["idle_timeout_seconds"]))
+    elif is_review and rc_budget.get("idle_timeout_s") is not None:
+        idle_s = max(0, int(rc_budget["idle_timeout_s"]))
+    elif wr.get("idle_timeout_seconds") is not None:
+        idle_s = max(0, int(wr["idle_timeout_seconds"]))
+    else:
+        idle_s = 120 if is_review else 900
+
+    return {
+        "queue_timeout_s": queue_s,
+        "idle_timeout_s": idle_s,
+        "soft_timeout_s": soft_s,
+        "grace_seconds": grace_s,
+        "total_timeout_s": total_s,
+    }
+
+
+def _extract_cli_context_usage(cli, started_epoch, *, log_path=None, session_id=None, home=None):
+    """Extract real context token usage from Codex rollout logs or Claude main-turn transcripts."""
+    base_home = Path(home) if home is not None else Path.home()
+    cutoff = started_epoch - 5.0
+
+    def _finish(ctx_tokens, inp_tokens=None, out_tokens=None, ctx_win=None):
+        if ctx_tokens is None or ctx_tokens <= 0:
+            return {}
+        res = {"context_tokens": int(ctx_tokens)}
+        if inp_tokens is not None and inp_tokens >= 0:
+            res["input_tokens"] = int(inp_tokens)
+        if out_tokens is not None and out_tokens >= 0:
+            res["output_tokens"] = int(out_tokens)
+        if ctx_win and ctx_win > 0:
+            res["context_window"] = int(ctx_win)
+            res["context_percent"] = round(min(100.0, (ctx_tokens / float(ctx_win)) * 100.0), 2)
+        return res
+
+    if cli == "codex":
+        candidates = []
+        sess_root = base_home / ".codex" / "sessions"
+        if sess_root.is_dir():
+            for path in sess_root.glob("*/*/*/rollout-*.jsonl"):
+                try:
+                    st = path.stat()
+                    if st.st_mtime >= cutoff:
+                        candidates.append((st.st_mtime, path))
+                except OSError:
+                    continue
+        if log_path and Path(log_path).is_file():
+            candidates.append((started_epoch, Path(log_path)))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, path in candidates[:3]:
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for ln in reversed(lines[-80:]):
+                if "token" not in ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else rec
+                info = payload.get("info") if isinstance(payload.get("info"), dict) else payload
+                last_usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+                if last_usage:
+                    total = last_usage.get("total_tokens")
+                    inp = last_usage.get("input_tokens")
+                    out = last_usage.get("output_tokens")
+                    if total is None and inp is not None:
+                        total = int(inp) + int(last_usage.get("cached_input_tokens") or 0) + int(out or 0)
+                    win = info.get("model_context_window")
+                    if isinstance(total, (int, float)) and total > 0:
+                        return _finish(int(total), inp, out, win)
+        return {}
+
+    if cli == "claude":
+        proj_root = base_home / ".claude" / "projects"
+        candidates = []
+        if proj_root.is_dir():
+            pattern = f"*/{session_id}.jsonl" if session_id else "*/*.jsonl"
+            for path in proj_root.glob(pattern):
+                try:
+                    st = path.stat()
+                    if session_id or st.st_mtime >= cutoff:
+                        candidates.append((st.st_mtime, path))
+                except OSError:
+                    continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, path in candidates[:2]:
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for ln in reversed(lines[-100:]):
+                if "usage" not in ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("isSidechain"):
+                    continue
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                inp = int(usage.get("input_tokens") or 0)
+                cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+                cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                out = int(usage.get("output_tokens") or 0)
+                ctx_tokens = inp + cache_create + cache_read
+                if ctx_tokens > 0:
+                    win = int(usage.get("context_window") or 200000)
+                    return _finish(ctx_tokens, ctx_tokens, out, win)
+        return {}
+
+    return {}
+
+
 def _is_full_access_enabled(config, agent_cfg, *, is_review):
     """Return True only when full_access is explicitly enabled AND the run is NOT a read-only review."""
     if is_review:
@@ -489,6 +636,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             ),
             encoding="utf-8",
         )
+        if agent_cfg.get("protocol") == "acp" or agent_cfg.get("use_acp"):
+            cmd = [exe, "acp", "--settings", str(settings_file)]
+            if full_access and not is_review:
+                cmd += ["--dangerously-skip-permissions"]
+            return cmd, cwd, timeout_s
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
         if full_access and not is_review:
             cmd += ["--dangerously-skip-permissions"]
@@ -799,16 +951,31 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
             except OSError:
                 pass
 
-    if log_size > last_log_size or step_count > last_steps or tr_size > last_tr_size:
+    last_ctx_tokens = int(state.get("context_tokens") or 0)
+    usage = _extract_cli_context_usage(cli, started_epoch, log_path=log_path, session_id=session_id)
+    ctx_tokens = int(usage.get("context_tokens") or last_ctx_tokens)
+
+    if log_size > last_log_size or step_count > last_steps or tr_size > last_tr_size or ctx_tokens > last_ctx_tokens:
         last_progress_mono = now_mono
+
+    has_real_activity = bool(
+        state.get("has_real_activity")
+        or log_size > 0
+        or step_count > 0
+        or tr_size > 0
+        or ctx_tokens > 0
+    )
 
     idle_s = max(0, int(now_mono - last_progress_mono))
     elapsed_s = max(0, int(time.time() - started_epoch))
     new_state = {
         "assignment_id": assignment_id,
+        "cli": cli,
         "log_size": log_size,
         "step_count": step_count,
         "transcript_size": tr_size,
+        "context_tokens": ctx_tokens,
+        "has_real_activity": has_real_activity,
         "last_progress_mono": last_progress_mono,
         "session_id": session_id,
         "transcript_path": transcript_path,
@@ -823,9 +990,11 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state):
         "idle_seconds": idle_s,
         "repeat_count": repeat_count,
         "subproc_active": subproc_active,
+        "has_real_activity": has_real_activity,
         "focus": focus,
         "last_action": last_action,
         "recent_steps": recent_steps,
+        **usage,
     }
     return telemetry, new_state, session_id
 
@@ -845,7 +1014,9 @@ def _run_monitored_process(
     grace_seconds,
     poll_interval_s=30.0,
     loop_repeat_threshold=5,
+    queue_timeout_s=0,
     idle_timeout_s=900,
+    total_timeout_s=None,
     phase="main",
     progress_inspector=None,
 ):
@@ -934,6 +1105,12 @@ def _run_monitored_process(
                     session_id = discovered_sid
                 telemetry["phase"] = phase
                 telemetry["grace_seconds"] = grace_seconds
+                if queue_timeout_s > 0:
+                    telemetry["queue_timeout_s"] = int(queue_timeout_s)
+                if idle_timeout_s > 0:
+                    telemetry["idle_timeout_s"] = int(idle_timeout_s)
+                if total_timeout_s is not None:
+                    telemetry["total_timeout_s"] = int(total_timeout_s)
 
                 # Send busy heartbeat with live telemetry and pull server control directives
                 control = {"action": "continue"}
@@ -989,10 +1166,11 @@ def _run_monitored_process(
                     allow_wrap_up = grace_seconds > 0
                     break
 
-                # Level-1 local watchdog (main phase only)
+                # Level-1 local watchdog (main phase only): three-stage timeout (queue -> idle -> total)
                 if phase == "main":
                     rep_n = int(telemetry.get("repeat_count") or 0)
                     idle_s = int(telemetry.get("idle_seconds") or 0)
+                    has_activity = telemetry.get("has_real_activity", True)
                     eff_idle_limit = idle_timeout_s * 2 if telemetry.get("subproc_active") else idle_timeout_s
                     if loop_repeat_threshold > 0 and rep_n >= loop_repeat_threshold:
                         _terminate_process(proc)
@@ -1000,7 +1178,13 @@ def _run_monitored_process(
                         stop_reason = f"local_loop_detected:repeat={rep_n}"
                         allow_wrap_up = grace_seconds > 0
                         break
-                    if idle_timeout_s > 0 and idle_s >= eff_idle_limit:
+                    if queue_timeout_s > 0 and not has_activity and elapsed >= queue_timeout_s:
+                        _terminate_process(proc)
+                        exit_code = 124
+                        stop_reason = f"local_queue_timeout:{int(elapsed)}s"
+                        allow_wrap_up = grace_seconds > 0
+                        break
+                    if idle_timeout_s > 0 and (has_activity or queue_timeout_s <= 0) and idle_s >= eff_idle_limit:
                         _terminate_process(proc)
                         exit_code = 124
                         stop_reason = f"local_idle_timeout:{idle_s}s"
@@ -1126,7 +1310,12 @@ def execute_assignment(agent, assignment_id, call=http_call):
 
             # Claim the assignment first so no second worker claims it
             # Lease outlives the run's soft budget + wrap-up grace window.
-            soft_s, grace_s, total_s = compute_time_budget(config, agent_cfg)
+            timeouts = compute_three_stage_timeouts(config, agent_cfg, job)
+            soft_s = timeouts["soft_timeout_s"]
+            grace_s = timeouts["grace_seconds"]
+            total_s = timeouts["total_timeout_s"]
+            queue_timeout_s = timeouts["queue_timeout_s"]
+            idle_timeout_s = timeouts["idle_timeout_s"]
             call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id,
                                           "lease_seconds": total_s + grace_s + 300})
             logs_dir = state_dir() / "logs"
@@ -1160,11 +1349,6 @@ def execute_assignment(agent, assignment_id, call=http_call):
             if agent_cfg.get("loop_repeat_threshold") is not None
             else (wr_cfg.get("loop_repeat_threshold") if wr_cfg.get("loop_repeat_threshold") is not None else 5)
         )
-        idle_timeout_s = int(
-            agent_cfg.get("idle_timeout_seconds")
-            if agent_cfg.get("idle_timeout_seconds") is not None
-            else (wr_cfg.get("idle_timeout_seconds") if wr_cfg.get("idle_timeout_seconds") is not None else 900)
-        )
 
         run_res = _run_monitored_process(
             cmd, cwd, env, log_path,
@@ -1173,7 +1357,9 @@ def execute_assignment(agent, assignment_id, call=http_call):
             soft_timeout_s=soft_s, grace_seconds=grace_s,
             poll_interval_s=poll_interval_s,
             loop_repeat_threshold=loop_repeat_threshold,
+            queue_timeout_s=queue_timeout_s,
             idle_timeout_s=idle_timeout_s,
+            total_timeout_s=total_s,
             phase="main",
         )
         exit_code = run_res["exit_code"]

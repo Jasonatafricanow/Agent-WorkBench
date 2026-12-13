@@ -118,7 +118,13 @@ def discover_repos(roots, limit=40):
                 dirty = bool(st.stdout.strip())
         except (OSError, subprocess.SubprocessError):
             pass
-        found.append({"name": repo_path.name[:100], "branch": branch, "dirty": dirty})
+        found.append({
+            "name": repo_path.name[:100],
+            "branch": branch,
+            "git_branch": branch,
+            "dirty": dirty,
+            "path_ok": repo_path.is_dir(),
+        })
 
     for raw_root in roots or ():
         root = Path(raw_root)

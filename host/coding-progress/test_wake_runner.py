@@ -661,6 +661,113 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertFalse(wr["agents"]["reviewer"]["full_access"])
             self.assertNotIn("mode", wr["agents"]["claude"])
 
+    def test_three_stage_timeouts_review_budget_and_queue_timeout_watchdog(self):
+        import sys
+        rev_job = {
+            "origin": "workbench.review",
+            "review_context": {"review_budget": {"queue_timeout_s": 60, "idle_timeout_s": 120, "total_timeout_s": 300}},
+        }
+        tb = wake_runner.compute_three_stage_timeouts({"wake_runner": {"timeout_seconds": 1800}}, {}, rev_job)
+        self.assertEqual(tb["queue_timeout_s"], 60)
+        self.assertEqual(tb["idle_timeout_s"], 120)
+        self.assertEqual(tb["total_timeout_s"], 300)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = {
+                "principals": {"agy": "dev-agy"},
+                "wake_runner": {"enabled": True, "agents": {"agy": {"enabled": True, "exe": sys.executable}}},
+                "roots": [tmp],
+            }
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            # Heartbeat returns continue, no real output produced -> queue_timeout fires immediately at 0.25s
+            res = wake_runner._run_monitored_process(
+                sleep_cmd, tmp, wake_runner.os.environ.copy(), tmp_path / "q.log",
+                agent="agy", assignment_id="w-q1", task_id="t-q1",
+                config=cfg, call=lambda c, a, act, p: {"control": {"action": "continue"}},
+                soft_timeout_s=30, grace_seconds=10, poll_interval_s=0.05,
+                queue_timeout_s=0.25, idle_timeout_s=60, total_timeout_s=40,
+            )
+            self.assertTrue(str(res["stop_reason"]).startswith("local_queue_timeout:"))
+            self.assertTrue(res["allow_wrap_up"])
+
+    def test_extract_cli_context_usage_for_codex_and_claude_and_agy_acp_option(self):
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            now = time.time()
+
+            # Codex rollout with last_token_usage
+            cx_file = home / ".codex/sessions/2026/12/13/rollout-abc.jsonl"
+            cx_file.parent.mkdir(parents=True)
+            cx_file.write_text(
+                json.dumps({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "model_context_window": 200000,
+                            "last_token_usage": {"input_tokens": 120000, "output_tokens": 4000, "total_tokens": 124000},
+                        },
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            cx_usage = wake_runner._extract_cli_context_usage("codex", now - 10, home=home)
+            self.assertEqual(cx_usage["context_tokens"], 124000)
+            self.assertEqual(cx_usage["context_window"], 200000)
+            self.assertEqual(cx_usage["context_percent"], 62.0)
+
+            # Claude main turn usage (must ignore isSidechain=True)
+            cl_file = home / ".claude/projects/C--proj/sess-cl-1.jsonl"
+            cl_file.parent.mkdir(parents=True)
+            cl_rows = [
+                {"type": "assistant", "isSidechain": False, "message": {"usage": {
+                    "input_tokens": 5000, "cache_creation_input_tokens": 15000, "cache_read_input_tokens": 80000, "output_tokens": 500
+                }}},
+                {"type": "assistant", "isSidechain": True, "message": {"usage": {
+                    "input_tokens": 999999, "output_tokens": 100
+                }}},
+            ]
+            cl_file.write_text("\n".join(json.dumps(r) for r in cl_rows) + "\n", encoding="utf-8")
+            cl_usage = wake_runner._extract_cli_context_usage("claude", now - 10, session_id="sess-cl-1", home=home)
+            self.assertEqual(cl_usage["context_tokens"], 100000)
+            self.assertEqual(cl_usage["context_percent"], 50.0)
+
+            # AGY ACP adapter option + heartbeat models_catalog & repo_bindings
+            repo = home / "proj" / "Agent-WorkBench"
+            (repo / ".git").mkdir(parents=True)
+            state = home / "state"
+            state.mkdir()
+            with mock.patch.object(wake_runner, "state_dir", return_value=state):
+                acp_cmd, _, _ = wake_runner.build_command(
+                    "agy", "agy.exe", "ignored", {"roots": [str(home / "proj")], "wake_runner": {"full_access": True}},
+                    {"task_id": "t1"}, {"protocol": "acp"},
+                )
+                self.assertEqual(acp_cmd[1], "acp")
+                self.assertIn("--dangerously-skip-permissions", acp_cmd)
+                # Review ACP still ignores full_access
+                acp_rev, _, _ = wake_runner.build_command(
+                    "reviewer", "agy.exe", "ignored", {"roots": [str(home / "proj")], "wake_runner": {"full_access": True}},
+                    {"origin": "workbench.review", "task_id": "t1"}, {"protocol": "acp", "full_access": True},
+                )
+                self.assertEqual(acp_rev[1], "acp")
+                self.assertNotIn("--dangerously-skip-permissions", acp_rev)
+
+            import bridge
+            hb_payloads = []
+            cfg_hb = {
+                "principals": {"agy": "agy"},
+                "roots": [str(home / "proj")],
+                "models_catalog": {"agy": ["gemini-4-neon-high", "gemini-4-carbon-medium"]},
+                "wake_runner": {"enabled": True, "full_access": True, "agents": {"agy": {"enabled": True, "exe": "agy.exe"}}},
+            }
+            bridge.send_heartbeats(cfg_hb, call=lambda c, a, act, p: hb_payloads.append(p) or {"ok": True})
+            self.assertEqual(hb_payloads[0]["models_catalog"], ["gemini-4-neon-high", "gemini-4-carbon-medium"])
+            self.assertEqual(hb_payloads[0]["repo_bindings"][0]["name"], "Agent-WorkBench")
+            self.assertTrue(hb_payloads[0]["repo_bindings"][0]["path_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

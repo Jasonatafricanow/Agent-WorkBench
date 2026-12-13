@@ -388,6 +388,113 @@ class RunControlAndPatrolTests(unittest.TestCase):
             else:
                 os.environ["WORKBENCH_ALLOWED_ORIGINS"] = old
 
+    def test_context_near_limit_and_queue_timeout_trigger_patrol_wrap_up(self):
+        # 1. Queue timeout (no real activity after queue_timeout_s) triggers Tier-1 stalled -> wrap_up
+        executors.record_heartbeat(
+            self.db, self.agy,
+            {
+                "status": "busy", "wake_enabled": True,
+                "active_assignment_id": self.assignment_id, "active_task_id": self.task_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 210, "step_count": 0, "idle_seconds": 210,
+                    "queue_timeout_s": 180, "has_real_activity": False, "phase": "main",
+                },
+            },
+            now="2026-12-10T10:03:30Z",
+        )
+        res_q = patrol_workspace(self.db, "work", now="2026-12-10T10:03:35Z", auto_intervene=False)
+        self.assertEqual(len(res_q["flagged"]), 1)
+        self.assertEqual(res_q["flagged"][0]["action"], "wrap_up")
+        self.assertIn("queue_timeout", res_q["flagged"][0]["reason"])
+
+        # 2. Context usage >= 95% triggers graceful wrap_up (never kill)
+        executors.record_heartbeat(
+            self.db, self.agy,
+            {
+                "status": "busy", "wake_enabled": True,
+                "active_assignment_id": self.assignment_id, "active_task_id": self.task_id,
+                "run_telemetry": {
+                    "elapsed_seconds": 300, "step_count": 12, "idle_seconds": 15,
+                    "has_real_activity": True, "context_tokens": 192000,
+                    "context_window": 200000, "context_percent": 96.0, "phase": "main",
+                },
+            },
+            now="2026-12-10T10:05:00Z",
+        )
+        res_ctx = patrol_workspace(self.db, "work", now="2026-12-10T10:05:05Z", auto_intervene=True)
+        self.assertEqual(len(res_ctx["intervened"]), 1)
+        self.assertEqual(res_ctx["intervened"][0]["action"], "wrap_up")
+        self.assertEqual(res_ctx["intervened"][0]["health_signal"], "context_near_limit")
+
+    def test_heartbeat_catalog_repo_bindings_and_project_priority_offline_fallback(self):
+        from workdesk.http_api import WorkbenchApp
+        from workdesk.policy import set_workspace_policy
+
+        tok_laptop = "L" * 40
+        tok_nas = "N" * 40
+        executors.register(self.db, "work", "laptop-agy", "Laptop AGY", tok_laptop)
+        executors.register(self.db, "work", "nas-agy", "NAS AGY", tok_nas)
+        laptop = ActorContext("work", "laptop-agy", "editor", "executor")
+        nas = ActorContext("work", "nas-agy", "editor", "executor")
+
+        set_workspace_policy(
+            self.db, "work",
+            governance_mode="solo",
+            review_policy={
+                "project_device_priorities": {
+                    "Agent-WorkBench": ["agy", "laptop-agy", "nas-agy"],
+                    "__reviewer__": ["nas-agy", "laptop-agy"],
+                }
+            },
+        )
+
+        # Primary (agy) is offline (stale heartbeat), laptop-agy is online+idle with repo, nas-agy is online without repo
+        executors.record_heartbeat(
+            self.db, self.agy,
+            {"status": "idle", "wake_enabled": True, "models_catalog": ["gemini-4-neon-high"],
+             "repo_bindings": [{"name": "Agent-WorkBench", "path_ok": True, "git_branch": "main", "dirty": False}]},
+            now="2026-12-10T09:00:00Z",  # > 600s stale -> offline
+        )
+        executors.record_heartbeat(
+            self.db, laptop,
+            {"status": "idle", "wake_enabled": True, "models_catalog": ["claude-opus-5-5-high"],
+             "repo_bindings": [{"name": "Agent-WorkBench", "path_ok": True, "git_branch": "main", "dirty": True}]},
+            now="2026-12-10T10:00:00Z",
+        )
+        executors.record_heartbeat(
+            self.db, nas,
+            {"status": "idle", "wake_enabled": True, "models_catalog": ["gemini-4-carbon-medium"],
+             "repo_bindings": [{"name": "OtherRepo", "path_ok": True, "git_branch": "main", "dirty": False}]},
+            now="2026-12-10T10:00:00Z",
+        )
+
+        # Roster exposes models_catalog and repo_bindings
+        roster_info = {a["principal_id"]: a for a in executors.roster_details(self.db, laptop, now="2026-12-10T10:01:00Z")["agents"]}
+        self.assertEqual(roster_info["laptop-agy"]["models_catalog"], ["claude-opus-5-5-high"])
+        self.assertEqual(roster_info["laptop-agy"]["repo_bindings"][0]["git_branch"], "main")
+        self.assertTrue(roster_info["laptop-agy"]["repo_bindings"][0]["dirty"])
+
+        # Route via HTTP app /v1/executor/route -> primary offline -> falls back to laptop-agy!
+        app = WorkbenchApp(self.db, host_token="H" * 32, clock=lambda: "2026-12-10T10:01:00Z")
+        routed = app.handle("/v1/executor/route", {
+            "workspace_id": "work",
+            "project_title": "Agent-WorkBench",
+            "require_repo": "Agent-WorkBench",
+        })
+        self.assertEqual(routed["executor_id"], "laptop-agy")
+        self.assertTrue(routed["fallback_used"])
+        self.assertEqual(routed["primary_executor_id"], "agy")
+        self.assertEqual(routed["reason"], "online_idle_fallback")
+
+        # Reviewer routing via __reviewer__ picks online nas-agy (excluding producer laptop-agy)
+        rev_route = app.handle("/v1/executor/route", {
+            "workspace_id": "work",
+            "project_title": "__reviewer__",
+            "exclude_principal": "laptop-agy",
+        })
+        self.assertEqual(rev_route["executor_id"], "nas-agy")
+        self.assertFalse(rev_route["fallback_used"])
+
 
 if __name__ == "__main__":
     unittest.main()
