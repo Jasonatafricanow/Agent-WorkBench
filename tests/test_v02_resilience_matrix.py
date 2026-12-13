@@ -40,8 +40,8 @@ class WorkBenchV02ResilienceMatrixTests(unittest.TestCase):
         with write_transaction(self.db) as c:
             c.execute("INSERT INTO principals VALUES('owner','Owner','human',1,?)", (self.now,))
             c.execute("INSERT INTO principals VALUES('owner2','Owner2','human',1,?)", (self.now,))
-            c.execute("INSERT INTO workspaces VALUES('ws1','WS1','owner','Asia/Shanghai',?)", (self.now,))
-            c.execute("INSERT INTO workspaces VALUES('ws2','WS2','owner2','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('ws1','WS1','owner','Asia/Shanghai',?)", (self.now,))
+            c.execute("INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('ws2','WS2','owner2','Asia/Shanghai',?)", (self.now,))
             c.execute("INSERT INTO memberships VALUES('ws1','owner','owner',1)")
             c.execute("INSERT INTO memberships VALUES('ws2','owner2','owner',1)")
         from workdesk.identity import bind_identity

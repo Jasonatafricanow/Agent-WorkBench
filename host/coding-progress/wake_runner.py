@@ -434,6 +434,16 @@ def compute_time_budget(config, agent_cfg):
     return soft_s, grace_s, total_s
 
 
+def _is_full_access_enabled(config, agent_cfg, *, is_review):
+    """Return True only when full_access is explicitly enabled AND the run is NOT a read-only review."""
+    if is_review:
+        return False
+    if "full_access" in (agent_cfg or {}):
+        return bool(agent_cfg.get("full_access"))
+    wr = (config or {}).get("wake_runner") or {}
+    return bool(wr.get("full_access", False))
+
+
 def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     matched_repo = _match_repo_from_job(job, roots) if roots else None
@@ -443,6 +453,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
     )
     cli = _cli_for(agent, agent_cfg)
     is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    full_access = _is_full_access_enabled(config, agent_cfg, is_review=is_review)
+    assert not (is_review and full_access), "review runs must never enable full_access"
     if cli == "agy":
         sd = state_dir()
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
@@ -453,6 +465,12 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             mcp_deny = ["mcp(workbench-dev:*)"] if agent == "reviewer" else []
             allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
             deny = agent_cfg.get("deny") or [*mcp_deny, "read_file(*.dpapi)", "write_file(*.dpapi)"]
+        elif full_access:
+            settings_file = sd / "agy-wake-settings.json"
+            allow = agent_cfg.get("allow") or ["mcp(workbench-dev:*)", "mcp(*)", "command(*)", "read_file(*)", "write_file(*)"]
+            base_deny = ["mcp(workbench-review:*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            custom_deny = list(agent_cfg.get("deny") or [])
+            deny = list(dict.fromkeys([*base_deny, *custom_deny]))
         else:
             settings_file = sd / "agy-wake-settings.json"
             # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
@@ -472,7 +490,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             encoding="utf-8",
         )
         cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
-        mode = agent_cfg.get("mode") if is_review else agent_cfg.get("mode", "accept-edits")
+        if full_access and not is_review:
+            cmd += ["--dangerously-skip-permissions"]
+            mode = agent_cfg.get("mode")
+        else:
+            mode = agent_cfg.get("mode") if is_review else agent_cfg.get("mode", "accept-edits")
         if mode:
             cmd += ["--mode", mode]
         if is_review:
@@ -488,32 +510,48 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
     if cli == "claude":
-        cmode = _normalize_claude_mode(agent_cfg.get("mode"))
-        # Same scope as agy: headless -p cannot ask, so unlisted tools are denied. Edits stay inside cwd + the
-        # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
         if is_review:
+            cmode = _normalize_claude_mode(agent_cfg.get("mode"))
             mcp_tool = "mcp__workbench-review" if agent == "reviewer" else "mcp__workbench-dev"
             allow = agent_cfg.get("allow") or [mcp_tool, "Bash", "Read", "Glob", "Grep"]
             rc = job.get("review_context") or {}
             model = (agent_cfg.get("force_model") or rc.get("recommended_model")
                      or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+            cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+            strict_default = True
+        elif full_access:
+            cmode = "bypassPermissions"
+            model = agent_cfg.get("model")
+            cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode]
+            if agent_cfg.get("allow"):
+                cmd += ["--allowedTools", *agent_cfg["allow"]]
+            strict_default = False
         else:
+            cmode = _normalize_claude_mode(agent_cfg.get("mode"))
+            # Same scope as agy: headless -p cannot ask, so unlisted tools are denied. Edits stay inside cwd + the
+            # authorized roots (--add-dir); commands and the workbench-dev MCP are pre-allowed.
             allow = agent_cfg.get("allow") or ["mcp__workbench-dev", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
             model = agent_cfg.get("model")
-        cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+            cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+            strict_default = True
         session_args, cwd = _claude_session(job.get("task_id"), cwd)
         cmd += session_args
         for r in roots[:4]:
             cmd += ["--add-dir", r]
         if model:
             cmd += ["--model", model]
-        if agent_cfg.get("strict_mcp", True):
+        if agent_cfg.get("strict_mcp", strict_default):
             mcp_cfg = _claude_mcp_config()
             if mcp_cfg:
                 cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
         return _wrap_windows_cmd(cmd), cwd, timeout_s
     if cli == "codex":
-        cmd = [exe, "exec", "-C", cwd, prompt] if is_review else [exe, "exec", "--full-auto", "-C", cwd, prompt]
+        if is_review:
+            cmd = [exe, "exec", "-C", cwd, prompt]
+        elif full_access:
+            cmd = [exe, "exec", "--dangerously-bypass-approvals-and-sandbox", "-C", cwd, prompt]
+        else:
+            cmd = [exe, "exec", "--full-auto", "-C", cwd, prompt]
         return _wrap_windows_cmd(cmd), cwd, timeout_s
     raise ValueError(f"unsupported wake runner agent: {agent}")
 
@@ -546,10 +584,15 @@ def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
 
 
 def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd, grace_seconds, session_id=None):
-    """Build a strictly read-only + workbench-dev MCP command for the short wrap-up grace turn."""
+    """Build a strictly read-only + workbench-dev MCP command for the short wrap-up grace turn.
+
+    Hardcoded invariant (ADR-0006): wrap-up commands ALWAYS ignore `full_access` and stay read-only.
+    """
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     cli = _cli_for(agent, agent_cfg)
     is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    full_access = False  # Hardcoded: wrap-up turns must never elevate permissions
+    assert not full_access
     if cli == "agy":
         settings_file = state_dir() / (f"agy-review-{agent}-wrapup-settings.json" if is_review else "agy-wrapup-settings.json")
         scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
@@ -1295,13 +1338,15 @@ def dispatch_pending(config=None, db=None, call=http_call, *, sync=False):
     return dispatched
 
 
-def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None):
+def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None, full_access=None):
     path = state_dir() / "settings.json"
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
-    wr = cfg.setdefault("wake_runner", {"enabled": False, "timeout_seconds": 900, "agents": {}})
+    wr = cfg.setdefault("wake_runner", {"enabled": False, "timeout_seconds": 900, "full_access": False, "agents": {}})
     wr["enabled"] = bool(enable)
     if timeout_seconds is not None:
         wr["timeout_seconds"] = int(timeout_seconds)
+    if full_access is not None:
+        wr["full_access"] = bool(full_access)
     target_agents = agents or list(principals(cfg).keys())
     for ag in target_agents:
         acfg = wr.setdefault("agents", {}).setdefault(ag, {})
@@ -1309,6 +1354,10 @@ def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None):
         acfg["enabled"] = bool(enable and exe)
         if exe:
             acfg["exe"] = exe
+        if ag == "reviewer":
+            acfg["full_access"] = False
+        elif full_access is not None:
+            acfg["full_access"] = bool(full_access)
         if mode and ag in ("agy", "claude"):
             acfg["mode"] = _normalize_claude_mode(mode) if ag == "claude" else mode
         if model and ag in ("agy", "claude"):
@@ -1322,9 +1371,13 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     en = sub.add_parser("enable")
     en.add_argument("--agents", nargs="*")
-    en.add_argument("--mode", default="accept-edits")
+    en.add_argument("--mode", default=None)
     en.add_argument("--model", default="")
     en.add_argument("--timeout", type=int, default=900)
+    en.add_argument("--full-access", action="store_true", default=False,
+                    help="Enable full local dev access for non-review runs (ADR-0006 solo mode)")
+    en.add_argument("--no-full-access", action="store_true", default=False,
+                    help="Explicitly disable full_access")
     sub.add_parser("disable")
     sub.add_parser("status")
     ro = sub.add_parser("run-once")
@@ -1334,7 +1387,12 @@ def main(argv=None):
     ex.add_argument("assignment_id")
     args = p.parse_args(argv)
     if args.cmd == "enable":
-        res = configure(True, agents=args.agents, mode=args.mode, model=args.model or None, timeout_seconds=args.timeout)
+        fa = True if args.full_access else (False if args.no_full_access else None)
+        eff_mode = args.mode if args.mode is not None else (None if args.full_access else "accept-edits")
+        res = configure(
+            True, agents=args.agents, mode=eff_mode, model=args.model or None,
+            timeout_seconds=args.timeout, full_access=fa,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "disable":
         res = configure(False)

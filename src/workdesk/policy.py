@@ -1,0 +1,392 @@
+"""Workspace governance modes (solo / team / org) and Auto-Reviewer policy (ADR-0006).
+
+Default workspace governance mode is `'org'` so existing deployments and strict multi-role
+governance keep identical behavior unless explicitly switched to `'solo'` or `'team'`.
+
+Core invariant: `require_owner_final_acceptance` is ALWAYS True across every mode — even
+when a deliverable passes Auto-Reviewer, final ACCEPTED / DONE sign-off belongs to the owner.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from .errors import InvalidOperation, NotFound
+from .storage import read_snapshot, write_transaction
+
+GOVERNANCE_MODES = ("solo", "team", "org")
+DEFAULT_GOVERNANCE_MODE = "org"
+
+VALID_DELIVERABLE_KINDS = frozenset({"code", "deploy", "device", "general"})
+VALID_AUTONOMY_LEVELS = frozenset({
+    "human_executes", "agent_prepares", "agent_supervised", "agent_bounded", "agent_exception_only"
+})
+
+
+@dataclass(frozen=True)
+class ReviewBudget:
+    """Hard time and prompt budgets for independent read-only Auto-Reviewer runs."""
+    queue_timeout_s: int = 180
+    idle_timeout_s: int = 120
+    total_timeout_s: int = 300
+    max_summary_chars: int = 1200
+    max_diff_chars: int = 8000
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "queue_timeout_s": self.queue_timeout_s,
+            "idle_timeout_s": self.idle_timeout_s,
+            "total_timeout_s": self.total_timeout_s,
+            "max_summary_chars": self.max_summary_chars,
+            "max_diff_chars": self.max_diff_chars,
+        }
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> "ReviewBudget":
+        if not raw:
+            return cls()
+        if not isinstance(raw, dict):
+            raise InvalidOperation("review_budget must be an object", field="review_budget")
+        base = cls()
+        kwargs: dict[str, int] = {}
+        limits = {
+            "queue_timeout_s": (10, 3600),
+            "idle_timeout_s": (10, 1800),
+            "total_timeout_s": (30, 3600),
+            "max_summary_chars": (200, 16000),
+            "max_diff_chars": (500, 100000),
+        }
+        for key, (lo, hi) in limits.items():
+            if key in raw and raw[key] is not None:
+                val = raw[key]
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise InvalidOperation(f"review_budget.{key} must be an integer", field=f"review_budget.{key}")
+                if not (lo <= val <= hi):
+                    raise InvalidOperation(
+                        f"review_budget.{key} must be between {lo} and {hi}", field=f"review_budget.{key}"
+                    )
+                kwargs[key] = val
+        return replace(base, **kwargs)
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    """Workspace-configurable Auto-Reviewer model routing, rework limits, and budgets."""
+    enabled: bool = True
+    default_model: str = "gemini-4-carbon-medium"
+    fallback_when_same_family: str = "claude-opus-5-5-high"
+    fallback_when_unknown: str = "gemini-4-neon-medium"
+    same_family_marker: str = "carbon"
+    auto_review_kinds: frozenset[str] = field(default_factory=lambda: frozenset({"code", "deploy"}))
+    max_rework_rounds: int = 2
+    quiet_rework: bool = True
+    review_budget: ReviewBudget = field(default_factory=ReviewBudget)
+    project_device_priorities: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "enabled": self.enabled,
+            "default_model": self.default_model,
+            "fallback_when_same_family": self.fallback_when_same_family,
+            "fallback_when_unknown": self.fallback_when_unknown,
+            "same_family_marker": self.same_family_marker,
+            "auto_review_kinds": sorted(self.auto_review_kinds),
+            "max_rework_rounds": self.max_rework_rounds,
+            "quiet_rework": self.quiet_rework,
+            "review_budget": self.review_budget.to_dict(),
+        }
+        if self.project_device_priorities:
+            out["project_device_priorities"] = {
+                k: list(v) for k, v in self.project_device_priorities.items()
+            }
+        return out
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any] | str | None) -> "ReviewPolicy":
+        if raw is None or raw == "" or raw == "{}":
+            return cls()
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise InvalidOperation("review_policy_json must be valid JSON", field="review_policy") from exc
+        else:
+            parsed = raw
+        if not isinstance(parsed, dict):
+            raise InvalidOperation("review_policy must be a JSON object", field="review_policy")
+
+        base = cls()
+        kwargs: dict[str, Any] = {}
+
+        if "enabled" in parsed and parsed["enabled"] is not None:
+            if not isinstance(parsed["enabled"], bool):
+                raise InvalidOperation("review_policy.enabled must be boolean", field="enabled")
+            kwargs["enabled"] = parsed["enabled"]
+
+        for str_key in ("default_model", "fallback_when_same_family", "fallback_when_unknown", "same_family_marker"):
+            if str_key in parsed and parsed[str_key] is not None:
+                val = str(parsed[str_key]).strip()
+                if not val or len(val) > 120:
+                    raise InvalidOperation(f"review_policy.{str_key} must be 1..120 chars", field=str_key)
+                kwargs[str_key] = val
+
+        if "auto_review_kinds" in parsed and parsed["auto_review_kinds"] is not None:
+            raw_kinds = parsed["auto_review_kinds"]
+            if not isinstance(raw_kinds, (list, tuple, set, frozenset)):
+                raise InvalidOperation("auto_review_kinds must be a list of deliverable kinds", field="auto_review_kinds")
+            kinds = frozenset(str(k).strip().lower() for k in raw_kinds if str(k).strip())
+            bad = kinds - VALID_DELIVERABLE_KINDS
+            if bad:
+                raise InvalidOperation(
+                    f"unknown auto_review_kinds: {', '.join(sorted(bad))}", field="auto_review_kinds"
+                )
+            kwargs["auto_review_kinds"] = kinds
+
+        if "max_rework_rounds" in parsed and parsed["max_rework_rounds"] is not None:
+            mr = parsed["max_rework_rounds"]
+            if isinstance(mr, bool) or not isinstance(mr, int) or not (0 <= mr <= 10):
+                raise InvalidOperation("max_rework_rounds must be an integer between 0 and 10", field="max_rework_rounds")
+            kwargs["max_rework_rounds"] = mr
+
+        if "quiet_rework" in parsed and parsed["quiet_rework"] is not None:
+            if not isinstance(parsed["quiet_rework"], bool):
+                raise InvalidOperation("quiet_rework must be boolean", field="quiet_rework")
+            kwargs["quiet_rework"] = parsed["quiet_rework"]
+
+        if "review_budget" in parsed and parsed["review_budget"] is not None:
+            kwargs["review_budget"] = ReviewBudget.from_raw(parsed["review_budget"])
+
+        if "project_device_priorities" in parsed and parsed["project_device_priorities"] is not None:
+            raw_prio = parsed["project_device_priorities"]
+            if not isinstance(raw_prio, dict):
+                raise InvalidOperation("project_device_priorities must be an object", field="project_device_priorities")
+            prio: dict[str, tuple[str, ...]] = {}
+            for proj, devs in raw_prio.items():
+                pkey = str(proj).strip()[:120]
+                if not pkey:
+                    continue
+                if not isinstance(devs, (list, tuple)):
+                    raise InvalidOperation(
+                        f"project_device_priorities[{pkey!r}] must be a list of executor/device ids",
+                        field="project_device_priorities",
+                    )
+                clean = tuple(dict.fromkeys(str(d).strip()[:120] for d in devs if str(d).strip()))
+                if clean:
+                    prio[pkey] = clean
+            kwargs["project_device_priorities"] = prio
+
+        return replace(base, **kwargs)
+
+
+@dataclass(frozen=True)
+class WorkspacePolicy:
+    """Read-only resolved governance policy for one workspace."""
+    workspace_id: str
+    governance_mode: str
+    allow_full_access_cli: bool
+    default_strict_mcp: bool
+    default_autonomy_level: str
+    high_risk_approval_only: bool
+    telegram_one_click_confirm: bool
+    require_owner_final_acceptance: bool = True
+    review_policy: ReviewPolicy = field(default_factory=ReviewPolicy)
+
+    def __post_init__(self) -> None:
+        if self.governance_mode not in GOVERNANCE_MODES:
+            raise InvalidOperation(
+                f"governance_mode must be one of {', '.join(GOVERNANCE_MODES)}", field="governance_mode"
+            )
+        if not self.require_owner_final_acceptance:
+            raise InvalidOperation(
+                "require_owner_final_acceptance cannot be disabled (ADR-0006 invariant)",
+                field="require_owner_final_acceptance",
+            )
+        if self.default_autonomy_level not in VALID_AUTONOMY_LEVELS:
+            raise InvalidOperation(
+                f"invalid default_autonomy_level: {self.default_autonomy_level!r}", field="default_autonomy_level"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "governance_mode": self.governance_mode,
+            "allow_full_access_cli": self.allow_full_access_cli,
+            "default_strict_mcp": self.default_strict_mcp,
+            "default_autonomy_level": self.default_autonomy_level,
+            "high_risk_approval_only": self.high_risk_approval_only,
+            "telegram_one_click_confirm": self.telegram_one_click_confirm,
+            "require_owner_final_acceptance": self.require_owner_final_acceptance,
+            "review_policy": self.review_policy.to_dict(),
+        }
+
+
+_MODE_PRESETS: dict[str, dict[str, Any]] = {
+    "solo": {
+        "allow_full_access_cli": True,
+        "default_strict_mcp": False,
+        "default_autonomy_level": "agent_bounded",
+        "high_risk_approval_only": True,
+        "telegram_one_click_confirm": True,
+    },
+    "team": {
+        "allow_full_access_cli": True,
+        "default_strict_mcp": True,
+        "default_autonomy_level": "agent_bounded",
+        "high_risk_approval_only": False,
+        "telegram_one_click_confirm": True,
+    },
+    "org": {
+        "allow_full_access_cli": False,
+        "default_strict_mcp": True,
+        "default_autonomy_level": "agent_supervised",
+        "high_risk_approval_only": False,
+        "telegram_one_click_confirm": False,
+    },
+}
+
+_OVERRIDABLE_FIELDS = frozenset({
+    "allow_full_access_cli",
+    "default_strict_mcp",
+    "default_autonomy_level",
+    "high_risk_approval_only",
+    "telegram_one_click_confirm",
+})
+
+
+def normalize_governance_mode(raw: str | None) -> str:
+    mode = (raw or DEFAULT_GOVERNANCE_MODE).strip().lower()
+    if mode not in GOVERNANCE_MODES:
+        raise InvalidOperation(
+            f"governance_mode must be one of {', '.join(GOVERNANCE_MODES)}", field="governance_mode"
+        )
+    return mode
+
+
+def policy_for_mode(
+    mode: str,
+    *,
+    workspace_id: str = "",
+    review_policy: dict[str, Any] | str | ReviewPolicy | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> WorkspacePolicy:
+    """Resolve a WorkspacePolicy from a mode preset (`solo`/`team`/`org`) plus optional field overrides."""
+    norm = normalize_governance_mode(mode)
+    params = dict(_MODE_PRESETS[norm])
+    rp = review_policy if isinstance(review_policy, ReviewPolicy) else ReviewPolicy.from_raw(review_policy)
+
+    # Allow single-field policy overrides inside `overrides` or top-level `policy_overrides` in review_policy_json
+    extra: dict[str, Any] = {}
+    if isinstance(review_policy, str) and review_policy.strip():
+        try:
+            raw_obj = json.loads(review_policy)
+        except ValueError:
+            raw_obj = {}
+        if isinstance(raw_obj, dict) and isinstance(raw_obj.get("policy_overrides"), dict):
+            extra.update(raw_obj["policy_overrides"])
+    elif isinstance(review_policy, dict) and isinstance(review_policy.get("policy_overrides"), dict):
+        extra.update(review_policy["policy_overrides"])
+    if overrides:
+        extra.update(overrides)
+
+    if extra.get("require_owner_final_acceptance") is False:
+        raise InvalidOperation(
+            "require_owner_final_acceptance cannot be disabled (ADR-0006 invariant)",
+            field="require_owner_final_acceptance",
+        )
+    for k, v in extra.items():
+        if k in _OVERRIDABLE_FIELDS and v is not None:
+            params[k] = v
+
+    return WorkspacePolicy(
+        workspace_id=workspace_id,
+        governance_mode=norm,
+        require_owner_final_acceptance=True,
+        review_policy=rp,
+        **params,
+    )
+
+
+def load_workspace_policy(conn, workspace_id: str) -> WorkspacePolicy:
+    """Load `WorkspacePolicy` using an open SQLite connection (tolerates pre-v20 schemas safely)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(workspaces)").fetchall()}
+    has_mode = "governance_mode" in cols
+    has_rp = "review_policy_json" in cols
+    sel = ["id"]
+    if has_mode:
+        sel.append("governance_mode")
+    if has_rp:
+        sel.append("review_policy_json")
+    row = conn.execute(f"SELECT {', '.join(sel)} FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
+    if row is None:
+        return policy_for_mode(DEFAULT_GOVERNANCE_MODE, workspace_id=workspace_id)
+    mode = row["governance_mode"] if has_mode else DEFAULT_GOVERNANCE_MODE
+    rp_raw = row["review_policy_json"] if has_rp else "{}"
+    return policy_for_mode(mode, workspace_id=workspace_id, review_policy=rp_raw)
+
+
+def get_workspace_policy(database: str | Path, workspace_id: str) -> WorkspacePolicy:
+    with read_snapshot(database) as conn:
+        return load_workspace_policy(conn, workspace_id)
+
+
+def set_workspace_policy(
+    database: str | Path,
+    workspace_id: str,
+    *,
+    governance_mode: str | None = None,
+    review_policy: dict[str, Any] | str | None = None,
+    merge_review_policy: bool = True,
+) -> WorkspacePolicy:
+    """Validate and persist workspace governance mode and/or review_policy_json."""
+    with write_transaction(database) as conn:
+        row = conn.execute(
+            "SELECT governance_mode, review_policy_json FROM workspaces WHERE id=?",
+            (workspace_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFound("workspace not found")
+        new_mode = normalize_governance_mode(governance_mode) if governance_mode is not None else row["governance_mode"]
+        if review_policy is None:
+            new_rp_json = row["review_policy_json"] or "{}"
+        else:
+            if isinstance(review_policy, str):
+                try:
+                    incoming = json.loads(review_policy)
+                except ValueError as exc:
+                    raise InvalidOperation("review_policy must be valid JSON", field="review_policy") from exc
+            else:
+                incoming = review_policy
+            if not isinstance(incoming, dict):
+                raise InvalidOperation("review_policy must be a JSON object", field="review_policy")
+            if merge_review_policy:
+                try:
+                    existing = json.loads(row["review_policy_json"] or "{}")
+                except ValueError:
+                    existing = {}
+                merged = dict(existing) if isinstance(existing, dict) else {}
+                for k, v in incoming.items():
+                    if k == "review_budget" and isinstance(v, dict) and isinstance(merged.get("review_budget"), dict):
+                        merged["review_budget"] = {**merged["review_budget"], **v}
+                    elif (
+                        k == "project_device_priorities"
+                        and isinstance(v, dict)
+                        and isinstance(merged.get("project_device_priorities"), dict)
+                    ):
+                        merged["project_device_priorities"] = {**merged["project_device_priorities"], **v}
+                    else:
+                        merged[k] = v
+                candidate = merged
+            else:
+                candidate = incoming
+            # Validate full policy before writing
+            policy_for_mode(new_mode, workspace_id=workspace_id, review_policy=candidate)
+            new_rp_json = json.dumps(candidate, ensure_ascii=False, sort_keys=True)
+
+        resolved = policy_for_mode(new_mode, workspace_id=workspace_id, review_policy=new_rp_json)
+        conn.execute(
+            "UPDATE workspaces SET governance_mode=?, review_policy_json=? WHERE id=?",
+            (resolved.governance_mode, new_rp_json, workspace_id),
+        )
+        return resolved

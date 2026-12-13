@@ -10,9 +10,16 @@ from .executors import roster
 from .imports import import_rows, rows_from_csv
 from .owner_ui import _hidden, _post
 from .panel_base import url_for
+from .policy import GOVERNANCE_MODES, load_workspace_policy, set_workspace_policy
 from .profiles import LEVELS, DelegationProfileAdmin
 from .promotion import collect_evidence
 from .storage import connect
+
+GOVERNANCE_MODE_LABELS = {
+    "solo": "Solo · 单人多设备（放开本机开发 + Auto-Reviewer + 老板一键签收）",
+    "team": "Team · 小团队（按设备放开 + 默认 L3 + Auto-Reviewer）",
+    "org": "Org · 多人强治理（工具白名单 + 默认 L2 + 严格分权）",
+}
 
 LEVEL_LABELS = {
     "human_executes": "L0 · 人类亲自执行 (human_executes)",
@@ -117,11 +124,35 @@ def run_publish_profile_form(app, form: dict) -> str:
     return f"已发布委托策略 {res['work_class']} v{res['version']}{extra}"
 
 
+def run_governance_mode_form(app, form: dict) -> str:
+    mode = (form.get("governance_mode") or "").strip().lower()
+    rp_update: dict = {}
+    default_model = (form.get("default_model") or "").strip()
+    if default_model:
+        rp_update["default_model"] = default_model
+    max_rework_raw = (form.get("max_rework_rounds") or "").strip()
+    if max_rework_raw:
+        if not max_rework_raw.isdigit():
+            raise InvalidOperation("自动返工上限必须是 0~10 的整数", field="max_rework_rounds")
+        rp_update["max_rework_rounds"] = int(max_rework_raw)
+    kinds_raw = (form.get("auto_review_kinds") or "").strip()
+    if "auto_review_kinds" in form:
+        rp_update["auto_review_kinds"] = parse_csv_list(kinds_raw)
+    pol = set_workspace_policy(
+        app.db,
+        app.owner_actor.workspace_id,
+        governance_mode=mode or None,
+        review_policy=rp_update or None,
+    )
+    return f"已更新治理模式为 {pol.governance_mode}（Auto-Reviewer：{pol.review_policy.default_model}，返工上限 {pol.review_policy.max_rework_rounds} 次）"
+
+
 def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
     tz, names = _ctx(owner, database)
     default_period = _today(now, tz).strftime("%Y-%m")
     ws = owner.workspace_id
     with closing(connect(database)) as conn:
+        ws_policy = load_workspace_policy(conn, ws)
         batches = [dict(r) for r in conn.execute(
             """SELECT id, source_name, period, summary_json, created_at
                FROM import_batches WHERE workspace_id=? ORDER BY created_at DESC LIMIT 15""",
@@ -248,8 +279,31 @@ def render(database: str, owner, now: str, csrf: str, notice: str = "") -> str:
         if evidence_rows else "<p class=empty>暂无已提交交付物的晋级统计样本</p>"
     )
 
+    mode_opts = "".join(
+        f"<option value='{m}'{' selected' if ws_policy.governance_mode == m else ''}>{e(GOVERNANCE_MODE_LABELS[m])}</option>"
+        for m in GOVERNANCE_MODES
+    )
+    rp = ws_policy.review_policy
+    mode_inner = (
+        "<div style='display:flex;gap:8px;flex-wrap:wrap;width:100%'>"
+        f"<select name=governance_mode aria-label='治理模式' style='min-width:280px'>{mode_opts}</select>"
+        f"<input type=text name=default_model value='{e(rp.default_model)}' placeholder='审单模型（默认 gemini-4-carbon-medium）' style='min-width:220px'>"
+        f"<input type=number name=max_rework_rounds min=0 max=10 value='{rp.max_rework_rounds}' style='width:120px' aria-label='返工上限'>"
+        f"<input type=text name=auto_review_kinds value='{e(','.join(sorted(rp.auto_review_kinds)))}' placeholder='自动审单类型（如 code,deploy）' style='min-width:160px'>"
+        "<button class=primary>保存治理模式与审核策略</button>"
+        "</div>"
+        f"<div class=meta style='margin-top:4px'>当前生效：mode=<b>{e(ws_policy.governance_mode)}</b> · "
+        f"CLI 放开={'允许' if ws_policy.allow_full_access_cli else '受限'} · "
+        f"默认自主级={e(ws_policy.default_autonomy_level)} · "
+        f"老板最终签收=<b>强制保留（永不跳过）</b></div>"
+    )
+    mode_card = (
+        f"<section class=owner style='margin-bottom:14px'><h2>⚙️ 工作区治理模式与 Auto-Reviewer 策略（ADR-0006）</h2>"
+        f"{_post(csrf, '/governance', mode_inner, action='set_governance_mode')}</section>"
+    )
+
     body = (
-        f"{notice}{import_card}{prof_form_card}"
+        f"{notice}{mode_card}{import_card}{prof_form_card}"
         f"<div class=grid>"
         f"<section><h2>生效中的委托策略（{len(profiles)}）</h2>{prof_table}</section>"
         f"<section><h2>Agent 实绩与晋级证据</h2>{ev_table}</section>"

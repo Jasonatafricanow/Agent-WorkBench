@@ -553,6 +553,114 @@ class WakeRunnerTests(unittest.TestCase):
                         assignment_id="wake-1", title="v2", artifact_ref="git:x", deliverable_id="dlv-1")
                     self.assertNotIn("kind", sent[-1][2])
 
+    def test_full_access_unlocks_dev_clis_but_is_hard_ignored_for_review_and_wrapup(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / "state"
+            state.mkdir()
+            repo = tmp_path / "proj"
+            repo.mkdir()
+            (state / "agent_mcp.py").write_text("# stub", encoding="utf-8")
+            cfg_fa = {"roots": [str(repo)], "wake_runner": {"enabled": True, "full_access": True}}
+            dev_job = {"assignment_id": "wake-dev-1", "task_id": "t-dev"}
+            rev_job = {
+                "assignment_id": "wake-rev-2", "task_id": "t-dev", "origin": "workbench.review",
+                "review_context": {
+                    "deliverable_id": "dlv-9", "deliverable_title": "PR9", "deliverable_revision": 1,
+                    "deliverable_kind": "code", "artifact_ref": "git:repo@999",
+                    "submitter_id": "claude", "executor_model": "claude-opus-5-5-high",
+                    "recommended_model": "gemini-4-carbon-medium",
+                },
+            }
+
+            with mock.patch.object(wake_runner, "state_dir", return_value=state):
+                # 1. Claude full_access: bypassPermissions, no --allowedTools, strict_mcp defaults to False
+                cl_cmd, _, _ = wake_runner.build_command("claude", "/usr/bin/claude", "hi", cfg_fa, dev_job, {})
+                self.assertIn("--permission-mode", cl_cmd)
+                self.assertEqual(cl_cmd[cl_cmd.index("--permission-mode") + 1], "bypassPermissions")
+                self.assertNotIn("--allowedTools", cl_cmd)
+                self.assertNotIn("--strict-mcp-config", cl_cmd)
+
+                # Explicit allow + strict_mcp still honored even under full_access
+                cl_explicit, _, _ = wake_runner.build_command(
+                    "claude", "/usr/bin/claude", "hi", cfg_fa, dev_job, {"allow": ["Bash"], "strict_mcp": True}
+                )
+                self.assertIn("--allowedTools", cl_explicit)
+                self.assertIn("--strict-mcp-config", cl_explicit)
+
+                # 2. Codex full_access: dangerously-bypass-approvals-and-sandbox
+                cx_cmd, _, _ = wake_runner.build_command("codex", "/usr/bin/codex", "hi", cfg_fa, dev_job, {})
+                self.assertIn("--dangerously-bypass-approvals-and-sandbox", cx_cmd)
+                self.assertNotIn("--full-auto", cx_cmd)
+
+                # 3. AGY full_access: --dangerously-skip-permissions while STILL denying review MCP and *.dpapi
+                agy_cmd, _, _ = wake_runner.build_command("agy", "agy.exe", "hi", cfg_fa, dev_job, {})
+                self.assertIn("--dangerously-skip-permissions", agy_cmd)
+                sdata = json.loads((state / "agy-wake-settings.json").read_text(encoding="utf-8"))
+                self.assertIn("mcp(workbench-review:*)", sdata["permissions"]["deny"])
+                self.assertIn("read_file(*.dpapi)", sdata["permissions"]["deny"])
+                self.assertIn("write_file(*.dpapi)", sdata["permissions"]["deny"])
+
+                # 4. HARD GUARD: is_review=True MUST ignore full_access for ALL CLIs (even agent_cfg full_access=True)
+                fa_agent = {"full_access": True}
+                r_agy, _, _ = wake_runner.build_command("reviewer", "agy.exe", "rev", cfg_fa, rev_job, {**fa_agent, "cli": "agy"})
+                self.assertNotIn("--dangerously-skip-permissions", r_agy)
+                r_sdata = json.loads((state / "agy-review-reviewer-settings.json").read_text(encoding="utf-8"))
+                self.assertFalse(any(a.startswith("write_file(") for a in r_sdata["permissions"]["allow"]))
+
+                r_cl, _, _ = wake_runner.build_command("claude", "/usr/bin/claude", "rev", cfg_fa, rev_job, fa_agent)
+                self.assertNotIn("bypassPermissions", r_cl)
+                self.assertIn("--allowedTools", r_cl)
+                self.assertNotIn("Edit", r_cl)
+                self.assertNotIn("Write", r_cl)
+                self.assertIn("--strict-mcp-config", r_cl)
+
+                r_cx, _, _ = wake_runner.build_command("codex", "/usr/bin/codex", "rev", cfg_fa, rev_job, fa_agent)
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", r_cx)
+                self.assertNotIn("--full-auto", r_cx)
+
+                # 5. HARD GUARD: build_wrapup_command MUST ignore full_access for ALL CLIs
+                w_agy, _ = wake_runner.build_wrapup_command("agy", "agy.exe", "wrap", cfg_fa, dev_job, fa_agent, str(repo), 120)
+                self.assertNotIn("--dangerously-skip-permissions", w_agy)
+                w_sdata = json.loads((state / "agy-wrapup-settings.json").read_text(encoding="utf-8"))
+                self.assertFalse(any(a.startswith("write_file(") or a.startswith("command(") for a in w_sdata["permissions"]["allow"]))
+
+                w_cl, _ = wake_runner.build_wrapup_command("claude", "/usr/bin/claude", "wrap", cfg_fa, dev_job, fa_agent, str(repo), 120)
+                self.assertNotIn("bypassPermissions", w_cl)
+                self.assertIn("--allowedTools", w_cl)
+                self.assertNotIn("Edit", w_cl)
+                self.assertNotIn("Write", w_cl)
+
+                w_cx, _ = wake_runner.build_wrapup_command("codex", "/usr/bin/codex", "wrap", cfg_fa, dev_job, fa_agent, str(repo), 120)
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", w_cx)
+                self.assertNotIn("--full-auto", w_cx)
+
+    def test_configure_and_cli_enable_full_access_keeps_reviewer_restricted(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            fake_exe = state / "fake.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            settings_path = state / "settings.json"
+            settings_path.write_text(json.dumps({
+                "principals": {"claude": "claude", "codex": "codex", "agy": "agy", "reviewer": "reviewer"},
+                "roots": [tmp],
+            }), encoding="utf-8")
+            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
+                 mock.patch.object(wake_runner, "detect_executable", return_value=str(fake_exe)):
+                rc = wake_runner.main(["enable", "--full-access"])
+            self.assertEqual(rc, 0)
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            wr = saved["wake_runner"]
+            self.assertTrue(wr["enabled"])
+            self.assertTrue(wr["full_access"])
+            self.assertTrue(wr["agents"]["claude"]["full_access"])
+            self.assertTrue(wr["agents"]["codex"]["full_access"])
+            self.assertTrue(wr["agents"]["agy"]["full_access"])
+            self.assertFalse(wr["agents"]["reviewer"]["full_access"])
+            self.assertNotIn("mode", wr["agents"]["claude"])
+
 
 if __name__ == "__main__":
     unittest.main()

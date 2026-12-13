@@ -549,6 +549,9 @@ class WorkbenchApp:
         if action == "publish_profile":
             from .governance_ui import run_publish_profile_form
             return run_publish_profile_form(self, form)
+        if action == "set_governance_mode":
+            from .governance_ui import run_governance_mode_form
+            return run_governance_mode_form(self, form)
         if action == "run_promotion_review":
             from .promotion import review_delegations
             res = review_delegations(self.db, now=self.clock())

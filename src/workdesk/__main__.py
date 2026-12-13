@@ -26,10 +26,16 @@ def main(argv=None) -> int:
     b.add_argument("--workspace", required=True)
     b.add_argument("--title", required=True)
     b.add_argument("--timezone", default="Asia/Shanghai")
+    b.add_argument("--mode", choices=["solo", "team", "org"], default="org",
+                   help="workspace governance mode (solo, team, or org)")
     b.add_argument("--owner", required=True)
     b.add_argument("--owner-name", required=True)
     b.add_argument("--agent", required=True)
     b.add_argument("--agent-name", required=True)
+    sm = sub.add_parser("set-mode", help="switch workspace governance mode and/or review policy")
+    sm.add_argument("--workspace", required=True)
+    sm.add_argument("--mode", choices=["solo", "team", "org"], default=None)
+    sm.add_argument("--review-policy-json", default=None, help="JSON object overriding review_policy fields")
     mem = sub.add_parser("add-member")
     mem.add_argument("--workspace", required=True)
     mem.add_argument("--principal", required=True)
@@ -93,8 +99,11 @@ def main(argv=None) -> int:
                       (a.owner, a.owner_name, "human", now))
             c.execute("INSERT OR IGNORE INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
                       (a.agent, a.agent_name, "agent", now))
-            c.execute("INSERT OR IGNORE INTO workspaces(id,title,owner_id,timezone,created_at) VALUES(?,?,?,?,?)",
-                      (a.workspace, a.title, a.owner, a.timezone, now))
+            c.execute(
+                "INSERT OR IGNORE INTO workspaces(id,title,owner_id,timezone,created_at,governance_mode) VALUES(?,?,?,?,?,?)",
+                (a.workspace, a.title, a.owner, a.timezone, now, a.mode),
+            )
+            c.execute("UPDATE workspaces SET governance_mode=? WHERE id=?", (a.mode, a.workspace))
             c.executemany("INSERT OR IGNORE INTO memberships(workspace_id,principal_id,role) VALUES(?,?,?)",
                           [(a.workspace, a.owner, "owner"), (a.workspace, a.agent, "editor")])
             # Owner and the work Agent may use the workspace's work memory; nobody else by default.
@@ -104,6 +113,13 @@ def main(argv=None) -> int:
                                    capability,granted_by_principal_id,grant_source_ref,created_at) VALUES(?,?,?,?,?,?,?)""",
                               (a.workspace, who, f"workbench:{a.workspace}", cap, a.owner, "bootstrap", now))
         print("ok")
+    elif a.cmd == "set-mode":
+        from .policy import set_workspace_policy
+        migrate(a.db)
+        pol = set_workspace_policy(
+            a.db, a.workspace, governance_mode=a.mode, review_policy=a.review_policy_json
+        )
+        print(json.dumps(pol.to_dict(), ensure_ascii=False, indent=2))
     elif a.cmd == "add-member":
         with write_transaction(a.db) as c:
             c.execute("INSERT OR IGNORE INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
