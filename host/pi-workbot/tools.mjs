@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { wb } from './workbench-client.mjs';
 import { getTurn } from './turn-context.mjs';
 import { RETRY_FILE, retryMemoryWrites } from './memory-retry.mjs';
+import { createErrandClient } from './errand-client.mjs';
 
 const require = createRequire((process.env.PI_RUNTIME || '/opt/pi-runtime') + '/package.json');
 const { Type } = require('typebox');
@@ -18,6 +19,7 @@ export { RETRY_FILE, retryMemoryWrites };
 const out = value => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }], details: {} });
 
 export function createWorkbenchTools(sessionManager) {
+  const errandClient = createErrandClient();
   const turn = () => {
     const current = getTurn(sessionManager.getSessionId());
     if (!current?.identity) throw Error('no verified identity for this run');
@@ -148,5 +150,35 @@ export function createWorkbenchTools(sessionManager) {
       execute: async (_id, { assignment_id, action, reason }) => call('/v1/executor/control', {
         assignment_id, action, reason: reason || '',
       }) },
+    // 复用共享差事专员（三层隔离底座）：仅在配置 WORKBOT_ERRAND_URL + WORKBOT_ERRAND_TOKEN 时启用
+    ...(errandClient.ready ? [{
+      name: 'workbot_errand', label: '共享差事专员',
+      description: '调用隔离的后台差事专员执行网页操作、查动态页面、填表等事务（本租户保险柜/浏览器 Profile/通知路由全隔离）。action：start(task,context?,model?) 派单；status(since?) 查进度与增量事件；reply(text) 转达用户回复；cancel 取消。',
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('start'), Type.Literal('status'), Type.Literal('reply'), Type.Literal('cancel')]),
+        task: Type.Optional(Type.String({ maxLength: 2000 })),
+        context: Type.Optional(Type.String({ maxLength: 4000 })),
+        model: Type.Optional(Type.String({ maxLength: 120 })),
+        text: Type.Optional(Type.String({ maxLength: 2000 })),
+        since: Type.Optional(Type.Integer({ minimum: 0 })),
+      }),
+      execute: async (_id, p) => {
+        try {
+          if (p.action === 'start') {
+            if (!p.task) return { ...out({ error: 'MISSING_TASK', message: 'start 需要 task' }), isError: true };
+            return out(await errandClient.start({ task: p.task, context: p.context || '', model: p.model }));
+          }
+          if (p.action === 'status') return out(await errandClient.status({ since: p.since || 0 }));
+          if (p.action === 'reply') {
+            if (!p.text) return { ...out({ error: 'MISSING_TEXT', message: 'reply 需要 text' }), isError: true };
+            return out(await errandClient.reply({ text: p.text }));
+          }
+          if (p.action === 'cancel') return out(await errandClient.cancel());
+          return { ...out({ error: 'UNKNOWN_ACTION', message: `未知动作：${p.action}` }), isError: true };
+        } catch (error) {
+          return { ...out({ error: error.code || 'ERRAND_ERROR', message: String(error.message || error).slice(0, 300) }), isError: true };
+        }
+      },
+    }] : []),
   ];
 }
