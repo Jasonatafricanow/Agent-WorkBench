@@ -431,7 +431,8 @@ def build_prompt(agent, job, config):
         "   - 汇报以交单为界：本轮只在结单、或交出去/挂起之前（ask_human、request_approval、handoff_task、delegate_task）调用一次 `report_progress`，不要每个小步骤都汇报。"
         "交单前务必先替主人梳理总结一遍（严禁贴原始长日志、英文报错堆栈或退出码）：done=先用 1-3 句中文大白话给出最终结论与已验证结果；"
         "summary=按编号简明梳理每一步在干嘛（如「1) 定位原因… 2) 修改方案… 3) 实测验证…」，控制在 300 字内）；"
-        "why=一句话说明为什么做；difficulties=遇到的关键问题；blocker=卡在哪；next_step=下一步建议；严禁往设备聚合卡交单；",
+        "why=一句话说明为什么做；difficulties=遇到的关键问题；blocker=卡在哪；next_step=下一步建议；严禁往设备聚合卡交单；"
+        "若主人就方案取舍、方向边界或暂缓条件做了重要决策，务必在摘要中以「【主人决策】…」显式落盘到任务状态，避免后续遗忘；",
         f"   - 若任务全部完成并验证通过：调用 `report_progress(checkpoint_id='...', summary='...', why='...', done='...', difficulties='...', assignment_id='{job.get('assignment_id')}', final=True)` 结单；",
         f"   - 若需要主人确认/补充信息：调用 `ask_human(assignment_id='{job.get('assignment_id')}', question='一句话说清要拍板的事', details='用精简编号列出选项与推荐方案，不超过 6 行，禁止粘贴大段原始表格或长日志')` 挂起等待（人类答复后会自动再次唤醒你）；",
         f"   - 若需要主人显式审批高风险操作：调用 `request_approval(assignment_id='{job.get('assignment_id')}', summary='...', tool_name='...')` 挂起等待审批；",
