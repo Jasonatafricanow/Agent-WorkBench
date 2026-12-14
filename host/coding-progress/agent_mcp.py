@@ -48,7 +48,26 @@ def server(agent):
             "You only ever act as yourself: never write WorkBench data as the owner and never read or write the WorkBench database or its "
             "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
-            "Closing a task needs its deliverables accepted by the owner; you cannot waive that."))
+            "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
+            "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
+            "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes."))
+
+    _RAW_DUMP_PATTERNS = (
+        "traceback (most recent call last)",
+        "exit=4294967295",
+        "jetski: no output produced",
+        "【自动唤醒 run 结束】",
+        "waiting for authentication (timeout",
+    )
+    _STANDING_HANDIN_PATTERNS = ("【交单】", "正式交单", "交单完成")
+
+    def _validate_handin_text(text: str, *, field_name: str, require_min_len: int = 0) -> None:
+        cleaned = (text or "").strip()
+        if require_min_len and len("".join(cleaned.split())) < require_min_len:
+            raise ValueError(f"{field_name} 太简略（至少 {require_min_len} 字），请用简洁中文大白话说明做了什么与验证结果。")
+        lowered = cleaned.lower()
+        if any(pat in lowered for pat in _RAW_DUMP_PATTERNS):
+            raise ValueError(f"{field_name} 严禁直接粘贴原始机器报错/堆栈/退出码，请先翻译为中文大白话说明原因与下一步。")
 
     def native_session(value):
         key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
@@ -157,11 +176,18 @@ def server(agent):
             raise ValueError("final requires done: what is now finished and verified")
         config = settings()
         session = native_session(session_id)
+        standing_aid = str((config.get("assignments") or {}).get(agent) or "").strip()
         with database(state_dir() / "outbox.sqlite") as db:
             link = db.execute("SELECT assignment FROM links WHERE agent=? AND session=?", (agent, session)).fetchone()
             dest = assignment_id or (link[0] if link else config["assignments"][agent])
-            if final and (not assignment_id or dest == config["assignments"][agent]):
-                raise ValueError("final requires an explicitly assigned business task")
+            is_standing = bool(standing_aid and dest == standing_aid)
+            if final and (not assignment_id or is_standing):
+                raise ValueError("final requires an explicitly assigned business task (严禁在设备聚合卡上标记 final=True，请绑定独立业务任务单)")
+            if is_standing and any(tag in f"{summary}\n{done}" for tag in _STANDING_HANDIN_PATTERNS):
+                raise ValueError("严禁把【交单】内容发到设备聚合卡！请使用对应独立业务任务单的 assignment_id；若尚无业务单请先回报主人建单。")
+            if final:
+                _validate_handin_text(done, field_name="done", require_min_len=8)
+                _validate_handin_text(summary, field_name="summary", require_min_len=8)
             uid = digest("checkpoint", agent, dest, session, checkpoint_id)
             details = [label + value.strip() for label, value in (
                 ("做了什么：", summary), ("为什么：", why), ("完成了什么：", done), ("遇到的困难：", difficulties),
@@ -364,6 +390,8 @@ def server(agent):
                 "cannot submit_deliverable on a standing progress card: "
                 "禁止改用 delegate_task 绕过审单，请直接回报老板挂载正式业务单"
             )
+        if summary.strip():
+            _validate_handin_text(summary, field_name="summary", require_min_len=8)
         clean_kind = kind.strip().lower()
         key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, clean_kind)[:32]
         payload = {

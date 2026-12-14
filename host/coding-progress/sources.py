@@ -12,7 +12,13 @@ from uuid import UUID
 
 AGENTS = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity (agy)"}
 CODE = set(".py .pyi .js .jsx .ts .tsx .mjs .cjs .vue .svelte .html .css .scss .go .rs .c .h .cpp .hpp .cs .java .kt .swift .rb .php .sql .sh .ps1 .toml .yaml .yml .json .md .dart .gd .lua .proto .xml".split())
-EXCLUDED = {".git", ".ssh", ".claude", ".codex", ".gemini", ".venv", "node_modules", ".aws", "secrets", "credentials", "__pycache__"}
+EXCLUDED = {
+    ".git", ".ssh", ".claude", ".codex", ".gemini", ".venv", "node_modules", ".aws",
+    "secrets", "credentials", "__pycache__",
+    # 屏蔽临时草稿与非仓库杂项目录，防止在设备聚合卡里刷出【local】【w】【_scratch】等无效标签
+    "_scratch", "_archive", "local", "tmp", "temp", "w",
+}
+NON_REPO_NAMES = {"仓库与分支", "任务目标", "交单", "最后一舞"}
 PRIVATE = re.compile(r"(^\.|secret|credential|passwd|password|api[_-]?key|token|^auth\.json$|\.env($|\.))", re.I)
 CHECK = re.compile(r"^(?:(?:py(?:thon(?:3(?:\.\d+)?)?)?(?:\.exe)?\s+-m\s+)?(pytest|unittest)|(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(test|lint|typecheck|build)|(?:cargo|go|dotnet)\s+(test|check|build)|node(?:\.exe)?\s+(--test)|(?:npx\s+)?(tsc)\s+--noEmit)(?:\s|$)", re.I)
 SECRET_VAL = re.compile(r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|ghp|gho|glpat|xox[baprs])-[A-Za-z0-9_-]{10,}|(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+|https?://[^/\s:@]+:[^/\s@]+@\S+)")
@@ -170,7 +176,12 @@ def project_file(value, cwd, roots, *, directory=False):
         if repo == root and not (root / ".git").exists():
             if not relative.parts or (len(relative.parts) < 2 and not directory):
                 return None
-            repo = root / relative.parts[0]
+            top = relative.parts[0]
+            if len(top) < 2 or top.startswith("_") or top.casefold() in EXCLUDED or top in NON_REPO_NAMES:
+                return None
+            repo = root / top
+        if repo.name in NON_REPO_NAMES or repo.name.casefold() in EXCLUDED:
+            return None
         return repo.name, path.relative_to(repo).as_posix()
     except (OSError, ValueError, RuntimeError):
         return None

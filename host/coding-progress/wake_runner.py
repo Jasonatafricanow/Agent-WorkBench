@@ -248,6 +248,41 @@ def build_review_prompt(agent, job):
     return "\n".join(lines)
 
 
+def humanize_wake_failure(agent: str, exit_code: int, error_summary: str, stop_reason: str = "") -> str:
+    """将自动唤醒失败的原始退出码/英文报错翻译为可读中文人话，避免任务卡片被机器堆栈污染。"""
+    raw = str(error_summary or "").strip()
+    low = raw.lower()
+    sr = str(stop_reason or "").strip()
+    ref = raw.replace("\n", " | ")[:140]
+
+    if "authentication timed out" in low or "authorization code" in low or "authentication failed" in low:
+        headline = f"【自动执行因登录过期中断】本机 {agent} 无头 CLI 登录态已过期（等待授权码超时），尚未修改代码。"
+        advice = "下一步：在该设备重新登录一次 CLI 鉴权后重新派单，或改派其他在线设备。"
+    elif "auto-denied" in low or ("permission" in low and ("read_file" in low or "headless" in low)):
+        headline = f"【自动执行被无头权限拦截】本机 {agent} 缺少工具预授权（如 read_file），被系统自动拒绝导致零输出退出、未产生改动。"
+        advice = "下一步：在无头 settings.json 补齐对应工具放行规则后重新派单。"
+    elif "not supported when using codex" in low or "model is not supported" in low or "invalid model" in low:
+        headline = f"【自动执行因模型不兼容中止】本机 {agent} 当前订阅账号不支持所配底层模型，启动即报错退出。"
+        advice = "下一步：切换为当前账号支持的可用模型后重新派单。"
+    elif "unexpected argument" in low or "unrecognized arguments" in low:
+        headline = f"【自动执行因 CLI 参数不兼容失败】唤醒脚本传入了新版 {agent} CLI 不识别的参数，尚未开始执行。"
+        advice = "下一步：同步更新本机 wake_runner.py 后重新派单。"
+    elif exit_code == 124 or "timeout" in sr.lower() or "timed out" in low:
+        headline = f"【自动执行超时停下】本机 {agent} 本轮达到时间上限自动中止，任务尚未结单。"
+        advice = "下一步：核查当前进度后决定续跑、拆小任务或人工接手。"
+    elif exit_code == 0:
+        headline = f"【自动执行结束但未交单】本机 {agent} 已退出，但未调用交单接口（任务仍在待办状态）。"
+        advice = "下一步：人工核查改动是否已完成，必要时补交单或重新派发。"
+    else:
+        headline = f"【自动执行异常退出】本机 {agent} 无头进程异常终止（exit={exit_code}），已退回待办队列。"
+        advice = "下一步：查看本机日志确认原因后重派，或直接人工处理。"
+
+    lines = [headline, advice]
+    if ref and ref != f"exit={exit_code}":
+        lines.append(f"技术参考：{ref}")
+    return "\n".join(lines)
+
+
 def _normalize_continue_stop_reason(raw):
     """Map runner stop reasons to canonical WorkBench self-loop stop reasons, or None if not eligible."""
     if not isinstance(raw, str):
@@ -394,9 +429,9 @@ def build_prompt(agent, job, config):
         "3. 完成后务必调用 `workbench-dev` MCP 工具：",
         f"   - 若产出了具体交付物（代码提交/PR/文档/构建包）：先调用 `submit_deliverable(assignment_id='{job.get('assignment_id')}', title='...', artifact_ref='...')`（返工重提可传原 `deliverable_id` 自动升级版本号）；",
         "   - 汇报以交单为界：本轮只在结单、或交出去/挂起之前（ask_human、request_approval、handoff_task、delegate_task）调用一次 `report_progress`，不要每个小步骤都汇报。"
-        "交单前务必先替主人梳理总结一遍（严禁贴原始长日志或流水账）：done=先用 1-3 句给出最终结论与已验证结果；"
+        "交单前务必先替主人梳理总结一遍（严禁贴原始长日志、英文报错堆栈或退出码）：done=先用 1-3 句中文大白话给出最终结论与已验证结果；"
         "summary=按编号简明梳理每一步在干嘛（如「1) 定位原因… 2) 修改方案… 3) 实测验证…」，控制在 300 字内）；"
-        "why=一句话说明为什么做；difficulties=遇到的关键问题；blocker=卡在哪；next_step=下一步建议；",
+        "why=一句话说明为什么做；difficulties=遇到的关键问题；blocker=卡在哪；next_step=下一步建议；严禁往设备聚合卡交单；",
         f"   - 若任务全部完成并验证通过：调用 `report_progress(checkpoint_id='...', summary='...', why='...', done='...', difficulties='...', assignment_id='{job.get('assignment_id')}', final=True)` 结单；",
         f"   - 若需要主人确认/补充信息：调用 `ask_human(assignment_id='{job.get('assignment_id')}', question='一句话说清要拍板的事', details='用精简编号列出选项与推荐方案，不超过 6 行，禁止粘贴大段原始表格或长日志')` 挂起等待（人类答复后会自动再次唤醒你）；",
         f"   - 若需要主人显式审批高风险操作：调用 `request_approval(assignment_id='{job.get('assignment_id')}', summary='...', tool_name='...')` 挂起等待审批；",
@@ -1539,11 +1574,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
                         f"状态：已通过收尾回合保存进度，待核对或继续续跑"
                     )
                 else:
-                    note = (
-                        f"【自动唤醒 Run 结束】{agent} · exit={exit_code}{reason_tag}\n"
-                        f"输出摘要：{error_summary}\n"
-                        f"状态：{'任务尚未结单，请检查或继续处理' if exit_code == 0 else '执行异常退出，请查看本机日志'}"
-                    )
+                    note = humanize_wake_failure(agent, int(exit_code), error_summary, stop_reason=stop_reason)
                 report_payload = {
                     "assignment_id": assignment_id,
                     "idempotency_key": "wakerun-fail-" + digest(assignment_id)[:24],
