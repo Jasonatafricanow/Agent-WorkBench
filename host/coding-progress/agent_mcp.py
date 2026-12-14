@@ -50,7 +50,8 @@ def server(agent):
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
             "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
             "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
-            "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes."))
+            "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes; "
+            "always explicitly record key human decisions/tradeoffs/hold conditions as 【主人决策】 in task progress/state so future sessions never forget."))
 
     _RAW_DUMP_PATTERNS = (
         "traceback (most recent call last)",
@@ -167,6 +168,7 @@ def server(agent):
         - done: 1-3 crisp sentences stating the final verified conclusion/outcome FIRST (required with final).
         - summary: concise numbered step-by-step recap of what each step did (e.g. "1) 排查... 2) 修复... 3) 验证...", target <= 300 chars).
         - why: one short sentence, in your own words, on why this work was done (not the request pasted back).
+        - decisions: if the human owner made any key decision, tradeoff, scope cut, or hold condition, explicitly include "【主人决策】..." in summary/done so it persists in task state.
         - difficulties: concrete problems hit (short). blocker: where it is stuck. next_step: one clear next action.
         Reuse checkpoint_id when retrying. Without assignment_id use the linked session or this client's progress card."""
         fields = (summary, next_step, blocker, done, difficulties, why)
