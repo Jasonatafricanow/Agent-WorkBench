@@ -29,8 +29,8 @@ VALID_AUTONOMY_LEVELS = frozenset({
 class ReviewBudget:
     """Hard time and prompt budgets for independent read-only Auto-Reviewer runs."""
     queue_timeout_s: int = 180
-    idle_timeout_s: int = 120
-    total_timeout_s: int = 300
+    idle_timeout_s: int = 180
+    total_timeout_s: int = 480
     max_summary_chars: int = 1200
     max_diff_chars: int = 8000
 

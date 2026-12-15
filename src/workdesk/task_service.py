@@ -2846,6 +2846,14 @@ class _Batch:
         if submitter:
             srow = self.c.execute("SELECT display_name FROM principals WHERE id=?", (submitter,)).fetchone()
             sub_name = srow["display_name"] if srow else submitter
+        sub_ev = self.c.execute(
+            """SELECT reason FROM task_events
+               WHERE workspace_id=? AND kind='deliverable_submitted'
+                 AND json_extract(after_json, '$.deliverable_id')=?
+               ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
+            (self.ws, did),
+        ).fetchone()
+        dlv_summary = (sub_ev["reason"] if sub_ev and sub_ev["reason"] else "") or (task["done_summary"] or "")
         review_obj = {"id": review_id, "verdict": verdict, "summary": summary, "checks": checks,
                       "issues": issues, "counts": counts, "report_ref": report_ref, "reviewer_model": reviewer_model}
 
@@ -2883,7 +2891,8 @@ class _Batch:
                         task["id"],
                         format_review_notice(
                             task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                            deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                            deliverable_id=did, deliverable_summary=dlv_summary,
+                            artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                             rework_count=new_rework_count, max_rework_rounds=rp.max_rework_rounds,
                         ),
                         dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
@@ -2913,7 +2922,8 @@ class _Batch:
                     task["id"],
                     format_review_notice(
                         task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                        deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                        deliverable_id=did, deliverable_summary=dlv_summary,
+                        artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                         escalated=True, rework_count=current_rework, max_rework_rounds=rp.max_rework_rounds,
                         previous_reviews=prev_revs,
                     ),
@@ -2960,7 +2970,8 @@ class _Batch:
                         task["id"],
                         format_review_notice(
                             task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                            deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                            deliverable_id=did, deliverable_summary=dlv_summary,
+                            artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                             one_click_hint=False,
                         ),
                         dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
@@ -2974,7 +2985,8 @@ class _Batch:
                     task["id"],
                     format_review_notice(
                         task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                        deliverable_id=did, artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                        deliverable_id=did, deliverable_summary=dlv_summary,
+                        artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                         one_click_hint=one_click,
                     ),
                     dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",

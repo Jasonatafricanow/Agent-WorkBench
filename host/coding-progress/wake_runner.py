@@ -239,11 +239,12 @@ def build_review_prompt(agent, job):
         lines.append(f"- **上一轮审核（v{last.get('deliverable_revision')}）**: verdict={last.get('verdict')} — {sanitize_text(last.get('summary', ''), 300)}")
     lines.extend([
         "",
-        "【严格红线】",
+        "【严格红线与提速要求】",
         "1. 全程只读：严禁修改任何代码/配置/文件，严禁 git commit/checkout/reset/stash，严禁部署或重启服务，严禁泄露任何密钥或 Token。",
-        "2. 跑测试时请加 `PYTHONDONTWRITEBYTECODE=1` 与 `-p no:cacheprovider`，不留缓存或临时文件；测试超过 5 分钟可跳过并注明。",
-        "3. 逐条核验：commit 是否存在且在分支上、测试是否真能通过、goal 的需求是否覆盖、安全性与边界条件、仓库有无未提交残留。",
-        f"4. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
+        "2. 禁止浪费时间重复查元数据：本审核单已由系统自动认领，交付物与任务目标已在上方给出，直接去本机仓库核验，不要先调多余 MCP 查元数据。",
+        "3. 合并命令减少冷启动：优先用 1-2 条合并命令一次性完成 `git show --stat`、工作区检查与核心单测复跑（Python 单测加 `PYTHONDONTWRITEBYTECODE=1` 与 `-p no:cacheprovider`）。",
+        "4. 面向老板写人话结论：`summary` 与 `issues` 必须直白写出「实际复核了什么、有没有风险、需要老板亲自检查哪几个具体点」，严禁写“全程保持只读 / 触发 soft_timeout / 进入收尾回合”这类内部运行流水账。",
+        f"5. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
     ])
     return "\n".join(lines)
 
@@ -751,7 +752,10 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             if full_access and not is_review:
                 cmd += ["--dangerously-skip-permissions"]
             return cmd, cwd, timeout_s
-        cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{timeout_s}s", "--settings", str(settings_file)]
+        # Give agy --print-timeout +60s headroom above soft_timeout_s so wake_runner's soft_timeout
+        # fires first and reliably enters the read-only wrap_up grace turn instead of dying with exit=3.
+        agy_print_timeout_s = timeout_s + 60
+        cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{agy_print_timeout_s}s", "--settings", str(settings_file)]
         if full_access and not is_review:
             cmd += ["--dangerously-skip-permissions"]
             mode = agent_cfg.get("mode")
@@ -828,7 +832,7 @@ def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
         lines = [
             f"【审核收尾回合 · 仅剩 {grace_seconds}s】",
             f"你的审核回合因 `{stop_reason}` 被暂停（assignment_id=`{aid}`，交付物=`{rc.get('deliverable_title', '')}`）。",
-            "严禁再跑测试或命令！请立刻根据目前已核验的证据调用 `submit_review` 提交阶段性结论（未核验项标为 `unknown`）：",
+            "严禁再跑测试或命令！请立刻根据目前已核验的证据调用 `submit_review` 提交阶段性结论（未核验项标为 `unknown`），`summary` 与 `issues` 必须用中文大白话说明实际查到的情况与需老板确认的具体点，不要写“触发 soft_timeout / 强制收尾回合”等内部术语：",
             f"`submit_review(assignment_id='{aid}', verdict='conditional'|'failed', summary='...', checks=[...], issues=[...], reviewer_model='{rec_model}')`",
         ]
         if log_tail:
@@ -877,7 +881,7 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
             encoding="utf-8",
         )
         cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
-               "--print-timeout", f"{grace_seconds}s", "--settings", str(settings_file)]
+               "--print-timeout", f"{grace_seconds + 30}s", "--settings", str(settings_file)]
         if session_id:
             cmd += ["--resume", str(session_id)]
         if is_review:
@@ -1326,6 +1330,15 @@ def _run_monitored_process(
         output_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         output_text = ""
+    if (
+        phase == "main"
+        and not stop_reason
+        and exit_code != 0
+        and grace_seconds > 0
+        and ("print_timeout" in output_text or "print timeout" in output_text.lower())
+    ):
+        stop_reason = "soft_timeout"
+        allow_wrap_up = True
     return {
         "exit_code": exit_code,
         "output_text": output_text,

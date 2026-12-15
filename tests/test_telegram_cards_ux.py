@@ -237,6 +237,42 @@ class TelegramCardsUxTest(Base):
         self.assertNotIn("报错摘要", notice_text)
         self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", notice_text))
 
+    def test_format_review_notice_is_boss_first_three_sections_without_clutter(self):
+        import re
+        from workdesk.reviews import format_review_notice
+
+        txt = format_review_notice(
+            "WorkBench Telegram 推送卡片重构",
+            "WorkBench Telegram 推送卡片重构（含 NAS 上线）",
+            1,
+            "Auto-Reviewer (agy) · ThinkPad",
+            {
+                "verdict": "conditional",
+                "summary": "已完成部分复核，单测尚未实跑。",
+                "counts": {"pass": 1, "warn": 0, "fail": 0, "unknown": 2},
+                "issues": [{"severity": "medium", "title": "本地单测尚未完成独立复跑"}],
+                "checks": [
+                    {"item": "本地单测复跑", "result": "unknown"},
+                    {"item": "NAS 容器健康检查", "result": "unknown"},
+                ],
+            },
+            deliverable_id="dlv-abc",
+            deliverable_summary="重构推送按钮、清除 emoji、落地方案 A 零信任确认并完成 NAS 上线。",
+            artifact_ref="git:Agent-WorkBench@6fe7676 + git:xiyue-service-work@f472dc0",
+            submitter_name="Antigravity (agy) · ThinkPad",
+        )
+        self.assertIn("[待拍板 · 有条件通过] WorkBench Telegram 推送卡片重构 (v1)", txt)
+        self.assertIn("做了什么：\n重构推送按钮、清除 emoji、落地方案 A 零信任确认并完成 NAS 上线。", txt)
+        self.assertIn("交付了什么：\ngit:Agent-WorkBench@6fe7676 + git:xiyue-service-work@f472dc0", txt)
+        self.assertIn("需要你检查：\n1. [需核对] 本地单测尚未完成独立复跑", txt)
+        self.assertIn("2. 待核：本地单测复跑", txt)
+        self.assertNotIn("执行：", txt)
+        self.assertNotIn("合规：", txt)
+        self.assertNotIn("核验：", txt)
+        self.assertNotIn("任务：", txt)
+        self.assertNotIn("/accept", txt)
+        self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", txt))
+
 
 if __name__ == "__main__":
     unittest.main()
