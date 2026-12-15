@@ -183,6 +183,60 @@ class TelegramCardsUxTest(Base):
         self.assertEqual(intake["reply_context"]["human_request_id"], "hum-999")
         self.assertEqual(intake["reply_context"]["task_id"], tid)
 
+    def test_manual_wrap_up_receipt_uses_clean_notice_without_emoji_or_file_uri(self):
+        import re
+        from workdesk import DelegationProfileAdmin
+        from workdesk.contracts import ActorContext
+        from workdesk.executors import REPORT_WORK_CLASS, inbox, register
+        from workdesk.storage import write_transaction
+
+        register(self.db, "ws", "agy", "Antigravity (agy)", "t" * 40)
+        DelegationProfileAdmin(self.db, clock=self.clock).publish(
+            owner=self.owner, work_class=REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised", allowed_actions=[],
+        )
+        self.apply(
+            self.owner, "mk-wrap",
+            {"op": "create_task", "ref": "t1", "title": "主动触发任务", "state": "READY", "evidence_type": "explicit_user"},
+            {"op": "assign_responsibility", "task_id": "$t1", "executor_id": "agy",
+             "work_class": REPORT_WORK_CLASS, "autonomy_level": "agent_supervised",
+             "reason": "派单测试", "evidence_type": "explicit_user", "source_ref": "cli:1"},
+        )
+        exec_actor = ActorContext("ws", "agy", "editor", "executor")
+        jobs = inbox(self.db, exec_actor, now=self.clock())
+        aid = jobs["assignments"][0]["assignment_id"]
+        self.apply(
+            exec_actor, "claim-wrap-1",
+            {"op": "executor_receipt", "action": "claim", "assignment_id": aid, "evidence_type": "system"},
+        )
+        self.apply(
+            exec_actor, "rcpt-wrap-1",
+            {
+                "op": "executor_receipt",
+                "action": "report",
+                "assignment_id": aid,
+                "final": False,
+                "failed": True,
+                "exit_code": 124,
+                "stop_reason": "coordinator_wrap_up:主人在 Telegram 交互卡片点击操作",
+                "error_summary": "已定位 [mind-runtime.mjs](file:///C:/projects/xiyue-service-work/mind-runtime.mjs#L602) 并保存断点",
+                "text": "wrap up done",
+                "evidence_type": "system",
+            },
+        )
+        with write_transaction(self.db) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
+                (f"exec-unknown:{aid}",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        notice_text = json.loads(row[0])["text"]
+        self.assertIn("[已按指令收尾]", notice_text)
+        self.assertIn("收尾说明：已定位 mind-runtime.mjs 并保存断点", notice_text)
+        self.assertNotIn("file:///", notice_text)
+        self.assertNotIn("报错摘要", notice_text)
+        self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", notice_text))
+
 
 if __name__ == "__main__":
     unittest.main()
