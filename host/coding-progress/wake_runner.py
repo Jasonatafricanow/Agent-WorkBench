@@ -243,12 +243,13 @@ def build_review_prompt(agent, job):
         "1. 全程只读：严禁修改任何代码/配置/文件，严禁 git commit/checkout/reset/stash，严禁部署或重启服务，严禁泄露任何密钥或 Token。",
         "2. 禁止浪费时间重复查元数据：本审核单已由系统自动认领，交付物与任务目标已在上方给出，直接去本机仓库核验，不要先调多余 MCP 查元数据。",
         "3. 合并命令减少冷启动：优先用 1-2 条合并命令一次性完成 `git show --stat`、工作区检查与核心单测复跑（Python 单测加 `PYTHONDONTWRITEBYTECODE=1` 与 `-p no:cacheprovider`）。",
-        "4. 面向老板写三行大白话简报（就在同一次 submit_review 里顺带填，不增加额外工具调用）：\n"
-        "   - `boss_why`（≤35字）：为什么做这件事（起因/痛点，大白话）\n"
-        "   - `boss_what`（≤50字）：实际改了啥、做出什么结果（大白话，严禁内部函数名/文件路径/git hash/dlv编号）\n"
-        "   - `boss_verify`（≤50字）：告诉老板 10 秒内怎么亲自试一下就能验收（例：`给溪月发“画一张海边自拍试试”，出图正常即可点签收`）\n"
+        "4. 面向老板写四项大白话简报（就在同一次 submit_review 里顺带填，不增加额外工具调用）：\n"
+        "   - `boss_why`：为什么做这件事（起因/痛点，一句人话）\n"
+        "   - `boss_what`：实际做了什么改动（一句人话，严禁内部函数名/文件路径/git hash/dlv编号）\n"
+        "   - `boss_blocker`：卡在什么点或遗留风险（没卡就留空字符串 `\"\"`，首页会自动隐藏！）\n"
+        "   - `boss_verify`：完成了什么 + 老板 10 秒内怎么亲自试一下就能验收（例：`已上线生图工具，给溪月发“画一张海边自拍试试”，出图正常即可点签收`）\n"
         "   - `summary` 与 `issues` 严禁写“全程保持只读 / 触发 soft_timeout / 进入收尾回合”这类内部运行流水账。",
-        f"5. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', boss_why='...', boss_what='...', boss_verify='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
+        f"5. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', boss_why='...', boss_what='...', boss_blocker='', boss_verify='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
     ])
     return "\n".join(lines)
 

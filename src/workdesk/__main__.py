@@ -72,6 +72,10 @@ def main(argv=None) -> int:
     ic.add_argument("--period", required=True)
     ic.add_argument("--file", required=True)
     ic.add_argument("--map", default="{}", help='column renames, e.g. {"案号":"external_key","官方期限":"official_due_local"}')
+    sb = sub.add_parser("set-briefs", help="owner batch-updates 4-item boss briefs on deliverables from a JSON file")
+    sb.add_argument("--workspace", required=True)
+    sb.add_argument("--principal", required=True)
+    sb.add_argument("--file", required=True)
     bk = sub.add_parser("backup")
     bk.add_argument("--to", required=True)
     sub.add_parser("verify", help="integrity/restore check of a database file")
@@ -168,6 +172,32 @@ def main(argv=None) -> int:
         actor = ActorContext(a.workspace, a.principal, "owner", "cli")
         print(json.dumps(import_rows(a.db, actor=actor, source_name=a.source, period=a.period, rows=rows),
                          ensure_ascii=False, indent=1))
+    elif a.cmd == "set-briefs":
+        from .task_service import SqliteTaskService
+        migrate(a.db)
+        entries = json.loads(open(a.file, encoding="utf-8").read())
+        actor = ActorContext(a.workspace, a.principal, "owner", "cli")
+        svc = SqliteTaskService(a.db)
+        updated = []
+        for idx, item in enumerate(entries, 1):
+            did = str(item["deliverable_id"]).strip()
+            res = svc.apply(
+                actor=actor,
+                idempotency_key=f"cli:set-brief:{did}:{utc_now()}:{idx}",
+                operations=[{
+                    "op": "update_deliverable_brief",
+                    "deliverable_id": did,
+                    "boss_why": str(item.get("boss_why") or "").strip(),
+                    "boss_what": str(item.get("boss_what") or "").strip(),
+                    "boss_blocker": str(item.get("boss_blocker") or "").strip(),
+                    "boss_verify": str(item.get("boss_verify") or "").strip(),
+                    "reason": str(item.get("reason") or "手工补全老板简报").strip(),
+                    "evidence_type": "explicit_user",
+                    "source_ref": "cli:set-briefs",
+                }],
+            )[0]
+            updated.append(res["deliverable_id"])
+        print(json.dumps({"updated_count": len(updated), "deliverable_ids": updated}, ensure_ascii=False))
     elif a.cmd == "backup":
         from .storage import backup
         print(backup(a.db, a.to))

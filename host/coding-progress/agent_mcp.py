@@ -130,15 +130,17 @@ def server(agent):
         def submit_review(assignment_id: str, verdict: str, summary: str,
                           checks: list[dict] | None = None, issues: list[dict] | None = None,
                           report_ref: str = "", reviewer_model: str = "", review_id: str = "",
-                          boss_why: str = "", boss_what: str = "", boss_verify: str = "") -> dict:
+                          boss_why: str = "", boss_what: str = "",
+                          boss_blocker: str = "", boss_verify: str = "") -> dict:
             """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
             verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
             passed/conditional keeps it SUBMITTED for the owner's final confirmation).
             checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
             issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}.
-            boss_why: ONE plain-Chinese sentence (<=35 chars) explaining WHY this task was done for the boss homepage (no code/paths/IDs).
-            boss_what: ONE plain-Chinese sentence (<=50 chars) explaining WHAT was actually delivered & verified (no function names/hashes/paths).
-            boss_verify: ONE plain-Chinese sentence (<=50 chars) telling the boss the exact 10-second action to test & sign off (e.g., '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收')."""
+            boss_why: Plain-Chinese sentence explaining WHY this task was done (no code/paths/IDs).
+            boss_what: Plain-Chinese sentence explaining WHAT was actually changed/done (no function names/hashes/paths).
+            boss_blocker: Plain-Chinese sentence stating what is blocked or unresolved (LEAVE EMPTY if nothing is blocked!).
+            boss_verify: Plain-Chinese sentence explaining what was completed AND the exact 10-second boss test to sign off."""
             config = settings()
             key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
             payload = {
@@ -157,6 +159,8 @@ def server(agent):
                 payload["boss_why"] = boss_why.strip()
             if boss_what.strip():
                 payload["boss_what"] = boss_what.strip()
+            if boss_blocker.strip():
+                payload["boss_blocker"] = boss_blocker.strip()
             if boss_verify.strip():
                 payload["boss_verify"] = boss_verify.strip()
             return http_call(config, agent, "submit_review", payload)
@@ -387,19 +391,14 @@ def server(agent):
 
     @mcp.tool()
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
+                           boss_why: str = "", boss_what: str = "", boss_blocker: str = "", boss_verify: str = "",
                            boss_summary: str = "", verify_hint: str = "",
                            deliverable_id: str = "", submit_id: str = "", attachments: list | None = None,
                            kind: str = "", executor_model: str = "") -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
-        boss_summary (STRONGLY RECOMMENDED): <=50-char plain-Chinese owner summary of what changed and works
-        (NO code identifiers, function names, file paths, git hashes, or internal jargon; e.g. '给溪月接上了生图功能，支持文生图和按底图画自拍。').
-        verify_hint (STRONGLY RECOMMENDED): <=50-char concrete action telling the owner how to verify in 10 seconds
-        (e.g. '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。').
-        kind: code | deploy | device | general (omit when revising an existing deliverable_id to preserve its original kind;
-        new deliverables default to general on the server; code/deploy auto-triggers independent reviewer verification).
-        executor_model: the model that produced this work (e.g. 'claude-opus-5-5-high', 'gemini-4-carbon-medium'),
-        so WorkBench routes independent review to a different model.
-        NOTE: Standing progress cards cannot submit deliverables — if blocked, NEVER use delegate_task to bypass Auto-Reviewer; report to the owner to bind a real business task."""
+        boss_why / boss_what / boss_blocker (omit if not blocked) / boss_verify: 4 concise plain-Chinese boss brief fields
+        (NO code identifiers, function names, file paths, git hashes, or internal jargon).
+        boss_summary / verify_hint are kept as backward-compatible aliases for boss_what / boss_verify."""
         config = settings()
         standing_aid = str((config.get("assignments") or {}).get(agent) or "").strip()
         if standing_aid and assignment_id.strip() == standing_aid:
@@ -418,6 +417,14 @@ def server(agent):
             "artifact_ref": artifact_ref,
             "summary": summary,
         }
+        if boss_why.strip():
+            payload["boss_why"] = boss_why.strip()[:180]
+        if boss_what.strip():
+            payload["boss_what"] = boss_what.strip()[:260]
+        if boss_blocker.strip():
+            payload["boss_blocker"] = boss_blocker.strip()[:220]
+        if boss_verify.strip():
+            payload["boss_verify"] = boss_verify.strip()[:260]
         if boss_summary.strip():
             payload["boss_summary"] = boss_summary.strip()[:160]
         if verify_hint.strip():

@@ -478,7 +478,7 @@ class SqliteTaskService:
                     """SELECT d.id,d.task_id,t.title AS task_title,t.goal AS task_goal,t.done_summary AS task_done_summary,
                               d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
                               d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
-                              d.boss_summary,d.verify_hint,
+                              d.boss_summary,d.verify_hint,d.boss_why,d.boss_what,d.boss_blocker,d.boss_verify,
                               t.step_kind
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
@@ -2640,7 +2640,8 @@ class _Batch:
     # What an Agent may change in WorkBench data once the owner has approved the exact batch. Accepting
     # deliverables, waiving acceptance, delegation and responsibility stay with people.
     PROPOSABLE_OPS = frozenset({"create_task", "patch_task", "transition", "append_progress", "link_inbox",
-                                "add_dependency", "resolve_dependency", "register_deliverable"})
+                                "add_dependency", "resolve_dependency", "register_deliverable",
+                                "update_deliverable_brief"})
     MAX_PROPOSED_OPS = 40
     APPLY_OPS_TOOL = "workbench.apply_ops"
 
@@ -2753,6 +2754,51 @@ class _Batch:
             op.get("source_ref") or f"owner-review:{did}", evidence, auto=False)
         return {"task_id": task["id"], "deliverable_id": did, **res}
 
+    def op_update_deliverable_brief(self, op: dict, evidence: str) -> dict:
+        """Update the 4-item owner-facing boss brief on a deliverable (and sync latest review if present)."""
+        if self.role not in WRITE_ROLES:
+            raise Forbidden("only owner or editor may update deliverable brief")
+        did = self.ref(op.get("deliverable_id"))
+        row = self.c.execute(
+            "SELECT * FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
+        ).fetchone()
+        if row is None:
+            raise NotFound("deliverable not found")
+        boss_why = _text(op.get("boss_why"), "boss_why")[:180]
+        boss_what = _text(op.get("boss_what"), "boss_what")[:260]
+        boss_blocker = _text(op.get("boss_blocker"), "boss_blocker")[:220]
+        boss_verify = _text(op.get("boss_verify"), "boss_verify")[:260]
+        self.c.execute(
+            """UPDATE deliverables
+               SET boss_why=?, boss_what=?, boss_blocker=?, boss_verify=?,
+                   boss_summary=?, verify_hint=?, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (boss_why, boss_what, boss_blocker, boss_verify,
+             boss_what[:160], boss_verify[:160], self.now, self.ws, did),
+        )
+        latest_rev = self.c.execute(
+            """SELECT id FROM deliverable_reviews
+               WHERE workspace_id=? AND deliverable_id=?
+               ORDER BY deliverable_revision DESC, created_at DESC, rowid DESC LIMIT 1""",
+            (self.ws, did),
+        ).fetchone()
+        if latest_rev is not None:
+            self.c.execute(
+                """UPDATE deliverable_reviews
+                   SET boss_why=?, boss_what=?, boss_blocker=?, boss_verify=?
+                   WHERE workspace_id=? AND id=?""",
+                (boss_why, boss_what, boss_blocker, boss_verify, self.ws, latest_rev["id"]),
+            )
+        ev_id = self.event(
+            row["task_id"], "deliverable_brief_updated",
+            {"reason": _text(op.get("reason"), "reason") or f"更新交付物简报：{row['title']}",
+             "source_ref": op.get("source_ref") or f"brief:{did}"},
+            evidence,
+            after={"deliverable_id": did, "boss_why": boss_why, "boss_what": boss_what,
+                   "boss_blocker": boss_blocker, "boss_verify": boss_verify},
+        )
+        return {"deliverable_id": did, "task_id": row["task_id"], "event_id": ev_id}
+
     def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
         """Register or revise a task deliverable directly as SUBMITTED and auto-dispatch review when configured."""
         from .executors import assignment
@@ -2769,8 +2815,16 @@ class _Batch:
         title = _strip_version_suffix(_text(op.get("title"), "title", required=True))[:200]
         artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]
         summary = _text(op.get("summary"), "summary")
-        boss_summary = _text(op.get("boss_summary"), "boss_summary")[:160]
-        verify_hint = _text(op.get("verify_hint"), "verify_hint")[:160]
+        boss_why = _text(op.get("boss_why"), "boss_why")[:180]
+        boss_what = _text(op.get("boss_what"), "boss_what")[:260]
+        boss_blocker = _text(op.get("boss_blocker"), "boss_blocker")[:220]
+        boss_verify = _text(op.get("boss_verify"), "boss_verify")[:260]
+        boss_summary = _text(op.get("boss_summary"), "boss_summary")[:160] or boss_what[:160]
+        verify_hint = _text(op.get("verify_hint"), "verify_hint")[:160] or boss_verify[:160]
+        if not boss_what and boss_summary:
+            boss_what = boss_summary
+        if not boss_verify and verify_hint:
+            boss_verify = verify_hint
         kind = str(op.get("kind") or "general").strip().lower()
         if kind not in DELIVERABLE_KINDS:
             raise InvalidOperation(f"kind must be one of {', '.join(DELIVERABLE_KINDS)}", field="kind")
@@ -2790,17 +2844,27 @@ class _Batch:
                 kind = existing["kind"] or "general"
             if executor_model is None and "executor_model" not in op:
                 executor_model = existing["executor_model"]
+            if not boss_why and "boss_why" not in op:
+                boss_why = existing["boss_why"] or ""
+            if not boss_what and "boss_what" not in op and "boss_summary" not in op:
+                boss_what = existing["boss_what"] or existing["boss_summary"] or ""
+            if not boss_blocker and "boss_blocker" not in op:
+                boss_blocker = existing["boss_blocker"] or ""
+            if not boss_verify and "boss_verify" not in op and "verify_hint" not in op:
+                boss_verify = existing["boss_verify"] or existing["verify_hint"] or ""
             if not boss_summary and "boss_summary" not in op:
-                boss_summary = existing["boss_summary"] or ""
+                boss_summary = boss_what[:160] or existing["boss_summary"] or ""
             if not verify_hint and "verify_hint" not in op:
-                verify_hint = existing["verify_hint"] or ""
+                verify_hint = boss_verify[:160] or existing["verify_hint"] or ""
             self.c.execute(
                 """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
                      kind=?, executor_model=?, boss_summary=?, verify_hint=?,
+                     boss_why=?, boss_what=?, boss_blocker=?, boss_verify=?,
                      review_status='none', review_executor_id=NULL,
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
                 (title, artifact_ref, revision, kind, executor_model, boss_summary, verify_hint,
+                 boss_why, boss_what, boss_blocker, boss_verify,
                  job["id"], self.now, self.now, self.ws, did))
             self._supersede_deliverable_reviews(deliverable_id=did, reset_status=False)
         else:
@@ -2808,11 +2872,12 @@ class _Batch:
             revision = 1
             self.c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
-                     kind,executor_model,boss_summary,verify_hint,review_status,review_executor_id,
-                     submit_receipt_ref,submitted_at,created_at,updated_at)
-                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,'none',NULL,?,?,?,?)""",
+                     kind,executor_model,boss_summary,verify_hint,boss_why,boss_what,boss_blocker,boss_verify,
+                     review_status,review_executor_id,submit_receipt_ref,submitted_at,created_at,updated_at)
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,?,?,?,?,'none',NULL,?,?,?,?)""",
                 (did, self.ws, task["id"], title, artifact_ref, kind, executor_model,
-                 boss_summary, verify_hint, job["id"], self.now, self.now, self.now))
+                 boss_summary, verify_hint, boss_why, boss_what, boss_blocker, boss_verify,
+                 job["id"], self.now, self.now, self.now))
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
                     "revision": revision, "status": "SUBMITTED", "kind": kind}
@@ -2894,9 +2959,10 @@ class _Batch:
         if verdict not in REVIEW_VERDICTS:
             raise InvalidOperation(f"verdict must be one of {', '.join(REVIEW_VERDICTS)}", field="verdict")
         summary = _text(op.get("summary"), "summary", required=True)[:1200]
-        boss_why = _text(op.get("boss_why"), "boss_why")[:120]
-        boss_what = _text(op.get("boss_what"), "boss_what")[:160]
-        boss_verify = _text(op.get("boss_verify"), "boss_verify")[:160]
+        boss_why = _text(op.get("boss_why"), "boss_why")[:180]
+        boss_what = _text(op.get("boss_what"), "boss_what")[:260]
+        boss_blocker = _text(op.get("boss_blocker"), "boss_blocker")[:220]
+        boss_verify = _text(op.get("boss_verify"), "boss_verify")[:260]
         checks = normalize_checks(op.get("checks"))
         issues = normalize_issues(op.get("issues"))
         report_ref = _text(op.get("report_ref"), "report_ref")[:400]
@@ -2910,11 +2976,11 @@ class _Batch:
 
         self.c.execute(
             """INSERT INTO deliverable_reviews(id,workspace_id,deliverable_id,task_id,deliverable_revision,
-                 reviewer_principal_id,reviewer_model,verdict,summary,boss_why,boss_what,boss_verify,
+                 reviewer_principal_id,reviewer_model,verdict,summary,boss_why,boss_what,boss_blocker,boss_verify,
                  checks_json,issues_json,report_ref,source_ref,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (review_id, self.ws, did, task["id"], job["revision"], self.actor.principal_id, reviewer_model,
-             verdict, summary, boss_why, boss_what, boss_verify,
+             verdict, summary, boss_why, boss_what, boss_blocker, boss_verify,
              _dumps(checks), _dumps(issues), report_ref, job["id"], self.now))
         self.c.execute(
             """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
@@ -2958,7 +3024,8 @@ class _Batch:
         ).fetchone()
         dlv_summary = (sub_ev["reason"] if sub_ev and sub_ev["reason"] else "") or (task["done_summary"] or "")
         review_obj = {"id": review_id, "verdict": verdict, "summary": summary,
-                      "boss_why": boss_why, "boss_what": boss_what, "boss_verify": boss_verify,
+                      "boss_why": boss_why, "boss_what": boss_what,
+                      "boss_blocker": boss_blocker, "boss_verify": boss_verify,
                       "checks": checks, "issues": issues, "counts": counts,
                       "report_ref": report_ref, "reviewer_model": reviewer_model}
 
