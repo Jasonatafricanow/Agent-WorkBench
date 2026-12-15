@@ -70,7 +70,7 @@ def doing_stagnation(database: str | Path, *, actor: ActorContext, now: str,
     """
     cutoff = (datetime.fromisoformat(now[:-1]) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     moving_kinds = ("progress", "state_changed", "patched", "responsibility_changed",
-                    "handoff", "executor_accepted", "deliverable_submitted", "requester_note")
+                    "handoff", "executor_accepted", "executor_resumed", "deliverable_submitted", "requester_note")
     placeholders = ",".join("?" for _ in moving_kinds)
     out: list[dict] = []
     with closing(connect(database)) as conn:

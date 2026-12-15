@@ -113,9 +113,11 @@ def scan(db, home, roots, now=None, defaults=None):
 
 
 class TransportError(Exception):
-    def __init__(self, status):
+    def __init__(self, status, detail=""):
         self.status = status
-        super().__init__(f"WorkBench transport {status}")
+        self.detail = str(detail or "").strip()
+        msg = f"WorkBench transport {status}" + (f": {self.detail}" if self.detail else "")
+        super().__init__(msg)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -126,13 +128,14 @@ class NoRedirect(HTTPRedirectHandler):
 ALLOWED_ACTIONS = (
     "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
     "heartbeat", "ask_human", "request_approval", "submit_deliverable", "submit_review",
-    "memory_search", "memory_write", "task_query", "apply_approved_ops",
+    "submit_triage", "memory_search", "memory_write", "task_query", "apply_approved_ops",
+    "resume_task",
 )
 
 REMOTE_EXECUTOR = """import http.client,json,sys
 request=json.load(sys.stdin)
 action=request["action"]
-if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","memory_search","memory_write","task_query","apply_approved_ops"):
+if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task"):
     sys.exit(2)
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
 client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),
@@ -180,11 +183,29 @@ def http_call(config, agent, action, data):
             with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=15) as resp:
                 status, envelope = resp.status, json.load(resp)
         except HTTPError as exc:
-            raise TransportError(exc.code) from None
+            detail = ""
+            try:
+                err_body = json.loads((exc.read(4096) or b"{}").decode("utf-8", "replace"))
+                if isinstance(err_body, dict):
+                    err_obj = err_body.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        detail = str(err_obj["message"])
+                    elif err_body.get("message"):
+                        detail = str(err_body["message"])
+            except Exception:
+                pass
+            raise TransportError(exc.code, detail) from None
         except OSError:
             raise TransportError("connection") from None
     if status != 200:
-        raise TransportError(status)
+        detail = ""
+        if isinstance(envelope, dict):
+            err_obj = envelope.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                detail = str(err_obj["message"])
+            elif envelope.get("message"):
+                detail = str(envelope["message"])
+        raise TransportError(status, detail)
     result = envelope["result"]
     eid = result.get("executor_id")
     if eid != expected and not (eid is None and action in ("memory_search", "memory_write")):

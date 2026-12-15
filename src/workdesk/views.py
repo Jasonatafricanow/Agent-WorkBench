@@ -178,7 +178,7 @@ def calendar(database: str | Path, *, actor: ActorContext, start: str, end: str,
 TIMELINE_KIND_GROUPS = {
     "progress": ("progress", "checkpoint_saved", "requester_note"),
     "state": ("state_changed", "created", "delayed"),
-    "handoff": ("handoff", "responsibility_changed", "executor_accepted",
+    "handoff": ("handoff", "responsibility_changed", "executor_accepted", "executor_resumed",
                 "human_action_requested", "human_action_responded"),
     "deliverable": ("deliverable_submitted", "deliverable_acknowledged", "deliverable_accepted",
                     "deliverable_rejected", "deliverable_review_required", "deliverable_registered",

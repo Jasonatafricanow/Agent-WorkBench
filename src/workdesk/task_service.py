@@ -2364,8 +2364,13 @@ class _Batch:
                 }
             elif not is_standing and job["status"] == "leased":
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=1800)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                self.c.execute("UPDATE wake_events SET lease_until=?,updated_at=? WHERE workspace_id=? AND id=?",
-                               (lease_until, self.now, self.ws, job["id"]))
+                self.c.execute(
+                    """UPDATE wake_events
+                       SET lease_until=CASE WHEN lease_until IS NULL OR lease_until < ? THEN ? ELSE lease_until END,
+                           updated_at=?
+                       WHERE workspace_id=? AND id=?""",
+                    (lease_until, lease_until, self.now, self.ws, job["id"]),
+                )
         return {"task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
                 "executor_id": self.actor.principal_id}
 
@@ -3642,8 +3647,313 @@ class _Batch:
             self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
                            (_text(op.get("next_action"), "next_action", required=True), self.ws, job["task_id"]))
             self.touched.setdefault(job["task_id"], job["version"])
+        if job["status"] == "leased" and not self._is_standing_card(job["task_id"]):
+            ext_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=3600)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.c.execute(
+                """UPDATE wake_events
+                   SET lease_until=CASE WHEN lease_until IS NULL OR lease_until < ? THEN ? ELSE lease_until END,
+                       updated_at=?
+                   WHERE workspace_id=? AND id=?""",
+                (ext_until, ext_until, self.now, self.ws, job["id"]),
+            )
         return {"task_id": job["task_id"], "assignment_id": job["id"], "checkpoint_id": res["checkpoint_id"],
                 "event_id": res["event_id"], "executor_id": self.actor.principal_id}
+
+    def op_executor_resume(self, op: dict, evidence: str) -> dict:
+        """Scoped interactive takeover for an eligible READY task without an active pending/leased wake.
+
+        Enforces ownership boundaries (self, pool:dev, or offline/unknown cross-device fallback with owner notice),
+        ADR-0007 self-loop circuit-breaker caps (at most 1 interactive rescue with explicit reason after loop_halted,
+        never resetting auto_continue_count/stuck_repeat_count), and atomic direct-to-leased wake creation so
+        headless wake_runner never races the interactive session.
+        """
+        from .executors import (
+            EXECUTOR_WAKE_ORIGINS,
+            POOL_DEV,
+            _is_review_only_executor,
+            _previous_task_executor,
+            build_dev_resume_payload,
+            heartbeats_map,
+            is_pool_id,
+        )
+
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+
+        hbs = heartbeats_map(self.c, self.ws, self.now)
+        actor_hb = hbs.get(self.actor.principal_id) or {}
+        if _is_review_only_executor(self.actor.principal_id, actor_hb):
+            raise Forbidden("只读审核执行器不可接手开发任务")
+
+        task_id = _text(op.get("task_id"), "task_id", required=True)
+        task = self.task({"task_id": task_id}, check_version=False)
+        if self._is_standing_card(task_id):
+            raise InvalidOperation("设备常驻开发进度卡无需主动接手，请直接向对应独立业务单操作", field="task_id")
+        if task["state"] != "READY":
+            raise InvalidOperation(
+                f"仅支持接手 READY 状态的任务（当前状态：{task['state']}）",
+                field="task_id",
+            )
+
+        resp = self.c.execute(
+            "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+            (self.ws, task_id),
+        ).fetchone()
+        if resp is None:
+            raise Forbidden("该任务尚未配置活跃执行归属，请先由老板派单")
+        if resp["autonomy_level"] == "human_executes":
+            raise Forbidden("该任务为人工执行模式（human_executes），执行器不可主动接手")
+
+        in_review = self.c.execute(
+            """SELECT 1 FROM deliverables
+               WHERE workspace_id=? AND task_id=? AND review_status='in_review' LIMIT 1""",
+            (self.ws, task_id),
+        ).fetchone()
+        if in_review is not None:
+            raise VersionConflict("该任务交付物正在审核中，请等待审单完成后再处理")
+
+        origin_marks = ",".join("?" * len(EXECUTOR_WAKE_ORIGINS))
+        active_wake = self.c.execute(
+            f"""SELECT id, status, host_run_ref FROM wake_events
+                WHERE workspace_id=? AND task_id=? AND origin IN ({origin_marks})
+                  AND status IN ('pending', 'leased')
+                ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+            (self.ws, task_id, *EXECUTOR_WAKE_ORIGINS),
+        ).fetchone()
+        if active_wake is not None:
+            raise VersionConflict(
+                f"该任务已有活跃派单（{active_wake['id']}，状态 {active_wake['status']}），"
+                "请通过 my_assignments 认领或等待当前执行结束"
+            )
+
+        latest_wake = self.c.execute(
+            f"""SELECT id, status, origin, host_run_ref, updated_at FROM wake_events
+                WHERE workspace_id=? AND task_id=? AND origin IN ({origin_marks})
+                ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+            (self.ws, task_id, *EXECUTOR_WAKE_ORIGINS),
+        ).fetchone()
+
+        pending_acceptance = self.c.execute(
+            """SELECT 1 FROM deliverables
+               WHERE workspace_id=? AND task_id=? AND status IN ('SUBMITTED', 'ACKNOWLEDGED') LIMIT 1""",
+            (self.ws, task_id),
+        ).fetchone()
+        if pending_acceptance is not None and latest_wake is not None and latest_wake["status"] == "completed":
+            raise InvalidOperation(
+                "该任务已提交交付物待老板验收，如需返工请由老板退回或重新派单",
+                field="task_id",
+            )
+
+        reason = _text(op.get("reason"), "reason")
+        assigned = resp["current_executor_id"]
+        prev_exec = _previous_task_executor(self.c, self.ws, task_id)
+        needs_owner_notice = False
+        cross_device = False
+
+        if assigned == self.actor.principal_id:
+            takeover_mode = "self"
+            cross_device = bool(prev_exec and prev_exec != self.actor.principal_id)
+        elif is_pool_id(assigned):
+            if assigned != POOL_DEV:
+                raise Forbidden(f"该任务归属非开发池（{assigned}），开发执行器不可接手")
+            takeover_mode = "pool"
+            cross_device = bool(prev_exec and prev_exec != self.actor.principal_id)
+        else:
+            primary_online = bool((hbs.get(assigned) or {}).get("online"))
+            last_wake_unknown = bool(latest_wake is not None and latest_wake["status"] == "unknown")
+            if primary_online and not last_wake_unknown:
+                raise Forbidden(
+                    f"该任务当前归属 {assigned}（在线且无未决失败派单），不能跨机抢单；"
+                    "请由原执行器 handoff_task 或在工作台改派"
+                )
+            if len(reason) < 4:
+                raise InvalidOperation("跨设备接手他机任务必须提供明确理由（reason，至少 4 字）", field="reason")
+            takeover_mode = "cross_device_fallback"
+            cross_device = True
+            needs_owner_notice = True
+
+        # ADR-0007 self-loop circuit-breaker & anti-spam guards (never reset auto_continue / stuck counters).
+        last_owner_row = self.c.execute(
+            """SELECT rowid, recorded_at FROM task_events
+               WHERE workspace_id=? AND task_id=? AND channel IN ('owner', 'cli', 'telegram')
+               ORDER BY rowid DESC LIMIT 1""",
+            (self.ws, task_id),
+        ).fetchone()
+        last_owner_rowid = int(last_owner_row["rowid"]) if last_owner_row else 0
+
+        latest_halt = self.c.execute(
+            """SELECT rowid, id, recorded_at FROM task_events
+               WHERE workspace_id=? AND task_id=? AND kind='loop_halted' AND rowid > ?
+               ORDER BY rowid DESC LIMIT 1""",
+            (self.ws, task_id, last_owner_rowid),
+        ).fetchone()
+        resumed_after_loop_halt = latest_halt is not None
+
+        if resumed_after_loop_halt:
+            if len(reason) < 4:
+                raise InvalidOperation(
+                    "接手已触发自 Loop 熔断（loop_halted）的任务必须提供明确原因（reason，至少 4 字）",
+                    field="reason",
+                )
+            since_halt = self.c.execute(
+                """SELECT COUNT(*) FROM task_events
+                   WHERE workspace_id=? AND task_id=? AND kind='executor_resumed' AND rowid > ?""",
+                (self.ws, task_id, int(latest_halt["rowid"])),
+            ).fetchone()[0]
+            if since_halt >= 1:
+                raise Forbidden(
+                    "该任务在自 Loop 熔断后已允许交互接手过 1 次，继续执行需老板在工作台或 Telegram 显式解锁重派"
+                )
+            needs_owner_notice = True
+        else:
+            recent_resumes = self.c.execute(
+                """SELECT recorded_at FROM task_events
+                   WHERE workspace_id=? AND task_id=? AND kind='executor_resumed' AND rowid > ?
+                   ORDER BY rowid DESC""",
+                (self.ws, task_id, last_owner_rowid),
+            ).fetchall()
+            if len(recent_resumes) >= 2:
+                raise Forbidden(
+                    "该任务在老板未重新介入前已自行接手 2 次，为防异常循环请由老板核对后重新派单"
+                )
+            if recent_resumes:
+                prev_dt = datetime.fromisoformat(recent_resumes[0]["recorded_at"][:-1])
+                now_dt = datetime.fromisoformat(self.now[:-1])
+                if (now_dt - prev_dt).total_seconds() < 60:
+                    raise Forbidden("同一任务 60 秒内不可重复接手，请稍后再试或由老板重新派单")
+
+        raw_lease = op.get("lease_seconds")
+        lease_sec = max(300, min(14400, int(raw_lease))) if type(raw_lease) is int else 7200
+        lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Mark superseded unknown dev wakes as failed so they do not clutter unknown_outcomes.
+        self.c.execute(
+            f"""UPDATE wake_events SET status='failed', lease_until=NULL, updated_at=?
+                WHERE workspace_id=? AND task_id=? AND origin IN ({origin_marks}) AND status='unknown'""",
+            (self.now, self.ws, task_id, *EXECUTOR_WAKE_ORIGINS),
+        )
+
+        eff_reason = reason or (
+            "跨设备接手离线/失败任务" if takeover_mode == "cross_device_fallback"
+            else ("认领公共池待办任务" if takeover_mode == "pool" else "交互式接手本机待办/失败任务")
+        )
+        resp_version = int(resp["version"])
+        if assigned != self.actor.principal_id:
+            resp_version += 1
+            self.c.execute(
+                """UPDATE task_responsibilities
+                   SET current_executor_id=?, version=?, updated_by_principal_id=?, updated_at=?
+                   WHERE workspace_id=? AND task_id=?""",
+                (self.actor.principal_id, resp_version, self.actor.principal_id, self.now, self.ws, task_id),
+            )
+            profile = self.s._profile(self.c, self.ws, resp["profile_id"]) if resp["profile_id"] else None
+            self._responsibility_event(
+                task_id, "delegated",
+                {"reason": eff_reason, "source_ref": latest_wake["id"] if latest_wake else task_id},
+                resp, self.actor.principal_id, resp["autonomy_level"], profile,
+            )
+
+        wake_id = self.s._new_id("wake")
+        run_ref = f"executor:{self.actor.principal_id}:{resp_version}"
+        wake_kind = "agent_handoff" if assigned != self.actor.principal_id else "responsibility_changed"
+        event_id = self.event(
+            task_id, "executor_resumed",
+            {"reason": eff_reason, "source_ref": wake_id},
+            evidence,
+            before={
+                "executor_id": assigned,
+                "prev_wake_id": latest_wake["id"] if latest_wake else None,
+                "prev_wake_status": latest_wake["status"] if latest_wake else None,
+                "loop_halted": resumed_after_loop_halt,
+            },
+            after={
+                "assignment_id": wake_id,
+                "executor_id": self.actor.principal_id,
+                "takeover_mode": takeover_mode,
+                "cross_device_handoff": cross_device,
+                "resumed_after_loop_halt": resumed_after_loop_halt,
+                "lease_until": lease_until,
+            },
+        )
+        # Insert directly as status='leased' (never 'pending') so headless wake_runner never races this session.
+        self.c.execute(
+            """INSERT INTO wake_events(
+                 id, workspace_id, task_id, origin, origin_event_id, kind, source_ref,
+                 status, attempts, lease_until, host_run_ref, cross_device_handoff,
+                 created_at, updated_at
+               ) VALUES(?,?,?,?,?,?,?,'leased',1,?,?,?,?,?)""",
+            (
+                wake_id, self.ws, task_id, "workbench.resume",
+                f"interactive-resume:{task_id}:{event_id}",
+                wake_kind, f"workdesk://assignment/{task_id}",
+                lease_until, run_ref, 1 if cross_device else 0,
+                self.now, self.now,
+            ),
+        )
+        self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, task_id))
+        self.event(
+            task_id, "state_changed",
+            {"reason": f"交互式执行器主动接手任务（{eff_reason}）", "source_ref": wake_id},
+            evidence, before={"state": "READY"}, after={"state": "DOING"},
+        )
+
+        if needs_owner_notice:
+            prow_new = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                      (self.actor.principal_id,)).fetchone()
+            prow_old = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                      (assigned,)).fetchone()
+            new_name = prow_new["display_name"] if prow_new else self.actor.principal_id
+            old_name = prow_old["display_name"] if prow_old else assigned
+            tags = []
+            if takeover_mode == "cross_device_fallback":
+                tags.append("跨设备备机接手")
+            if resumed_after_loop_halt:
+                tags.append("自 Loop 熔断后单次救场")
+            tag_str = " + ".join(tags) or "交互式接手"
+            notice_lines = [
+                f"[交互接手提醒 · {tag_str}]",
+                f"任务：{task['title']}（{task_id}）",
+                f"接手执行器：{new_name}",
+            ]
+            if assigned != self.actor.principal_id:
+                notice_lines.append(f"原归属：{old_name}")
+            notice_lines.append(f"理由：{eff_reason}")
+            if resumed_after_loop_halt:
+                notice_lines.append("说明：未重置熔断计数，本轮若仍未结单将需您亲自在工作台解锁重派。")
+            self._enqueue_owner_notice(
+                task_id, "\n".join(notice_lines),
+                dedupe_key=f"exec-resume:{wake_id}",
+                kind="executor_resumed",
+            )
+
+        proj_row = self.c.execute(
+            "SELECT title FROM projects WHERE workspace_id=? AND id=?",
+            (self.ws, task["project_id"]),
+        ).fetchone() if task["project_id"] else None
+        latest_checkpoint, resume_context = build_dev_resume_payload(self.c, self.ws, task_id)
+        return {
+            "task_id": task_id,
+            "assignment_id": wake_id,
+            "executor_id": self.actor.principal_id,
+            "event_id": event_id,
+            "title": task["title"],
+            "goal": task["goal"],
+            "next_action": task["next_action"],
+            "done_summary": task["done_summary"],
+            "project_id": task["project_id"],
+            "project_title": proj_row["title"] if proj_row else None,
+            "priority": task["priority"],
+            "state": "DOING",
+            "takeover_mode": takeover_mode,
+            "previous_executor_id": assigned,
+            "cross_device_handoff": cross_device,
+            "resumed_from_wake_id": latest_wake["id"] if latest_wake else None,
+            "resumed_after_loop_halt": resumed_after_loop_halt,
+            "owner_notified": needs_owner_notice,
+            "lease_until": lease_until,
+            "latest_checkpoint": latest_checkpoint,
+            "resume_context": resume_context,
+        }
 
     def op_executor_handoff(self, op: dict, evidence: str) -> dict:
         from .executors import assignment

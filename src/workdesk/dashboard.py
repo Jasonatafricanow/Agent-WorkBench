@@ -392,6 +392,7 @@ KIND_LABELS = {
     "step_verified": "子步骤合规通过", "dependency_auto_unlocked": "依赖自动解锁",
     "deliverable_brief_updated": "更新简报", "deliverable_superseded": "已覆盖归档",
     "executor_unavailable_fallback": "自动切流", "executor_run_failed": "执行异常",
+    "executor_resumed": "交互接手",
 }
 
 STEP_KIND_BADGES = {
