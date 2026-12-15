@@ -157,6 +157,15 @@ details.dlv-more>summary::-webkit-details-marker{display:none}
 details.dlv-more[open]>summary{color:var(--ink);border-color:var(--pb-accent)}
 .dlv-more-body{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;padding:6px 8px;background:var(--pb-surface-alt);border:1px solid var(--line);border-radius:var(--pb-r)}
 .muted-btn{font-size:12px;color:var(--muted)}
+a.detail-link{display:inline-flex;align-items:center;font-size:12.5px;padding:4px 10px;border:1px solid var(--line);border-radius:var(--pb-r);color:var(--muted);text-decoration:none;white-space:nowrap}
+a.detail-link:hover{color:var(--pb-accent);border-color:var(--pb-accent)}
+.boss-brief{margin:6px 0 2px;padding:8px 11px;background:var(--pb-bg);border:1px solid var(--pb-line);border-radius:var(--pb-r);font-size:13px;line-height:1.55;color:var(--pb-ink);display:flex;flex-direction:column;gap:3px}
+.boss-brief .bb-line{display:grid;grid-template-columns:4.2em minmax(0,1fr);gap:6px;align-items:baseline}
+.boss-brief .bb-k{font-size:12px;color:var(--pb-muted);font-weight:600;white-space:nowrap}
+.boss-brief .bb-v{overflow-wrap:anywhere}
+.boss-brief .bb-res .bb-k{color:var(--pb-accent)}
+.boss-brief .bb-warn .bb-k{color:var(--pb-warn)}
+.boss-brief .bb-ok .bb-k{color:var(--pb-ok)}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
 .cmd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}
@@ -372,8 +381,8 @@ KIND_LABELS = {
 }
 
 STEP_KIND_BADGES = {
-    "deliverable": ("📦 最终交付任务", "do"),
-    "internal_step": ("⚙️ 内部子步骤", ""),
+    "deliverable": ("最终交付任务", "do"),
+    "internal_step": ("内部子步骤", ""),
 }
 
 
@@ -398,6 +407,127 @@ def _review_badge(d: dict, chip_cls: str = "wd-chip") -> str:
         return ""
     lbl, cls = REVIEW_STATUS_BADGES[st]
     return f" <span class='{chip_cls} {cls}'>{escape(lbl)}</span>"
+
+
+def _strip_jargon_for_boss(text: str) -> str:
+    """Strip internal IDs, file paths, git hashes, URLs, and reviewer boilerplate for plain-Chinese boss briefs."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = re.sub(r"\[([^\]]+)\]\((?:https?|file)://[^)]+\)", r"\1", s)
+    s = re.sub(r"(?:https?|file)://\S+", "", s)
+    s = re.sub(r"[（(]\s*(?:task|dlv|rev|wake|chk|hum|apr|prj)-[a-zA-Z0-9_-]+\s*[）)]", "", s)
+    s = re.sub(r"\b(?:task|dlv|rev|wake|chk|hum|apr|prj)-[a-zA-Z0-9_-]{6,}\b", "", s)
+    s = re.sub(r"\bgit:[A-Za-z0-9_./@-]+\b", "", s)
+    s = re.sub(r"\b[0-9a-f]{7,40}(?:\.\.[0-9a-f]{7,40})?\b", "", s)
+    s = re.sub(r"[（(]\s*(?:origin/[a-zA-Z0-9_/-]+|v\d+(?:\.\d+)*)\s*[）)]", "", s)
+    s = re.sub(r"(?:[A-Za-z]:\\[^\s，。；、）)]+|/(?:vol\d+|var|etc|usr|home|xiyue|app|tmp)/[^\s，。；、）)]+)", "", s)
+    s = re.sub(r"\bassets/[A-Za-z0-9_.-]+\.(?:js|css)\b", "", s)
+    s = re.sub(r"[\*`#]+", "", s)
+    s = re.sub(r"[（(]\s*[，,·|/：:\s]*[）)]", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" ··|-：:，,；;")
+    return s
+
+
+def _clip_clause(text: str, limit: int) -> str:
+    s = _strip_jargon_for_boss(text)
+    if len(s) <= limit:
+        return s
+    cut = s[:limit]
+    for sep in ("。", "；", "，", " "):
+        idx = cut.rfind(sep)
+        if idx >= max(10, limit // 2):
+            return cut[:idx].rstrip("，；。 ") + "…"
+    return cut.rstrip("，；。 ") + "…"
+
+
+def _extract_boss_done_line(done_summary: str, dlv_title: str, task_title: str) -> str:
+    blocks = _split_progress_blocks(done_summary or "")
+    candidate = ""
+    if blocks:
+        newest = blocks[0]
+        for ln in newest.splitlines():
+            clean_ln = ln.strip().lstrip("-•· ")
+            m = re.match(r"^(?:做了什么|本次完成|完成内容|已完成|【完成】|结果)[：:]\s*(.+)$", clean_ln)
+            if m:
+                candidate = m.group(1)
+                break
+        if not candidate:
+            for ln in newest.splitlines():
+                clean_ln = ln.strip().lstrip("-•· ")
+                if not clean_ln or clean_ln.startswith(("来源时间", "交付物", "产物", "commit", "git:", "http")):
+                    continue
+                if re.match(r"^【[^】]+】$", clean_ln):
+                    continue
+                candidate = clean_ln
+                break
+    cleaned = _strip_jargon_for_boss(candidate)
+    if not cleaned:
+        dlv_clean = _strip_jargon_for_boss(dlv_title)
+        task_clean = _strip_jargon_for_boss(task_title)
+        cleaned = dlv_clean if (dlv_clean and dlv_clean != task_clean) else "已完成本项改动并提交结果"
+    return _clip_clause(cleaned, 52)
+
+
+def _extract_boss_why_line(task_goal: str, display_title: str) -> str:
+    why = _strip_jargon_for_boss(task_goal)
+    if not why:
+        return ""
+    title_clean = _strip_jargon_for_boss(display_title)
+    if why == title_clean or (len(title_clean) >= 8 and why.startswith(title_clean[:10])):
+        return ""
+    return _clip_clause(why, 40)
+
+
+def _extract_boss_outcome_line(d: dict) -> tuple[str, str]:
+    """Return (plain_chinese_outcome, css_cls) strictly concise for boss scanning."""
+    st = (d.get("review_status") or "none").strip()
+    rev = d.get("latest_review") or {}
+    issues = rev.get("issues") or []
+    rw = int(d.get("rework_count") or 0)
+    rw_txt = f"（已自动返工 {rw} 轮）" if rw > 0 else ""
+
+    if st == "passed":
+        return (f"自动审核通过{rw_txt}，可直接确认结案。", "bb-ok")
+    if st == "in_review":
+        return ("已提交，自动审核正在核验中。", "bb-res")
+    if st == "conditional":
+        first_issue = _strip_jargon_for_boss(issues[0].get("title", "")) if issues else ""
+        low_blob = f"{first_issue} {rev.get('summary', '')}".lower()
+        if any(k in low_blob for k in ("超时", "timeout", "冷启动")):
+            return ("已交付，但自动审核超时未复测，需你确认。", "bb-warn")
+        if first_issue:
+            return (f"已交付，审核提示：{_clip_clause(first_issue, 30)}。", "bb-warn")
+        return ("已交付，审核有条件通过，待你最终拍板。", "bb-warn")
+    if st == "failed":
+        first_issue = _strip_jargon_for_boss(issues[0].get("title", "")) if issues else ""
+        if first_issue:
+            return (f"自动审核未通过：{_clip_clause(first_issue, 30)}。", "bb-warn")
+        return ("自动审核未通过，建议打回返工或点详情查看。", "bb-warn")
+    return ("已提交待确认，可点看详情核对。", "bb-res")
+
+
+def _render_boss_deliverable_brief(d: dict, display_title: str) -> str:
+    """Render a <=150-char jargon-free 3-line summary (为什么 / 做了啥 / 结果) for the homepage."""
+    why = _extract_boss_why_line(d.get("task_goal") or "", display_title)
+    did = _extract_boss_done_line(d.get("task_done_summary") or "", d.get("title") or "", d.get("task_title") or "")
+    res_txt, res_cls = _extract_boss_outcome_line(d)
+    # Enforce strict <=150-char total plain text across all lines
+    budget = 132
+    if len(why) + len(did) + len(res_txt) > budget:
+        rem = max(20, budget - len(res_txt))
+        if why:
+            why_cap = min(len(why), max(18, rem // 3))
+            why = _clip_clause(why, why_cap)
+            did = _clip_clause(did, max(20, rem - len(why)))
+        else:
+            did = _clip_clause(did, rem)
+    rows: list[str] = []
+    if why:
+        rows.append(f"<div class='bb-line'><span class=bb-k>为什么</span><span class=bb-v>{escape(why)}</span></div>")
+    rows.append(f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{escape(did)}</span></div>")
+    rows.append(f"<div class='bb-line {res_cls}'><span class=bb-k>结果</span><span class=bb-v>{escape(res_txt)}</span></div>")
+    return f"<div class=boss-brief>{''.join(rows)}</div>"
 
 
 def _review_summary_card(d: dict, names: dict) -> str:
@@ -1365,31 +1495,22 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         return _row("", f"{e(h['title'])}{auto}", " <span class=sep>·</span> ".join(parts), act, detail + atts_html, stacked=True)
 
     def deliverable_item(d):
-        lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
-        ref_str = d.get("artifact_ref") or ""
-        ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
-                    if ref_str.startswith(("http://", "https://")) else e(ref_str))
         meta = task_meta.get(d["task_id"])
+        href = _task_href(d["task_id"])
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
                                        task_state=meta.get("state", ""), draft=d["status"] == "DRAFT",
-                                       review_status=d.get("review_status") or "none")
+                                       review_status=d.get("review_status") or "none",
+                                       compact=True, detail_href=url_for(f"/task/{d['task_id']}"))
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
-        atts_html = render_inline_attachments(_atts_for_dlv(d["task_id"], d["id"]))
-        rev_html = _review_summary_card(d, names)
-        rw = int(d.get("rework_count") or 0)
-        rw_chip = f" <span class='wd-chip warn'>已自动返工 {rw} 轮</span>" if rw > 0 else ""
-        sk_chip = (" " + _step_kind_badge(d.get("step_kind"), "wd-chip")) if d.get("step_kind") else ""
-        task_title = (d.get("task_title") or "").strip()
-        meta_bits = []
-        if task_title and task_title != (d.get("title") or "").strip():
-            meta_bits.append(f"任务：{e(task_title)}")
-        if ref_html:
-            meta_bits.append(f"产物：{ref_html}")
-        meta_line = " <span class=sep>·</span> ".join(meta_bits)
-        title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
-                 f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>"
-                 f"{sk_chip}{_review_badge(d, 'wd-chip')}{rw_chip}")
-        return _row("ok" if d.get("review_status") == "passed" else "", title, meta_line, act, rev_html + atts_html, stacked=bool(act))
+        raw_title = (d.get("task_title") or d.get("title") or "未命名任务").strip()
+        clean_title = _strip_jargon_for_boss(raw_title) or raw_title
+        badge = _review_badge(d, "wd-chip")
+        if not badge:
+            lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
+            badge = f" <span class='wd-chip {cls}'>{e(lbl)}</span>"
+        title = f"<a href='{href}'>{e(clean_title)}</a>{badge}"
+        brief_html = _render_boss_deliverable_brief(d, clean_title)
+        return _row("ok" if d.get("review_status") == "passed" else "", title, "", act, brief_html, stacked=bool(act))
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
@@ -1420,14 +1541,18 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         return _row("alert", f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a>", meta, act, detail)
 
     def agent_review_item(item):
-        who = _clean_display_name(names.get(item.get("executor_id"), item.get("executor_id") or "Agent"))
-        blocks = _split_progress_blocks(item.get("done_summary") or "")
-        detail = _render_handin_card(blocks[0]) if blocks else ""
+        clean_title = _strip_jargon_for_boss(item.get("title") or "") or item.get("title") or "未命名任务"
+        did = _extract_boss_done_line(item.get("done_summary") or "", "", clean_title)
+        detail = (
+            "<div class=boss-brief>"
+            f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{e(did)}</span></div>"
+            "<div class='bb-line bb-ok'><span class=bb-k>结果</span><span class=bb-v>执行方已汇报完工，待你确认结案。</span></div>"
+            "</div>"
+        )
         act = (rework_task_form(owner_csrf, item["id"], item["version"], back=back, task_state=item["state"])
                if owner_csrf else "")
-        title = f"<a href='{_task_href(item['id'])}'>{e(item['title'])}</a> <span class='wd-chip ok'>已汇报待验收</span>"
-        meta = f"执行：{e(who)} <span class=sep>·</span> 汇报于 {e(_local(item.get('reported_at'), tz))}"
-        return _row("ok", title, meta, act, detail, stacked=True)
+        title = f"<a href='{_task_href(item['id'])}'>{e(clean_title)}</a> <span class='wd-chip ok'>已汇报待验收</span>"
+        return _row("ok", title, "", act, detail, stacked=True)
 
     # Humanize wake_events whose auto-wake did not confirm: show actual task title + cause, never raw wake-xxx
     def unknown_item(u):

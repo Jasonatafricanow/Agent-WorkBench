@@ -406,7 +406,8 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
-                            *, task_state: str = "", draft: bool = False, review_status: str = "none") -> str:
+                            *, task_state: str = "", draft: bool = False, review_status: str = "none",
+                            compact: bool = False, detail_href: str = "") -> str:
     if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
         done_btn = ("<button class=primary name=accept_done value=1>拍板签收并结案</button>"
                     if task_state != "DONE" else "")
@@ -459,8 +460,11 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
         )
     rework = (f"<form method=post action='{_ops_action()}' class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
-              "<input type=text name=reason placeholder='打回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
+              "<input type=text name=reason placeholder='打回原因（留空不发）' required maxlength=500>"
               "<button class=danger>打回返工</button></form>")
+    detail_link = f"<a class='btn detail-link' href='{e(detail_href)}'>看详情</a>" if detail_href else ""
+    if compact:
+        return f"<div class=dlv-actions>{primary_accept}{rework}{detail_link}</div>"
     more_html = (f"<details class=dlv-more><summary>更多操作</summary><div class=dlv-more-body>{''.join(secondary_forms)}</div></details>"
                  if secondary_forms else "")
     return f"<div class=dlv-actions>{primary_accept}{rework}{more_html}</div>"

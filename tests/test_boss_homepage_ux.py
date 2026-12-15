@@ -39,10 +39,13 @@ class BossHomepageUxTest(unittest.TestCase):
         self.actor = ActorContext("ws", "owner", "owner", "cli")
 
     def test_boss_review_section_is_above_focus_and_unknown_and_stats_are_clickable(self):
+        import re
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
-                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
-                   VALUES('t-cond','ws','owner','上线 MCP 徽章与上架','DOING',1,1,?,?)""",
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,goal,done_summary,state,priority,version,created_at,updated_at)
+                   VALUES('t-cond','ws','owner','上线 MCP 徽章与上架','让公开 MCP 仓库能被官方目录和评级平台搜到',
+                          '做了什么：已把四个公开仓库上架到官方目录并补齐开源协议与安全补丁（dlv-e2a1ffc0c42e49d1846c0509b040508c，git:0116636..b6f9df9，/vol1/1000/xiyue-home/pi/service/nano-banana-image.mjs）',
+                          'DOING',1,1,?,?)""",
                 (NOW, NOW),
             )
             c.execute(
@@ -52,7 +55,7 @@ class BossHomepageUxTest(unittest.TestCase):
             )
             c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
-                   VALUES('dlv-cond','ws','t-cond','4 个 MCP 仓库上架 (v1)','https://registry.example/mcp','SUBMITTED',1,'code','conditional',?,?)""",
+                   VALUES('dlv-cond','ws','t-cond','4 个 MCP 仓库上架 (v1)','NAS trim-012b:/vol1/1000/xiyue-home/pi/service/nano-banana-image.mjs | https://registry.example/mcp','SUBMITTED',1,'code','conditional',?,?)""",
                 (NOW, NOW),
             )
             c.execute(
@@ -72,13 +75,27 @@ class BossHomepageUxTest(unittest.TestCase):
         pos_unknown = html.index("结果不明、需要核对")
         self.assertLess(pos_review, pos_next)
         self.assertLess(pos_next, pos_unknown)
-        # 3. Clean boss-first action button and tucked secondary controls
-        self.assertIn("拍板签收并结案", html)
-        self.assertIn("打回返工", html)
-        self.assertIn("更多操作", html)
-        self.assertIn("任务：上线 MCP 徽章与上架", html)
+        # 3. Homepage card shows <=150-char jargon-free 3-line boss brief (no paths/hashes/IDs/URLs)
+        sec_start = html.index("id='sec-review-pending'")
+        sec_end = html.index("</section>", sec_start)
+        rev_html = html[sec_start:sec_end]
+        self.assertIn("拍板签收并结案", rev_html)
+        self.assertIn("打回返工", rev_html)
+        self.assertIn("看详情", rev_html)
+        self.assertIn("为什么", rev_html)
+        self.assertIn("做了啥", rev_html)
+        self.assertIn("结果", rev_html)
+        self.assertNotIn("/vol1/1000/", rev_html)
+        self.assertNotIn("0116636", rev_html)
+        self.assertNotIn("dlv-e2a1ffc", rev_html)
+        self.assertNotIn("https://registry.example", rev_html)
+        self.assertNotIn("最终交付任务", rev_html)
+        m_brief = re.search(r"<div class=boss-brief>(.*?)</div></div><div class=wd-r>", rev_html, re.S)
+        self.assertIsNotNone(m_brief)
+        plain_brief = re.sub(r"<[^>]+>", "", m_brief.group(1))
+        self.assertLessEqual(len(plain_brief), 150, f"brief too long ({len(plain_brief)}): {plain_brief}")
         # 4. Zero emoji in review badges/buttons
-        for em in ("✅", "🔍", "🟡", "❌", "🔄"):
+        for em in ("✅", "🔍", "🟡", "❌", "🔄", "📦", "⚙️"):
             self.assertNotIn(em, html)
 
     def test_unknown_outcomes_filters_done_standing_superseded_and_shows_rich_context(self):

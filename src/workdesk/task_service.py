@@ -475,7 +475,8 @@ class SqliteTaskService:
                        WHERE workspace_id=? AND status='open' ORDER BY due_at IS NULL, due_at LIMIT ?""",
                     (ws, limit))],
                 "deliverables_pending": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
-                    """SELECT d.id,d.task_id,t.title AS task_title,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
+                    """SELECT d.id,d.task_id,t.title AS task_title,t.goal AS task_goal,t.done_summary AS task_done_summary,
+                              d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
                               d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
                               t.step_kind
                        FROM deliverables d
