@@ -135,5 +135,20 @@ class MobileHubApiTest(unittest.TestCase):
         self.assertIsNone(t_dis["today"]["triage"])
 
 
+        # Owner direct confirm_deliverable_close MUST succeed on conditional / unreviewed deliverables
+        self._seed_deliverable("t-cond", "d-cond", "有条件通过单")
+        res_conf = self.app.mobile_action({"action": "confirm_deliverable_close", "deliverable_id": "d-cond"})
+        self.assertTrue(res_conf["ok"])
+        self.assertTrue(res_conf["closed"])
+        self.assertEqual(res_conf["task_state"], "DONE")
+
+        # Architecture snapshot returns 5 loop stages, devices, reviewer info
+        arch = self.app.mobile_architecture()
+        self.assertTrue(arch["ok"])
+        self.assertEqual(len(arch["loop_stages"]), 5)
+        self.assertIn("reviewer", arch)
+        self.assertIn("devices", arch)
+
+
 if __name__ == "__main__":
     unittest.main()

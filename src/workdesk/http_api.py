@@ -1148,13 +1148,54 @@ class WorkbenchApp:
             did = str(body.get("deliverable_id") or "").strip()
             if not did:
                 raise InvalidOperation("deliverable_id is required", field="deliverable_id")
-            res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
-                "op": "owner_confirm_and_close", "deliverable_id": did, **base,
-                "reason": reason or "手机端一键确认收货并结案",
-            }])[0]
+            with closing(connect(self.db)) as conn:
+                drow = conn.execute(
+                    """SELECT d.id, d.task_id, d.status, d.review_status, t.version, t.state
+                       FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                       WHERE d.workspace_id=? AND d.id=?""",
+                    (ws, did),
+                ).fetchone()
+                if drow is None:
+                    raise NotFound("deliverable not found")
+                other_open = conn.execute(
+                    """SELECT COUNT(*) FROM deliverables
+                       WHERE workspace_id=? AND task_id=? AND id<>? AND status NOT IN ('ACCEPTED','REJECTED')""",
+                    (ws, drow["task_id"], did),
+                ).fetchone()[0]
+            if drow["review_status"] == "passed":
+                res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
+                    "op": "owner_confirm_and_close", "deliverable_id": did, **base,
+                    "reason": reason or "手机端一键确认收货并结案",
+                }])[0]
+                return {"ok": True, "action": action, "deliverable_id": did,
+                        "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
+                        "task_state": res.get("task_state"), "today": self.mobile_today()}
+            # Owner direct sign-off for conditional / unreviewed deliverables (parity with Web UI homepage)
+            ops_sign: list[dict[str, Any]] = []
+            if drow["status"] != "ACCEPTED":
+                ops_sign.append({
+                    "op": "update_deliverable",
+                    "deliverable_id": did,
+                    "task_id": drow["task_id"],
+                    "expected_version": int(drow["version"]),
+                    "status": "ACCEPTED",
+                    "reason": reason or "主人在手机端直接拍板签收",
+                    **base,
+                })
+            will_close = drow["state"] not in ("DONE", "CANCELLED") and int(other_open or 0) == 0
+            if will_close:
+                ops_sign.append({
+                    "op": "transition",
+                    "task_id": drow["task_id"],
+                    "to": "DONE",
+                    "reason": reason or "主人手机端拍板签收并结案",
+                    **base,
+                })
+            if ops_sign:
+                self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops_sign)
             return {"ok": True, "action": action, "deliverable_id": did,
-                    "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
-                    "task_state": res.get("task_state"), "today": self.mobile_today()}
+                    "task_id": drow["task_id"], "closed": will_close,
+                    "task_state": "DONE" if will_close else drow["state"], "today": self.mobile_today()}
         if action == "reject_deliverable":
             did = str(body.get("deliverable_id") or "").strip()
             if not did:
@@ -1202,6 +1243,7 @@ class WorkbenchApp:
                 "reason": reason or "手机端归档：已由后续处理覆盖", **base,
             }])
             return {"ok": True, "action": action, "task_id": tid, "today": self.mobile_today()}
+
         if action == "merge_tasks":
             target_tid = str(body.get("target_task_id") or "").strip()
             if not tid or not target_tid:
@@ -1305,6 +1347,235 @@ class WorkbenchApp:
         self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops)
         return {"ok": True, "action": action, "task_id": tid, "today": self.mobile_today()}
 
+
+
+    def mobile_architecture(self) -> dict[str, Any]:
+        """Real-time loop architecture, multi-device executor health, Auto-Reviewer stats, and live blockers."""
+        from contextlib import closing
+        from datetime import datetime, timedelta, timezone
+        from .executors import roster_details
+        from .insights import doing_stagnation
+        from .storage import connect
+
+        now = self.clock()
+        ws = self.owner_actor.workspace_id
+        ov = self.tasks.overview(actor=self.owner_actor, limit=100)
+        stale = doing_stagnation(self.db, actor=self.owner_actor, now=now)
+        roster = roster_details(self.db, self.owner_actor, now=now).get("agents") or []
+
+        now_dt = datetime.fromisoformat(now[:-1] + "+00:00") if now.endswith("Z") else datetime.fromisoformat(now)
+        since_24h = (now_dt - timedelta(hours=24)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        since_7d = (now_dt - timedelta(days=7)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with closing(connect(self.db)) as conn:
+            task_titles = {
+                r["id"]: r["title"]
+                for r in conn.execute("SELECT id, title FROM tasks WHERE workspace_id=?", (ws,))
+            }
+            inbox_ready_n = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE workspace_id=? AND state IN ('INBOX','READY')", (ws,)
+            ).fetchone()[0]
+            doing_n = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE workspace_id=? AND state='DOING'", (ws,)
+            ).fetchone()[0]
+            done_24h_n = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE workspace_id=? AND state='DONE' AND updated_at>=?",
+                (ws, since_24h),
+            ).fetchone()[0]
+            active_wakes = [dict(r) for r in conn.execute(
+                """SELECT id, task_id, origin, status, host_run_ref, updated_at
+                   FROM wake_events WHERE workspace_id=? AND status IN ('pending','leased')
+                   ORDER BY updated_at DESC LIMIT 40""",
+                (ws,),
+            )]
+            recent_failed_wakes = [dict(r) for r in conn.execute(
+                """SELECT w.id, w.task_id, w.origin, w.status, w.host_run_ref, w.updated_at,
+                          (SELECT e.reason FROM task_events e
+                           WHERE e.workspace_id=w.workspace_id AND e.task_id=w.task_id
+                             AND e.kind IN ('executor_run_failed','executor_unavailable_fallback','review_failed')
+                           ORDER BY e.recorded_at DESC LIMIT 1) AS last_err_reason,
+                          (SELECT e.after_json FROM task_events e
+                           WHERE e.workspace_id=w.workspace_id AND e.task_id=w.task_id
+                             AND e.kind IN ('executor_run_failed','executor_unavailable_fallback','review_failed')
+                           ORDER BY e.recorded_at DESC LIMIT 1) AS last_err_json
+                   FROM wake_events w
+                   WHERE w.workspace_id=? AND w.status IN ('failed','unknown') AND w.updated_at>=?
+                   ORDER BY w.updated_at DESC LIMIT 12""",
+                (ws, since_24h),
+            )]
+            review_rows = conn.execute(
+                """SELECT verdict, COUNT(*) AS cnt FROM deliverable_reviews
+                   WHERE workspace_id=? AND created_at>=? GROUP BY verdict""",
+                (ws, since_7d),
+            ).fetchall()
+            latest_rev_at = conn.execute(
+                "SELECT MAX(created_at) FROM deliverable_reviews WHERE workspace_id=?", (ws,)
+            ).fetchone()[0] or ""
+
+        review_counts = {r["verdict"]: int(r["cnt"]) for r in review_rows}
+        pending_review_wakes = [w for w in active_wakes if w.get("origin") in ("workbench.review", "workbench.triage")]
+        running_exec_wakes = [w for w in active_wakes if w.get("origin") not in ("workbench.review", "workbench.triage")]
+
+        def _device_group(label: str, pid: str, name: str) -> str:
+            raw = f"{label} {pid} {name}".lower()
+            if "thinkpad" in raw:
+                return "ThinkPad"
+            if "jscsr" in raw:
+                return "JSCSR"
+            if "nas" in raw or "trim" in raw:
+                return "NAS"
+            return label or "其他节点"
+
+        devices_map: dict[str, list[dict[str, Any]]] = {}
+        reviewer_agents: list[dict[str, Any]] = []
+        for ag in roster:
+            pid = ag.get("principal_id") or ""
+            dname = ag.get("display_name") or pid
+            dlabel = ag.get("device_label") or ""
+            grp = _device_group(dlabel, pid, dname)
+            is_rev = ("review" in pid.lower()) or ("reviewer" in dname.lower())
+            active_tid = ag.get("active_task_id") or ""
+            recent_run = ag.get("recent_run") or {}
+            last_note = ""
+            if isinstance(recent_run, dict):
+                err = str(recent_run.get("error") or recent_run.get("summary") or "").strip()
+                if err:
+                    last_note = err[:160]
+            item = {
+                "principal_id": pid,
+                "display_name": dname,
+                "client": ag.get("client") or "",
+                "device": grp,
+                "online": bool(ag.get("online")),
+                "runner_status": ag.get("runner_status") or "offline",
+                "wake_enabled": bool(ag.get("wake_enabled")),
+                "last_seen_at": ag.get("last_seen_at") or "",
+                "active_task_id": active_tid,
+                "active_task_title": task_titles.get(active_tid, ""),
+                "is_reviewer": is_rev,
+                "last_note": last_note,
+            }
+            devices_map.setdefault(grp, []).append(item)
+            if is_rev:
+                reviewer_agents.append(item)
+
+        devices_list = [
+            {
+                "name": grp,
+                "online_count": sum(1 for x in ags if x["online"]),
+                "total_count": len(ags),
+                "agents": ags,
+            }
+            for grp, ags in sorted(
+                devices_map.items(),
+                key=lambda kv: {"ThinkPad": 0, "JSCSR": 1, "NAS": 2}.get(kv[0], 9),
+            )
+        ]
+
+        blockers: list[dict[str, Any]] = []
+        seen_blocker_keys: set[str] = set()
+        for w in recent_failed_wakes:
+            tid = w.get("task_id") or ""
+            key_b = f"wake:{tid}:{w.get('origin')}"
+            if key_b in seen_blocker_keys:
+                continue
+            seen_blocker_keys.add(key_b)
+            why = (w.get("last_err_reason") or "").strip()[:160] or "自动执行异常退出或结果待核对"
+            raw_err = w.get("last_err_json")
+            if raw_err and why == "自动执行异常退出或结果待核对":
+                try:
+                    pe = json.loads(raw_err)
+                    reason_txt = str(pe.get("reason") or pe.get("error") or pe.get("summary") or "").strip()
+                    if reason_txt:
+                        why = reason_txt[:160]
+                except ValueError:
+                    pass
+            where = "独立审单" if w.get("origin") in ("workbench.review", "workbench.triage") else "自动执行"
+            blockers.append({
+                "kind": w.get("status") or "failed",
+                "where": where,
+                "task_id": tid,
+                "title": task_titles.get(tid, tid or "未知任务"),
+                "reason": why,
+                "at": w.get("updated_at") or "",
+            })
+        for st in stale[:5]:
+            tid = st.get("id") or st.get("task_id") or ""
+            if tid and f"stale:{tid}" not in seen_blocker_keys:
+                seen_blocker_keys.add(f"stale:{tid}")
+                blockers.append({
+                    "kind": "stale",
+                    "where": "执行停滞",
+                    "task_id": tid,
+                    "title": st.get("title") or task_titles.get(tid, tid),
+                    "reason": "处于 DOING 但较久无进展更新",
+                    "at": st.get("updated_at") or "",
+                })
+
+        dlv_pending_n = len(ov.get("deliverables_pending") or [])
+        needs_me_n = len(ov.get("my_approvals") or []) + len(ov.get("my_human_actions") or [])
+        rev_online = any(r["online"] for r in reviewer_agents)
+        exec_online = any(x["online"] and not x["is_reviewer"] for d in devices_list for x in d["agents"])
+
+        loop_stages = [
+            {
+                "id": "intake",
+                "title": "1. 下单与排期",
+                "owner": "主人 / 溪月",
+                "count": int(inbox_ready_n),
+                "status": "ok",
+                "detail": f"待开始队列 {inbox_ready_n} 项",
+            },
+            {
+                "id": "execute",
+                "title": "2. 双机执行",
+                "owner": "ThinkPad / JSCSR Agent",
+                "count": int(doing_n),
+                "status": "error" if not exec_online else ("busy" if running_exec_wakes else "ok"),
+                "detail": f"进行中 {doing_n} · 活跃唤醒 {len(running_exec_wakes)}" + ("" if exec_online else " · 无在线执行器"),
+            },
+            {
+                "id": "review",
+                "title": "3. 独立审单",
+                "owner": "Auto-Reviewer",
+                "count": len(pending_review_wakes),
+                "status": "warn" if (not rev_online and dlv_pending_n > 0) else ("busy" if pending_review_wakes else "ok"),
+                "detail": ("在线" if rev_online else "离线") + f" · 排队 {len(pending_review_wakes)} · 近7日通过 {review_counts.get('approved', 0)} / 有条件 {review_counts.get('conditional', 0)}",
+            },
+            {
+                "id": "boss",
+                "title": "4. 老板拍板",
+                "owner": "中枢 / 工作台",
+                "count": dlv_pending_n + needs_me_n,
+                "status": "warn" if (dlv_pending_n + needs_me_n) > 0 else "ok",
+                "detail": f"待验收 {dlv_pending_n} · 待答复/审批 {needs_me_n}",
+            },
+            {
+                "id": "memory",
+                "title": "5. 结案与记忆沉淀",
+                "owner": "MR-Mem / Statebar",
+                "count": int(done_24h_n),
+                "status": "ok",
+                "detail": f"近 24 小时结案 {done_24h_n} 项",
+            },
+        ]
+
+        return {
+            "ok": True,
+            "now": now,
+            "devices": devices_list,
+            "loop_stages": loop_stages,
+            "blockers": blockers[:10],
+            "reviewer": {
+                "online": rev_online,
+                "pending_queue": len(pending_review_wakes),
+                "passed_7d": review_counts.get("approved", 0),
+                "conditional_7d": review_counts.get("conditional", 0),
+                "rejected_7d": review_counts.get("rejected", 0),
+                "latest_at": latest_rev_at,
+                "agents": reviewer_agents,
+            },
+        }
 
 _PWA_ICON_CACHE: dict[int, bytes] = {}
 _PWA_ICON_SVG = (
@@ -1469,6 +1740,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
                 try:
                     return self._send(200, app.mobile_today())
+                except WorkbenchError as exc:
+                    return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
+            if route == "/api/mobile/architecture":
+                if not app.check_owner_api(self.headers.get("Authorization")):
+                    return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
+                try:
+                    return self._send(200, app.mobile_architecture())
                 except WorkbenchError as exc:
                     return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
             if route not in ("/", "/dashboard", *pages) and not route.startswith("/task/"):
