@@ -75,25 +75,25 @@ class BossHomepageUxTest(unittest.TestCase):
         pos_unknown = html.index("结果不明、需要核对")
         self.assertLess(pos_review, pos_next)
         self.assertLess(pos_next, pos_unknown)
-        # 3. Homepage card shows <=150-char jargon-free 3-line boss brief (no paths/hashes/IDs/URLs)
+        # 3. Homepage card shows <=120-char jargon-free 1-2 line boss brief (no broken 为什么 / paths / hashes / code ids)
         sec_start = html.index("id='sec-review-pending'")
         sec_end = html.index("</section>", sec_start)
         rev_html = html[sec_start:sec_end]
         self.assertIn("拍板签收并结案", rev_html)
         self.assertIn("打回返工", rev_html)
         self.assertIn("看详情", rev_html)
-        self.assertIn("为什么", rev_html)
+        self.assertNotIn("为什么", rev_html)
         self.assertIn("做了啥", rev_html)
-        self.assertIn("结果", rev_html)
+        self.assertIn("怎么验", rev_html)
+        self.assertIn("线上链接", rev_html)
         self.assertNotIn("/srv/example/", rev_html)
         self.assertNotIn("0116636", rev_html)
         self.assertNotIn("dlv-e2a1ffc", rev_html)
-        self.assertNotIn("https://registry.example", rev_html)
         self.assertNotIn("最终交付任务", rev_html)
         m_brief = re.search(r"<div class=boss-brief>(.*?)</div></div><div class=wd-r>", rev_html, re.S)
         self.assertIsNotNone(m_brief)
         plain_brief = re.sub(r"<[^>]+>", "", m_brief.group(1))
-        self.assertLessEqual(len(plain_brief), 150, f"brief too long ({len(plain_brief)}): {plain_brief}")
+        self.assertLessEqual(len(plain_brief), 120, f"brief too long ({len(plain_brief)}): {plain_brief}")
         # 4. Zero emoji in review badges/buttons
         for em in ("✅", "🔍", "🟡", "❌", "🔄", "📦", "⚙️"):
             self.assertNotIn(em, html)
@@ -199,12 +199,12 @@ class BossHomepageUxTest(unittest.TestCase):
     def test_boss_brief_prefers_parse_handin_done_over_step_lines(self):
         handin_block = (
             "做了什么：1) 调研现状：实测 google-ai-ultra OAuth 不支持 gemini-nano-banana-3。\n"
-            "结果：已为溪月解锁并上线轻量生图工具，支持纯文生图与读取人像参考图生成一致自拍，已实测跑通。"
+            "结果：已为溪月（xiyue-pi）解锁并上线轻量生图工具 xiyue_image_gen（接入 Nano Banana 3），支持纯文生图与读取人像参考图生成一致自拍，已实测跑通。"
         )
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
-                """INSERT INTO tasks(id,workspace_id,requester_id,title,done_summary,state,priority,version,created_at,updated_at)
-                   VALUES('t-nb','ws','owner','为溪月解锁轻量生图工具',?,'DOING',1,1,?,?)""",
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,goal,done_summary,state,priority,version,created_at,updated_at)
+                   VALUES('t-nb','ws','owner','为溪月解锁轻量生图工具','在保留 xiyue-pi 瘦身后精简前缀的前提下接入生图',?,'DOING',1,1,?,?)""",
                 (handin_block, NOW, NOW),
             )
             c.execute(
@@ -218,6 +218,28 @@ class BossHomepageUxTest(unittest.TestCase):
         rev_html = html[sec_start:sec_end]
         self.assertIn("已为溪月解锁并上线轻量生图工具", rev_html)
         self.assertNotIn("1) 调研现状", rev_html)
+        self.assertNotIn("xiyue_image_gen", rev_html)
+        self.assertNotIn("xiyue-pi", rev_html)
+        self.assertNotIn("前提下", rev_html)
+        self.assertNotIn("尚未自动审核", rev_html)
+
+    def test_explicit_boss_summary_and_verify_hint_render_directly(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-exp','ws','owner','溪月生图能力','DOING',1,1,?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,boss_summary,verify_hint,created_at,updated_at)
+                   VALUES('dlv-exp','ws','t-exp','生图工具','nas:xiyue','SUBMITTED',1,'code','none',
+                          '给溪月接上了生图功能，支持文生图和按底图画自拍。',
+                          '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。',?,?)""",
+                (NOW, NOW),
+            )
+        html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        self.assertIn("给溪月接上了生图功能，支持文生图和按底图画自拍。", html)
+        self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", html)
 
 
 if __name__ == "__main__":
