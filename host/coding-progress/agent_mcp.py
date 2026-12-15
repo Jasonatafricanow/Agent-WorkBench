@@ -129,12 +129,16 @@ def server(agent):
         @mcp.tool()
         def submit_review(assignment_id: str, verdict: str, summary: str,
                           checks: list[dict] | None = None, issues: list[dict] | None = None,
-                          report_ref: str = "", reviewer_model: str = "", review_id: str = "") -> dict:
+                          report_ref: str = "", reviewer_model: str = "", review_id: str = "",
+                          boss_why: str = "", boss_what: str = "", boss_verify: str = "") -> dict:
             """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
             verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
             passed/conditional keeps it SUBMITTED for the owner's final confirmation).
             checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
-            issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}."""
+            issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}.
+            boss_why: ONE plain-Chinese sentence (<=35 chars) explaining WHY this task was done for the boss homepage (no code/paths/IDs).
+            boss_what: ONE plain-Chinese sentence (<=50 chars) explaining WHAT was actually delivered & verified (no function names/hashes/paths).
+            boss_verify: ONE plain-Chinese sentence (<=50 chars) telling the boss the exact 10-second action to test & sign off (e.g., '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收')."""
             config = settings()
             key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
             payload = {
@@ -149,6 +153,12 @@ def server(agent):
                 payload["report_ref"] = report_ref.strip()
             if reviewer_model.strip():
                 payload["reviewer_model"] = reviewer_model.strip()
+            if boss_why.strip():
+                payload["boss_why"] = boss_why.strip()
+            if boss_what.strip():
+                payload["boss_what"] = boss_what.strip()
+            if boss_verify.strip():
+                payload["boss_verify"] = boss_verify.strip()
             return http_call(config, agent, "submit_review", payload)
 
         return mcp

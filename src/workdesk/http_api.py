@@ -1378,8 +1378,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "submit_review":
                             op = {"op": "executor_submit_review", "evidence_type": "reported_third_party",
-                                  **{k: body[k] for k in ("assignment_id", "verdict", "summary", "checks",
-                                                          "issues", "report_ref", "reviewer_model") if k in body}}
+                                  **{k: body[k] for k in ("assignment_id", "verdict", "summary",
+                                                          "boss_why", "boss_what", "boss_verify",
+                                                          "checks", "issues", "report_ref", "reviewer_model") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})

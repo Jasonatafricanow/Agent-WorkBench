@@ -241,6 +241,140 @@ class BossHomepageUxTest(unittest.TestCase):
         self.assertIn("给溪月接上了生图功能，支持文生图和按底图画自拍。", html)
         self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", html)
 
+    def test_autoreviewer_boss_brief_takes_priority_on_homepage_and_telegram(self):
+        from workdesk import DelegationProfileAdmin
+        from workdesk.executors import REPORT_WORK_CLASS, inbox, register
+        from workdesk.reviews import format_review_notice
+
+        register(self.db, "ws", "dev1", "Antigravity (dev1)", "a" * 40)
+        register(self.db, "ws", "reviewer", "Auto-Reviewer", "r" * 40)
+        DelegationProfileAdmin(self.db, clock=lambda: NOW).publish(
+            owner=self.actor,
+            work_class=REPORT_WORK_CLASS,
+            max_autonomy_level="agent_supervised",
+            allowed_actions=[],
+        )
+        created = self.svc.apply(
+            actor=self.actor,
+            idempotency_key="create-rev-test",
+            operations=[
+                {
+                    "op": "create_task",
+                    "ref": "t1",
+                    "title": "为溪月解锁轻量生图工具",
+                    "goal": "旧的复杂背景目标文本",
+                    "state": "READY",
+                    "priority": 1,
+                    "evidence_type": "explicit_user",
+                    "source_ref": "owner:test",
+                    "reason": "create",
+                },
+                {
+                    "op": "assign_responsibility",
+                    "task_id": "$t1",
+                    "executor_id": "dev1",
+                    "work_class": REPORT_WORK_CLASS,
+                    "autonomy_level": "agent_supervised",
+                    "allowed_actions": [],
+                    "evidence_type": "explicit_user",
+                    "source_ref": "owner:test",
+                    "reason": "assign",
+                },
+            ],
+        )
+        tid = created[0]["task_id"]
+        dev_actor = ActorContext("ws", "dev1", "editor", "executor")
+        aid = inbox(self.db, dev_actor, now=NOW)["assignments"][0]["assignment_id"]
+        self.svc.apply(
+            actor=dev_actor,
+            idempotency_key="claim-rev-test",
+            operations=[{"op": "executor_receipt", "assignment_id": aid, "action": "claim", "evidence_type": "system"}],
+        )
+        sub = self.svc.apply(
+            actor=dev_actor,
+            idempotency_key="sub-rev-test",
+            operations=[
+                {
+                    "op": "executor_submit_deliverable",
+                    "assignment_id": aid,
+                    "title": "生图工具部署",
+                    "artifact_ref": "nas:xiyue",
+                    "summary": "很长很长的旧技术交付描述",
+                    "boss_summary": "旧的执行方摘要",
+                    "verify_hint": "旧的验收提示",
+                    "kind": "code",
+                    "executor_model": "claude-opus-5-5-high",
+                    "evidence_type": "reported_third_party",
+                }
+            ],
+        )[0]
+        rev_aid = sub["review_wake_event_id"]
+
+        rev_actor = ActorContext("ws", "reviewer", "editor", "executor")
+        _, rev_res = self.svc.apply(
+            actor=rev_actor,
+            idempotency_key="rev-boss-brief-1",
+            operations=[
+                {"op": "executor_receipt", "assignment_id": rev_aid, "action": "claim", "evidence_type": "system"},
+                {
+                    "op": "executor_submit_review",
+                    "assignment_id": rev_aid,
+                    "verdict": "passed",
+                    "summary": "技术复核全部通过，容器健康且双模式生图实测成功。",
+                    "checks": [{"item": "服务健康检查", "result": "pass", "evidence": "200 OK"}],
+                    "issues": [],
+                    "boss_why": "让溪月能在聊天里直接按你的要求画自拍和场景图。",
+                    "boss_what": "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。",
+                    "boss_verify": "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。",
+                    "evidence_type": "reported_third_party",
+                },
+            ],
+        )
+        self.assertEqual(rev_res["verdict"], "passed")
+        with closing(sqlite3.connect(self.db)) as c:
+            c.row_factory = sqlite3.Row
+            row = c.execute("SELECT * FROM deliverable_reviews WHERE deliverable_id=?", (sub["deliverable_id"],)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["boss_why"], "让溪月能在聊天里直接按你的要求画自拍和场景图。")
+            self.assertEqual(row["boss_what"], "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。")
+            self.assertEqual(row["boss_verify"], "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。")
+            review_obj = dict(row)
+            review_obj["checks"] = json.loads(review_obj["checks_json"])
+            review_obj["issues"] = json.loads(review_obj["issues_json"])
+            outbox_row = c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            self.assertIsNotNone(outbox_row)
+            outbox_text = json.loads(outbox_row["payload_json"])["text"]
+
+        html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        sec_start = html.index("id='sec-review-passed'")
+        sec_end = html.index("</section>", sec_start)
+        rev_html = html[sec_start:sec_end]
+        self.assertIn("为什么", rev_html)
+        self.assertIn("让溪月能在聊天里直接按你的要求画自拍和场景图。", rev_html)
+        self.assertIn("给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", rev_html)
+        self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", rev_html)
+        self.assertNotIn("旧的执行方摘要", rev_html)
+
+        for notice in (
+            outbox_text,
+            format_review_notice(
+                "为溪月解锁轻量生图工具",
+                "生图工具部署",
+                1,
+                "Auto-Reviewer",
+                review_obj,
+                deliverable_summary="很长很长的旧技术交付描述",
+                artifact_ref="nas:xiyue",
+            ),
+        ):
+            self.assertIn("为什么做：\n让溪月能在聊天里直接按你的要求画自拍和场景图。", notice)
+            self.assertIn("做了什么：\n给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", notice)
+            self.assertIn("需要你检查：\n给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", notice)
+            self.assertNotIn("很长很长的旧技术交付描述", notice)
+
 
 if __name__ == "__main__":
     unittest.main()
