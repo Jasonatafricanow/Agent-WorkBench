@@ -287,8 +287,8 @@ class DeliverableReviewFlowTests(Base):
         self.call("agent", "report", assignment_id=job["assignment_id"], idempotency_key="lp-rep1",
                   text="v1 submitted", final=True)
         rj1, = self.call("reviewer", "inbox")["assignments"]
-        self.assertEqual(rj1["review_context"]["review_budget"]["idle_timeout_s"], 120)
-        self.assertEqual(rj1["review_context"]["review_budget"]["total_timeout_s"], 300)
+        self.assertEqual(rj1["review_context"]["review_budget"]["idle_timeout_s"], 180)
+        self.assertEqual(rj1["review_context"]["review_budget"]["total_timeout_s"], 480)
         rev1 = self.call("reviewer", "submit_review", assignment_id=rj1["assignment_id"], idempotency_key="lp-rev1",
                          verdict="failed", summary="缺少边界校验",
                          checks=[{"item": "边界测试", "result": "fail", "evidence": "缺空输入用例"}],
@@ -347,7 +347,11 @@ class DeliverableReviewFlowTests(Base):
         payload = json.loads(notices[0][0])
         self.assertTrue(payload.get("one_click_accept"))
         self.assertEqual(payload.get("deliverable_id"), did)
-        self.assertIn(f"/accept {did}", payload["text"])
+        self.assertIn("做了什么：", payload["text"])
+        self.assertIn("交付了什么：", payload["text"])
+        self.assertIn("需要你检查：", payload["text"])
+        self.assertNotIn("执行：", payload["text"])
+        self.assertNotIn("合规：", payload["text"])
         markup = build_telegram_reply_markup(payload)
         self.assertEqual(markup["inline_keyboard"][0][0]["callback_data"], f"accept:{did}")
         card = build_outbound_card_payload("ws", {"delivery_id": "del-1", "task_id": tid}, payload, "bot", "100", "99")

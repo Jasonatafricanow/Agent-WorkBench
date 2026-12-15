@@ -57,8 +57,8 @@ class GovernancePolicyUnitTests(unittest.TestCase):
         self.assertEqual(solo.review_policy.fallback_when_unknown, "gemini-4-neon-medium")
         self.assertEqual(solo.review_policy.auto_review_kinds, frozenset({"code", "deploy"}))
         self.assertEqual(solo.review_policy.max_rework_rounds, 2)
-        self.assertEqual(solo.review_policy.review_budget.idle_timeout_s, 120)
-        self.assertEqual(solo.review_policy.review_budget.total_timeout_s, 300)
+        self.assertEqual(solo.review_policy.review_budget.idle_timeout_s, 180)
+        self.assertEqual(solo.review_policy.review_budget.total_timeout_s, 480)
 
     def test_single_field_overrides_and_invariants(self):
         custom = policy_for_mode(
@@ -146,7 +146,7 @@ class GovernancePolicyUnitTests(unittest.TestCase):
             self.assertEqual(out["governance_mode"], "team")
             self.assertEqual(out["review_policy"]["max_rework_rounds"], 3)
             self.assertEqual(out["review_policy"]["review_budget"]["idle_timeout_s"], 90)
-            self.assertEqual(out["review_policy"]["review_budget"]["total_timeout_s"], 300)
+            self.assertEqual(out["review_policy"]["review_budget"]["total_timeout_s"], 480)
 
             # Subsequent partial update preserves prior review_policy fields
             pol2 = set_workspace_policy(db, "corp", review_policy={"default_model": "gemini-4-carbon-low"})

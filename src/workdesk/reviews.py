@@ -218,6 +218,19 @@ def latest_reviews_map(conn, workspace_id: str, deliverable_ids: list[str]) -> d
     return out
 
 
+def _trim_clean(text: str, limit: int) -> str:
+    """Trim prose cleanly at sentence/clause boundaries without slicing mid-word."""
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= limit:
+        return clean
+    window = clean[:limit]
+    for sep in ("。", "；", "！", "？", "\n", "，", "; "):
+        cut = window.rfind(sep)
+        if cut >= limit // 2:
+            return window[: cut + (1 if sep != "\n" else 0)].rstrip()
+    return window.rstrip("，,;；:： ") + "…"
+
+
 def format_review_notice(
     task_title: str,
     dlv_title: str,
@@ -226,6 +239,7 @@ def format_review_notice(
     review: dict[str, Any],
     *,
     deliverable_id: str = "",
+    deliverable_summary: str = "",
     artifact_ref: str = "",
     submitter_name: str = "",
     escalated: bool = False,
@@ -234,44 +248,78 @@ def format_review_notice(
     one_click_hint: bool = False,
     previous_reviews: list[dict[str, Any]] | None = None,
 ) -> str:
+    """Format a concise, boss-first delivery card: 做了什么 / 交付了什么 / 需要你检查 (zero emoji, zero metadata clutter)."""
+    del reviewer_name, submitter_name, deliverable_id, one_click_hint  # metadata lives in task detail card
     verdict = review["verdict"]
     if verdict == "failed" and escalated:
-        head = f"[返工已达上限] {rework_count}/{max_rework_rounds} 次 · 待老板拍板"
+        tag = f"[返工已达上限 · 待拍板] ({rework_count}/{max_rework_rounds} 次)"
     else:
-        head = {
-            "passed": "[合规已过] 待老板最终确认",
-            "conditional": "[有条件通过] 附风险清单 · 待老板拍板",
-            "failed": "[审核未通过] 已自动退回返工",
+        tag = {
+            "passed": "[合规已过 · 待签收]",
+            "conditional": "[待拍板 · 有条件通过]",
+            "failed": "[已退回返工]",
         }.get(verdict, "[审核完成]")
-    c = review.get("counts") or {}
-    model = f" · {review['reviewer_model']}" if review.get("reviewer_model") else ""
-    lines = [
-        f"{head}：{dlv_title} (v{revision})",
-        f"任务：{task_title}",
-    ]
-    if submitter_name:
-        lines.append(f"执行：{submitter_name}")
-    lines.append(f"合规：{reviewer_name}{model}")
+
+    clean_task = " ".join(str(task_title or "").split()).strip()
+    clean_dlv = " ".join(str(dlv_title or "").split()).strip()
+    header_title = clean_task or clean_dlv or "未命名任务"
+    lines = [f"{tag} {header_title} (v{revision})"]
+
+    # 1. 做了什么
+    what_done = _trim_clean(deliverable_summary, 220) if deliverable_summary else _trim_clean(review.get("summary") or "", 200)
+    if what_done:
+        lines.extend(["", f"做了什么：\n{what_done}"])
+
+    # 2. 交付了什么
+    delivered_parts: list[str] = []
+    if clean_dlv and clean_dlv != clean_task and not clean_dlv.startswith(clean_task):
+        delivered_parts.append(clean_dlv[:100])
     if artifact_ref:
-        lines.append(f"产物：{artifact_ref[:200]}")
-    lines.append(
-        f"核验：通过 {c.get('pass', 0)} / 警示 {c.get('warn', 0)} / 失败 {c.get('fail', 0)} / 待核 {c.get('unknown', 0)}"
-    )
-    lines.append(f"结论：{review['summary'][:240]}")
-    issues = review.get("issues") or []
-    if issues:
-        top = "；".join(f"[{i.get('severity', 'medium')}] {i.get('title', '')[:60]}" for i in issues[:3])
-        lines.append(f"问题（共 {len(issues)} 条）：{top}")
+        delivered_parts.append(str(artifact_ref).strip()[:220])
+    if review.get("report_ref"):
+        delivered_parts.append(f"审核报告：{str(review['report_ref']).strip()[:160]}")
+    if delivered_parts:
+        lines.extend(["", "交付了什么：\n" + " | ".join(delivered_parts)])
+
+    # 3. 需要你检查
+    sev_map = {"high": "高风险", "medium": "需核对", "low": "提示"}
+    check_items: list[str] = []
+    seen_titles: set[str] = set()
+    for iss in (review.get("issues") or [])[:3]:
+        sev = sev_map.get(str(iss.get("severity") or "medium").lower(), "需核对")
+        t = _trim_clean(iss.get("title") or "", 90)
+        if t and t not in seen_titles:
+            seen_titles.add(t)
+            check_items.append(f"[{sev}] {t}")
+    if len(check_items) < 3:
+        for chk in (review.get("checks") or []):
+            res = str(chk.get("result") or "").lower()
+            if res not in ("fail", "warn", "unknown"):
+                continue
+            item_txt = _trim_clean(chk.get("item") or "", 80)
+            if not item_txt or item_txt in seen_titles:
+                continue
+            seen_titles.add(item_txt)
+            prefix = "未通过" if res == "fail" else ("注意" if res == "warn" else "待核")
+            check_items.append(f"{prefix}：{item_txt}")
+            if len(check_items) >= 3:
+                break
+
+    if check_items:
+        numbered = "\n".join(f"{idx}. {item}" for idx, item in enumerate(check_items, 1))
+        lines.extend(["", f"需要你检查：\n{numbered}"])
+    elif verdict == "passed":
+        lines.extend(["", "需要你检查：\n合规已全项复核通过，无待核风险，确认无异议直接签收即可。"])
+    else:
+        fallback = _trim_clean(review.get("summary") or "", 180)
+        if fallback:
+            lines.extend(["", f"需要你检查：\n{fallback}"])
+
     if escalated and previous_reviews:
         hist = " | ".join(
             f"v{pr.get('deliverable_revision', '?')}:{pr.get('verdict', '')}"
             for pr in previous_reviews[:4]
         )
-        lines.append(f"历次审核：{hist}")
-    if review.get("report_ref"):
-        lines.append(f"报告：{review['report_ref'][:200]}")
-    if verdict == "passed" and deliverable_id and one_click_hint:
-        lines.append(f"操作：点下方按钮签收/返工，或直接回复本条写批示（/accept {deliverable_id}）")
-    elif verdict == "conditional" or escalated:
-        lines.append("操作：点下方按钮拍板签收/打回返工，或直接回复本条写老板批示。")
+        lines.extend(["", f"历次审核：{hist}"])
+
     return "\n".join(lines)

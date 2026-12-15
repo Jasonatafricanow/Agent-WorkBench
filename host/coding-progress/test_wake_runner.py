@@ -286,7 +286,7 @@ class WakeRunnerTests(unittest.TestCase):
             self.assertEqual(cwd, str(root))
             self.assertIn("--resume", cmd)
             self.assertEqual(cmd[cmd.index("--resume") + 1], "conv-123")
-            self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "180s")
+            self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "210s")
             wrap_cfg = json.loads((state / "agy-wrapup-settings.json").read_text(encoding="utf-8"))
             allow = wrap_cfg["permissions"]["allow"]
             self.assertIn("mcp(workbench-dev/*)", allow)
