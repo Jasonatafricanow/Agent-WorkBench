@@ -317,4 +317,12 @@ def _lookup_outbound_card(conn, *, workspace_id: str, platform: str, bot_id: str
         """SELECT kind, task_id, human_request_id, approval_id, assignment_id, delivery_id, deliverable_id, created_at
            FROM outbound_cards WHERE workspace_id=? AND platform=? AND bot_id=? AND chat_id=? AND message_id=?""",
         (workspace_id, platform, bot_id, str(chat_id), str(message_id))).fetchone()
+    if row is None:
+        # Outbox dispatcher may register cards under the binding's bot_id (e.g. 'default'/'companion')
+        # while the companion gateway queries with its own bot_id (e.g. 'xiyue'). Fall back within the same chat.
+        row = conn.execute(
+            """SELECT kind, task_id, human_request_id, approval_id, assignment_id, delivery_id, deliverable_id, created_at
+               FROM outbound_cards WHERE workspace_id=? AND platform=? AND chat_id=? AND message_id=?
+               ORDER BY created_at DESC LIMIT 1""",
+            (workspace_id, platform, str(chat_id), str(message_id))).fetchone()
     return dict(row) if row else None

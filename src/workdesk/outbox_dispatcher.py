@@ -9,6 +9,7 @@ callback in `delivery_callbacks`, and `/v1/delivery/callbacks/flush` (or direct
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import socket
@@ -90,24 +91,74 @@ def _tg_opener(proxy: str = "") -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
-def build_telegram_reply_markup(payload: dict) -> dict | None:
-    """Attach a Telegram inline sign-off button for compliance-passed deliverables."""
+def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) -> dict | None:
+    """Attach targeted Telegram inline controls matching the exact WorkBench notice kind."""
     if not isinstance(payload, dict):
         return None
+    if payload.get("kind") == "mr_proactive":
+        return None
+    tid = str(payload.get("task_id") or task_id or "").strip()
+    tid_ok = bool(tid and len(tid) <= 55)
     did = str(payload.get("deliverable_id") or "").strip()
-    if payload.get("one_click_accept") and did and len(did) <= 55:
-        return {"inline_keyboard": [[{"text": "✅ 确认收货并结案", "callback_data": f"accept:{did}"}]]}
+    verdict = str(payload.get("verdict") or "").strip().lower()
+    escalated = bool(payload.get("escalated"))
+    owner_decision = bool(
+        payload.get("one_click_accept")
+        or payload.get("owner_decision_needed")
+        or verdict in ("passed", "conditional")
+        or escalated
+    )
+    if did and len(did) <= 55 and owner_decision:
+        if payload.get("one_click_accept") or verdict == "passed":
+            accept_btn = {"text": "✅ 确认收货并结案", "callback_data": f"accept:{did}"}
+        elif verdict == "conditional":
+            accept_btn = {"text": "✅ 拍板签收", "callback_data": f"accept:{did}"}
+        else:
+            accept_btn = {"text": "✅ 强行拍板签收", "callback_data": f"wb:do:{did}"}
+        row1 = [accept_btn]
+        if tid_ok:
+            row1.append({"text": "🔁 打回返工", "callback_data": f"wb:tr:{tid}"})
+        rows = [row1]
+        if tid_ok:
+            rows.append([
+                {"text": "✍️ 写批示", "callback_data": f"wb:tn:{tid}"},
+                {"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"},
+            ])
+        return {"inline_keyboard": rows}
+    hid = str(payload.get("human_action_id") or payload.get("human_request_id") or "").strip()
+    if hid and len(hid) <= 55:
+        row1 = [{"text": "✍️ 回复这条", "callback_data": f"wb:hr:{hid}"}]
+        if tid_ok:
+            row1.append({"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"})
+        return {"inline_keyboard": [row1]}
+    aid = str(payload.get("approval_id") or "").strip()
+    if aid and len(aid) <= 52:
+        rows = [[
+            {"text": "✅ 批准", "callback_data": f"wb:apr:1:{aid}"},
+            {"text": "⛔ 拒绝", "callback_data": f"wb:apr:0:{aid}"},
+        ]]
+        if tid_ok:
+            rows.append([{"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"}])
+        return {"inline_keyboard": rows}
+    if tid_ok:
+        return {"inline_keyboard": [[
+            {"text": "✍️ 写批示", "callback_data": f"wb:tn:{tid}"},
+            {"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"},
+        ]]}
     return None
 
 
 def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "",
-            reply_markup: dict | None = None) -> str:
+            reply_markup: dict | None = None, disable_web_page_preview: bool = True,
+            sent_ids: list[str] | None = None) -> str:
     opener = _tg_opener(proxy)
     parts = _split_for_telegram(text)
     first_message_id = ""
     for idx, part in enumerate(parts):
         prefix = f"({idx + 1}/{len(parts)}) " if len(parts) > 1 else ""
         payload_dict: dict[str, Any] = {"chat_id": chat_id, "text": prefix + part}
+        if disable_web_page_preview:
+            payload_dict["disable_web_page_preview"] = True
         if reply_markup and idx == len(parts) - 1:
             payload_dict["reply_markup"] = reply_markup
         body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
@@ -120,8 +171,11 @@ def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "",
             data = json.loads(resp.read().decode("utf-8"))
             if not data.get("ok"):
                 raise RuntimeError("telegram api returned ok=false")
+            mid = str(data["result"]["message_id"])
+            if sent_ids is not None:
+                sent_ids.append(mid)
             if not first_message_id:
-                first_message_id = str(data["result"]["message_id"])
+                first_message_id = mid
     return first_message_id
 
 
@@ -150,6 +204,8 @@ def tg_send_with_attachments(
     attachments: list[dict],
     *,
     proxy: str = "",
+    reply_markup: dict | None = None,
+    sent_ids: list[str] | None = None,
 ) -> str:
     opener = _tg_opener(proxy)
     first_id = ""
@@ -158,6 +214,7 @@ def tg_send_with_attachments(
         cut = text.rfind("\n", 0, _TG_CAPTION) or text.rfind(" ", 0, _TG_CAPTION) or _TG_CAPTION
         caption, overflow = text[:cut].rstrip(), text[cut:].lstrip()
     unsent: list[dict] = []
+    prepared: list[tuple[dict, str, str, str, bytes, str]] = []
     for idx, att in enumerate(attachments):
         kind = att.get("kind") or "document"
         verb = "sendPhoto" if kind == "photo" else "sendDocument"
@@ -189,11 +246,16 @@ def tg_send_with_attachments(
         if data is None:
             unsent.append(att)
             continue
+        ctype = ("image/" + (suffix.lstrip(".") or "jpeg")) if kind == "photo" else "application/octet-stream"
+        prepared.append((att, verb, field, filename or "attachment", data, ctype))
+    will_send_tail = bool(overflow or unsent or not prepared)
+    for idx, (att, verb, field, filename, data, ctype) in enumerate(prepared):
         fields = {"chat_id": chat_id}
         if idx == 0 and caption:
             fields["caption"] = caption
-        ctype = ("image/" + (suffix.lstrip(".") or "jpeg")) if kind == "photo" else "application/octet-stream"
-        body, content_type = _multipart(fields, [(field, filename or "attachment", data, ctype)])
+        if reply_markup and not will_send_tail and idx == len(prepared) - 1:
+            fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        body, content_type = _multipart(fields, [(field, filename, data, ctype)])
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{bot_token}/{verb}",
             data=body,
@@ -204,8 +266,11 @@ def tg_send_with_attachments(
                 result = json.loads(resp.read().decode("utf-8"))
                 if not result.get("ok"):
                     raise RuntimeError("telegram api returned ok=false")
+                mid = str(result["result"]["message_id"])
+                if sent_ids is not None:
+                    sent_ids.append(mid)
                 if not first_id:
-                    first_id = str(result["result"]["message_id"])
+                    first_id = mid
         except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, OSError):
             unsent.append(att)
     tail = overflow
@@ -215,7 +280,14 @@ def tg_send_with_attachments(
             return f"（附件未能上传：{a.get('kind', 'file')} {hint}）"
         tail = (tail + "\n" + "\n".join(_label(a) for a in unsent)).strip()
     if not first_id or tail:
-        msg_id = tg_send(bot_token, chat_id, tail or text, proxy=proxy) if proxy else tg_send(bot_token, chat_id, tail or text)
+        kwargs: dict[str, Any] = {}
+        if proxy:
+            kwargs["proxy"] = proxy
+        if reply_markup:
+            kwargs["reply_markup"] = reply_markup
+        if sent_ids is not None:
+            kwargs["sent_ids"] = sent_ids
+        msg_id = tg_send(bot_token, chat_id, tail or text, **kwargs)
         if not first_id:
             first_id = msg_id
     return first_id
@@ -416,20 +488,34 @@ def dispatch_once(
         attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
         try:
             full_text = format_telegram_text(payload, text)
-            reply_markup = build_telegram_reply_markup(payload)
+            reply_markup = build_telegram_reply_markup(payload, task_id=item.get("task_id"))
+            sent_ids: list[str] = []
+            send_params = inspect.signature(tg_send).parameters
+            supports_sent_ids = "sent_ids" in send_params
+            supports_markup = "reply_markup" in send_params
             if attachments:
-                msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments, proxy=proxy)
-            elif reply_markup:
-                msg_id = tg_send(token, chat_id, full_text, proxy=proxy, reply_markup=reply_markup)
+                att_params = inspect.signature(tg_send_with_attachments).parameters
+                att_kwargs: dict[str, Any] = {"proxy": proxy}
+                if "reply_markup" in att_params:
+                    att_kwargs["reply_markup"] = reply_markup
+                if "sent_ids" in att_params:
+                    att_kwargs["sent_ids"] = sent_ids
+                msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments, **att_kwargs)
             else:
-                msg_id = tg_send(token, chat_id, full_text, proxy=proxy)
+                send_kwargs: dict[str, Any] = {"proxy": proxy}
+                if reply_markup and supports_markup:
+                    send_kwargs["reply_markup"] = reply_markup
+                if supports_sent_ids:
+                    send_kwargs["sent_ids"] = sent_ids
+                msg_id = tg_send(token, chat_id, full_text, **send_kwargs)
             delivered_at = utc_now()
             if not is_proactive:
-                try:
-                    card_body = build_outbound_card_payload(workspace, item, payload, bot_id, chat_id, msg_id)
-                    _wb_post(wb_url, wb_token, "/v1/intake/outbound_card", card_body)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"outbound_card registration failed for {did}: {exc}", file=sys.stderr)
+                for registered_mid in (sent_ids or [msg_id]):
+                    try:
+                        card_body = build_outbound_card_payload(workspace, item, payload, bot_id, chat_id, registered_mid)
+                        _wb_post(wb_url, wb_token, "/v1/intake/outbound_card", card_body)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"outbound_card registration failed for {did} ({registered_mid}): {exc}", file=sys.stderr)
             _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
                 "workspace_id": workspace,
                 "delivery_id": did,

@@ -504,7 +504,9 @@ class AlwaysOnP0Tests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c:
             apr_notice = c.execute("SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
                                    (f"approval:{apr_id}",)).fetchone()[0]
-        self.assertIn(f"/approve {apr_id}", apr_notice)
+        apr_payload = json.loads(apr_notice)
+        self.assertEqual(apr_payload.get("approval_id"), apr_id)
+        self.assertIn("待审批", apr_payload.get("text", ""))
 
         # Forged companion decide without recorded owner Telegram message fails with 422
         st_bad, _, _ = self._req(
@@ -578,7 +580,9 @@ class AlwaysOnP0Tests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c:
             hum_notice = c.execute("SELECT payload_json FROM delivery_outbox WHERE dedupe_key=?",
                                    (f"human:{hum_id}",)).fetchone()[0]
-        self.assertIn(f"/reply {hum_id}", hum_notice)
+        hum_payload = json.loads(hum_notice)
+        self.assertEqual(hum_payload.get("human_action_id"), hum_id)
+        self.assertIn("回复", hum_payload.get("text", ""))
 
         if node_bin and wb_mjs.is_file():
             script2 = (
