@@ -916,6 +916,119 @@ class WorkbenchApp:
         )
         deferred_next = [t for t in raw_next if _is_deferred(t)]
         focus = ov.get("focus") or {}
+
+        import re as _re
+        url_re = _re.compile(r"https?://[^\s|<>\"')]+")
+
+        def _extract_url(ref: str) -> str:
+            m = url_re.search(ref or "")
+            return m.group(0).rstrip(".,;:") if m else ""
+
+        task_title_map: dict[str, str] = {}
+        extra_tids = (
+            {a.get("task_id") for a in (ov.get("my_approvals") or []) if a.get("task_id")}
+            | {h.get("task_id") for h in (ov.get("my_human_actions") or []) if h.get("task_id")}
+        )
+        with closing(connect(self.db)) as conn:
+            if extra_tids:
+                ph = ",".join("?" * len(extra_tids))
+                for r in conn.execute(
+                    f"SELECT id, title FROM tasks WHERE workspace_id=? AND id IN ({ph})",
+                    (ws, *extra_tids),
+                ):
+                    task_title_map[r["id"]] = r["title"]
+            merge_targets = [
+                {"id": r["id"], "title": r["title"], "state": r["state"]}
+                for r in conn.execute(
+                    """SELECT id, title, state FROM tasks
+                       WHERE workspace_id=? AND state IN ('DOING','READY','WAITING','INBOX','DONE')
+                       ORDER BY CASE state WHEN 'DOING' THEN 0 WHEN 'READY' THEN 1 WHEN 'WAITING' THEN 2 WHEN 'DONE' THEN 3 ELSE 4 END,
+                                updated_at DESC LIMIT 25""",
+                    (ws,),
+                )
+            ]
+
+        pending_deliverables = []
+        for d in (ov.get("deliverables_pending") or []):
+            rev = d.get("latest_review") or {}
+            boss_why = (rev.get("boss_why") or d.get("boss_why") or "").strip()
+            boss_what = (rev.get("boss_what") or d.get("boss_what") or d.get("boss_summary") or "").strip()
+            boss_blocker = (rev.get("boss_blocker") or d.get("boss_blocker") or "").strip()
+            boss_verify = (rev.get("boss_verify") or d.get("boss_verify") or d.get("verify_hint") or "").strip()
+            pending_deliverables.append({
+                "id": d["id"],
+                "task_id": d["task_id"],
+                "task_title": d.get("task_title") or "",
+                "title": d.get("title") or "",
+                "revision": int(d.get("revision") or 1),
+                "status": d.get("status") or "",
+                "review_status": d.get("review_status") or "",
+                "review_verdict": (rev.get("verdict") or "").strip(),
+                "artifact_ref": (d.get("artifact_ref") or "").strip(),
+                "artifact_url": _extract_url(d.get("artifact_ref") or ""),
+                "is_final": (d.get("step_kind") or "final_delivery") != "internal_step",
+                "boss_why": boss_why,
+                "boss_what": boss_what,
+                "boss_blocker": boss_blocker,
+                "boss_verify": boss_verify,
+                "submitted_at": d.get("submitted_at") or "",
+            })
+
+        pending_approvals = [
+            {
+                "id": a["id"],
+                "task_id": a.get("task_id") or "",
+                "task_title": task_title_map.get(a.get("task_id") or "", ""),
+                "requested_by": a.get("requested_by") or "",
+                "tool_name": a.get("tool_name") or "",
+                "summary": (a.get("request_summary") or "").strip(),
+                "details": (a.get("details_text") or "").strip()[:500],
+                "created_at": a.get("created_at") or "",
+            }
+            for a in (ov.get("my_approvals") or [])
+        ]
+
+        def _human_question(h: dict) -> str:
+            raw_j = h.get("request_json") or ""
+            if isinstance(raw_j, str) and raw_j.strip():
+                try:
+                    parsed = json.loads(raw_j)
+                    if isinstance(parsed, dict):
+                        for k in ("question", "prompt", "details", "message", "summary", "body", "note"):
+                            val = parsed.get(k)
+                            if isinstance(val, str) and val.strip():
+                                return val.strip()[:800]
+                except ValueError:
+                    pass
+            return (h.get("title") or "").strip()[:800]
+
+        pending_human_actions = [
+            {
+                "id": h["id"],
+                "task_id": h.get("task_id") or "",
+                "task_title": task_title_map.get(h.get("task_id") or "", ""),
+                "kind": h.get("request_kind") or "",
+                "urgency": h.get("urgency") or "notify",
+                "summary": (h.get("title") or "").strip(),
+                "question": _human_question(h),
+                "created_at": h.get("created_at") or "",
+            }
+            for h in (ov.get("my_human_actions") or [])
+        ]
+
+        raw_triage = ov.get("triage_report")
+        triage_payload = None
+        if isinstance(raw_triage, dict):
+            triage_payload = {
+                "id": raw_triage.get("id") or "",
+                "status": raw_triage.get("status") or "",
+                "summary": (raw_triage.get("summary") or "").strip(),
+                "recommendations": raw_triage.get("recommendations") or [],
+                "created_at": raw_triage.get("created_at") or "",
+                "completed_at": raw_triage.get("completed_at") or "",
+            }
+
+        unknown_n = len(ov.get("unknown_outcomes") or [])
         return {
             "ok": True,
             "now": now,
@@ -924,12 +1037,21 @@ class WorkbenchApp:
             "next_slots": {"NEXT1": _card(focus.get("NEXT1")), "NEXT2": _card(focus.get("NEXT2"))},
             "counts": {
                 "doing": len(ov.get("doing") or []),
-                "needs_me": len(ov.get("my_approvals") or []) + len(ov.get("my_human_actions") or []),
+                "needs_me": len(pending_approvals) + len(pending_human_actions),
                 "stale": len(stale),
                 "due_this_week": len(ov.get("due_this_week") or []),
                 "active_next": len(active_next),
                 "deferred": len(deferred_next),
+                "pending_deliverables": len(pending_deliverables),
+                "pending_approvals": len(pending_approvals),
+                "pending_human_actions": len(pending_human_actions),
+                "unknown_outcomes": unknown_n,
             },
+            "pending_deliverables": pending_deliverables,
+            "pending_approvals": pending_approvals,
+            "pending_human_actions": pending_human_actions,
+            "triage": triage_payload,
+            "merge_targets": merge_targets,
             "next_items": [_card(t) for t in active_next[:20]],
             "deferred_items": [_card(t) for t in deferred_next[:20]],
         }
@@ -1033,6 +1155,111 @@ class WorkbenchApp:
             return {"ok": True, "action": action, "deliverable_id": did,
                     "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
                     "task_state": res.get("task_state"), "today": self.mobile_today()}
+        if action == "reject_deliverable":
+            did = str(body.get("deliverable_id") or "").strip()
+            if not did:
+                raise InvalidOperation("deliverable_id is required", field="deliverable_id")
+            with closing(connect(self.db)) as conn:
+                drow = conn.execute(
+                    """SELECT d.id, d.task_id, t.version FROM deliverables d
+                       JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                       WHERE d.workspace_id=? AND d.id=?""",
+                    (ws, did),
+                ).fetchone()
+            if drow is None:
+                raise NotFound("deliverable not found")
+            feedback = reason or "手机端打回返工"
+            ops_rej: list[dict[str, Any]] = [
+                {
+                    "op": "update_deliverable",
+                    "deliverable_id": did,
+                    "task_id": drow["task_id"],
+                    "expected_version": int(drow["version"]),
+                    "status": "REJECTED",
+                    "reason": feedback,
+                    **base,
+                },
+                {
+                    "op": "rework_task",
+                    "task_id": drow["task_id"],
+                    "feedback": feedback,
+                    "reason": feedback,
+                    **base,
+                },
+            ]
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops_rej)
+            return {"ok": True, "action": action, "deliverable_id": did,
+                    "task_id": drow["task_id"], "today": self.mobile_today()}
+        if action == "supersede_task":
+            if not tid:
+                raise InvalidOperation("task_id is required", field="task_id")
+            with closing(connect(self.db)) as conn:
+                trow = conn.execute("SELECT version FROM tasks WHERE workspace_id=? AND id=?", (ws, tid)).fetchone()
+            if trow is None:
+                raise NotFound("task not found")
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
+                "op": "supersede_task", "task_id": tid, "expected_version": int(trow["version"]),
+                "reason": reason or "手机端归档：已由后续处理覆盖", **base,
+            }])
+            return {"ok": True, "action": action, "task_id": tid, "today": self.mobile_today()}
+        if action == "merge_tasks":
+            target_tid = str(body.get("target_task_id") or "").strip()
+            if not tid or not target_tid:
+                raise InvalidOperation("task_id and target_task_id are required", field="target_task_id")
+            if tid == target_tid:
+                raise InvalidOperation("cannot merge task into itself", field="target_task_id")
+            with closing(connect(self.db)) as conn:
+                trow = conn.execute("SELECT version FROM tasks WHERE workspace_id=? AND id=?", (ws, tid)).fetchone()
+            if trow is None:
+                raise NotFound("task not found")
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
+                "op": "merge_tasks", "task_id": tid, "expected_version": int(trow["version"]),
+                "target_task_id": target_tid, "retire_deliverables": True,
+                "reason": reason or "手机端合流至目标任务并关闭本单", **base,
+            }])
+            return {"ok": True, "action": action, "task_id": tid, "target_task_id": target_tid,
+                    "today": self.mobile_today()}
+        if action == "bulk_deliverables":
+            raw_ids = body.get("deliverable_ids")
+            if not isinstance(raw_ids, list) or not [x for x in raw_ids if str(x).strip()]:
+                raise InvalidOperation("请先勾选至少一条待验收单", field="deliverable_ids")
+            dids = [str(x).strip() for x in raw_ids if str(x).strip()]
+            mode = str(body.get("bulk_mode") or "accept_done").strip()
+            msg = self.owner_form({
+                "action": "bulk_deliverables",
+                "nonce": key,
+                "bulk_mode": mode,
+                "reason": reason,
+                "__multi__": {"deliverable_ids": dids},
+            })
+            return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action == "request_triage":
+            msg = self.owner_form({"action": "request_triage", "nonce": key})
+            return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action == "dismiss_triage":
+            rid = str(body.get("report_id") or "").strip()
+            if not rid:
+                raise InvalidOperation("report_id is required", field="report_id")
+            msg = self.owner_form({"action": "dismiss_triage", "report_id": rid, "nonce": key})
+            return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action == "apply_triage_batch":
+            rid = str(body.get("report_id") or "").strip()
+            raw_ids = body.get("deliverable_ids")
+            if not rid:
+                raise InvalidOperation("report_id is required", field="report_id")
+            if not isinstance(raw_ids, list) or not [x for x in raw_ids if str(x).strip()]:
+                raise InvalidOperation("请先勾选至少一条体检建议", field="deliverable_ids")
+            dids = [str(x).strip() for x in raw_ids if str(x).strip()]
+            msg = self.owner_form({
+                "action": "apply_triage_batch",
+                "report_id": rid,
+                "nonce": key,
+                "__multi__": {"triage_item": dids},
+            })
+            return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action == "dismiss_unknown_bulk":
+            msg = self.owner_form({"action": "dismiss_unknown_bulk", "nonce": key})
+            return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
         if not tid:
             raise InvalidOperation("task_id is required", field="task_id")
         with closing(connect(self.db)) as conn:
@@ -1237,7 +1464,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 self.end_headers()
                 self.wfile.write(png)
                 return
-            if route == "/api/mobile/today":
+            if route in ("/api/mobile/today", "/api/mobile/hub"):
                 if not app.check_owner_api(self.headers.get("Authorization")):
                     return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
                 try:
