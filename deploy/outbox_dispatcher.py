@@ -24,14 +24,26 @@ from workdesk.outbox_dispatcher import (  # noqa: E402, F401
 )
 
 
-def tg_send_with_attachments(bot_token: str, chat_id: str, text: str, attachments: list[dict]) -> str:
+def tg_send_with_attachments(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    attachments: list[dict],
+    *,
+    proxy: str = "",
+    reply_markup: dict | None = None,
+    sent_ids: list[str] | None = None,
+) -> str:
     """Delegate while honoring module-level monkeypatches on `_tg_opener` / `tg_send`."""
     orig_opener = _impl._tg_opener
     orig_send = _impl.tg_send
     _impl._tg_opener = _tg_opener
     _impl.tg_send = tg_send
     try:
-        return _impl.tg_send_with_attachments(bot_token, chat_id, text, attachments)
+        return _impl.tg_send_with_attachments(
+            bot_token, chat_id, text, attachments,
+            proxy=proxy, reply_markup=reply_markup, sent_ids=sent_ids,
+        )
     finally:
         _impl._tg_opener = orig_opener
         _impl.tg_send = orig_send

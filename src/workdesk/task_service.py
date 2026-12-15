@@ -475,7 +475,7 @@ class SqliteTaskService:
                        WHERE workspace_id=? AND status='open' ORDER BY due_at IS NULL, due_at LIMIT ?""",
                     (ws, limit))],
                 "deliverables_pending": self._attach_latest_reviews(conn, ws, [dict(r) for r in conn.execute(
-                    """SELECT d.id,d.task_id,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
+                    """SELECT d.id,d.task_id,t.title AS task_title,d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
                               d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
                               t.step_kind
                        FROM deliverables d
@@ -2412,11 +2412,11 @@ class _Batch:
              question[:200], _dumps(req_payload), _opt_utc(op.get("due_at"), "due_at"), urgency, self.now, self.now))
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
-        msg = f"💬 {who_name} 需要你答复（回复后自动唤醒继续）\n任务：{task['title']}\n问题：{question}"
+        msg = f"💬 {who_name} 需要你答复\n任务：{task['title']}\n问题：{question}"
         if details:
             msg += f"\n详情：{details}"
         if assignee == self.owner_id:
-            msg += f"\n↩️ 直接在 Telegram 里点「回复」这条消息，写上你的答复就可以。（也可用 /reply {req_id} 你的答复 的旧写法）"
+            msg += "\n↩️ 点下方「✍️ 回复这条」或直接「回复」本条消息即可（回复后自动唤醒继续）。"
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg,
                       attachments=attachments, assignment_id=job["id"])
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
@@ -2527,7 +2527,7 @@ class _Batch:
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         self._enqueue_owner_notice(
             task["id"],
-            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}{ops_text}\n审批单：{approval_id}\n快捷指令：/approve {approval_id} 或 /deny {approval_id}",
+            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}{ops_text}",
             dedupe_key=f"approval:{approval_id}", kind="approval_request",
             extra={"approval_id": approval_id, "assignment_id": job["id"]})
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
@@ -2915,7 +2915,8 @@ class _Batch:
                     ),
                     dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_review_escalated",
                     extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
-                           "escalated": True, "rework_count": current_rework,
+                           "escalated": True, "owner_decision_needed": True,
+                           "rework_count": current_rework,
                            "max_rework_rounds": rp.max_rework_rounds},
                 )
                 owner_notified = True
@@ -2974,7 +2975,8 @@ class _Batch:
                     ),
                     dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
                     extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
-                           "one_click_accept": one_click},
+                           "one_click_accept": one_click,
+                           "owner_decision_needed": verdict in ("passed", "conditional")},
                 )
                 owner_notified = True
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
@@ -3007,18 +3009,23 @@ class _Batch:
         if row is None:
             raise NotFound("deliverable not found")
         task = self.task(dict(op, task_id=row["task_id"]), check_version=("expected_version" in op))
+        override_review = bool(op.get("override_review"))
         if row["status"] == "ACCEPTED":
             raise InvalidOperation("deliverable is already ACCEPTED", field="deliverable_id")
-        if row["status"] not in ("SUBMITTED", "ACKNOWLEDGED"):
+        allowed_statuses = ("SUBMITTED", "ACKNOWLEDGED", "REVIEW_REQUIRED") if override_review else ("SUBMITTED", "ACKNOWLEDGED")
+        if row["status"] not in allowed_statuses:
             raise InvalidOperation(
                 f"deliverable is {row['status']} and cannot be confirmed", field="deliverable_id"
             )
-        if row["review_status"] != "passed":
+        allowed_reviews = ("passed", "conditional", "failed") if override_review else ("passed", "conditional")
+        if row["review_status"] not in allowed_reviews:
             raise InvalidOperation(
                 f"deliverable has not passed compliance review (review_status={row['review_status']})",
                 field="deliverable_id",
             )
-        reason = _text(op.get("reason"), "reason") or "老板最终确认收货并结案"
+        reason = _text(op.get("reason"), "reason") or (
+            "老板拍板放行并结案" if row["review_status"] != "passed" else "老板最终确认收货并结案"
+        )
         source_ref = op.get("source_ref") or f"{self.actor.source}:confirm:{did}"
         ev_op = dict(op, reason=reason, source_ref=source_ref)
 
@@ -3029,11 +3036,16 @@ class _Batch:
             (self.now, source_ref, self.now, self.ws, did),
         )
         self._supersede_deliverable_reviews(deliverable_id=did)
+        after_payload: dict[str, Any] = {
+            "deliverable_id": did, "status": "ACCEPTED", "review_status": row["review_status"],
+            "acceptance_source_ref": source_ref, "accepted_at": self.now, "confirm_and_close": True,
+        }
+        if override_review and row["review_status"] == "failed":
+            after_payload["review_override"] = True
         acc_ev_id = self.event(
             task["id"], "deliverable_accepted", ev_op, evidence,
             before={"status": row["status"], "review_status": row["review_status"]},
-            after={"deliverable_id": did, "status": "ACCEPTED", "review_status": "passed",
-                   "acceptance_source_ref": source_ref, "accepted_at": self.now, "confirm_and_close": True},
+            after=after_payload,
         )
         remaining = [dict(r) for r in self.c.execute(
             f"""SELECT id, title, status FROM deliverables

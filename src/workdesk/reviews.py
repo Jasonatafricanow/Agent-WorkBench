@@ -271,5 +271,7 @@ def format_review_notice(
     if review.get("report_ref"):
         lines.append(f"报告：{review['report_ref'][:200]}")
     if verdict == "passed" and deliverable_id and one_click_hint:
-        lines.append(f"一键签收：回复 /accept {deliverable_id}（或直接回复本条 /accept）")
+        lines.append(f"操作：点下方按钮签收/返工，或直接回复本条写批示（/accept {deliverable_id}）")
+    elif verdict == "conditional" or escalated:
+        lines.append("操作：点下方按钮拍板签收/打回返工，或直接回复本条写老板批示。")
     return "\n".join(lines)
