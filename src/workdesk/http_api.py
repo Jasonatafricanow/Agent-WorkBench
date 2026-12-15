@@ -561,6 +561,24 @@ class WorkbenchApp:
                 except Exception:  # noqa: BLE001
                     pass
             return f"已清理归档 {cleared} 条待核对记录" if cleared else "当前没有待清理的核对记录"
+        if action == "update_deliverable_brief":
+            did = (form.get("deliverable_id") or "").strip()
+            nonce = (form.get("nonce") or "").strip() or "brief"
+            self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"owner:brief:{did}:{nonce}",
+                operations=[{
+                    "op": "update_deliverable_brief",
+                    "deliverable_id": did,
+                    "boss_why": (form.get("boss_why") or "").strip(),
+                    "boss_what": (form.get("boss_what") or "").strip(),
+                    "boss_blocker": (form.get("boss_blocker") or "").strip(),
+                    "boss_verify": (form.get("boss_verify") or "").strip(),
+                    "evidence_type": "explicit_user",
+                    "source_ref": f"owner-web:brief:{nonce}",
+                }],
+            )
+            return "简报已保存"
         if action == "retract_source":
             # Telegram does not tell a bot about deletions in ordinary chats: the owner says it here.
             inbox_id = (form.get("inbox_id") or "").strip()
@@ -1373,13 +1391,14 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
                                                           "boss_summary", "verify_hint",
+                                                          "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "deliverable_id", "kind", "executor_model") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "submit_review":
                             op = {"op": "executor_submit_review", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "verdict", "summary",
-                                                          "boss_why", "boss_what", "boss_verify",
+                                                          "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "checks", "issues", "report_ref", "reviewer_model") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]

@@ -75,25 +75,19 @@ class BossHomepageUxTest(unittest.TestCase):
         pos_unknown = html.index("结果不明、需要核对")
         self.assertLess(pos_review, pos_next)
         self.assertLess(pos_next, pos_unknown)
-        # 3. Homepage card shows <=120-char jargon-free 1-2 line boss brief (no broken 为什么 / paths / hashes / code ids)
+        # 3. Un-briefed legacy card does NOT run fragile regex scraping; shows clean status + actions without path/hash clutter
         sec_start = html.index("id='sec-review-pending'")
         sec_end = html.index("</section>", sec_start)
         rev_html = html[sec_start:sec_end]
         self.assertIn("拍板签收并结案", rev_html)
         self.assertIn("打回返工", rev_html)
         self.assertIn("看详情", rev_html)
-        self.assertNotIn("为什么", rev_html)
-        self.assertIn("做了啥", rev_html)
-        self.assertIn("怎么验", rev_html)
-        self.assertIn("线上链接", rev_html)
+        self.assertIn("简报状态", rev_html)
+        self.assertIn("打开线上链接", rev_html)
         self.assertNotIn("/vol1/1000/", rev_html)
         self.assertNotIn("0116636", rev_html)
         self.assertNotIn("dlv-e2a1ffc", rev_html)
         self.assertNotIn("最终交付任务", rev_html)
-        m_brief = re.search(r"<div class=boss-brief>(.*?)</div></div><div class=wd-r>", rev_html, re.S)
-        self.assertIsNotNone(m_brief)
-        plain_brief = re.sub(r"<[^>]+>", "", m_brief.group(1))
-        self.assertLessEqual(len(plain_brief), 120, f"brief too long ({len(plain_brief)}): {plain_brief}")
         # 4. Zero emoji in review badges/buttons
         for em in ("✅", "🔍", "🟡", "❌", "🔄", "📦", "⚙️"):
             self.assertNotIn(em, html)
@@ -196,10 +190,10 @@ class BossHomepageUxTest(unittest.TestCase):
         ov = self.svc.overview(actor=self.actor, limit=50)
         self.assertEqual(ov["unknown_outcomes"], [])
 
-    def test_boss_brief_prefers_parse_handin_done_over_step_lines(self):
+    def test_no_regex_scraping_and_blocker_omitted_when_empty_and_owner_can_edit_brief(self):
         handin_block = (
             "做了什么：1) 调研现状：实测 google-ai-ultra OAuth 不支持 gemini-nano-banana-3。\n"
-            "结果：已为溪月（xiyue-pi）解锁并上线轻量生图工具 xiyue_image_gen（接入 Nano Banana 3），支持纯文生图与读取人像参考图生成一致自拍，已实测跑通。"
+            "结果：技术实现细节..."
         )
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
@@ -212,16 +206,57 @@ class BossHomepageUxTest(unittest.TestCase):
                    VALUES('dlv-nb','ws','t-nb','生图工具部署','/vol1/1000/xiyue-home/pi/service/nano-banana-image.mjs','SUBMITTED',1,'code','none',?,?)""",
                 (NOW, NOW),
             )
+        # Before brief is curated, raw done_summary/goal must NOT be scraped/chopped into homepage
         html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
         sec_start = html.index("id='sec-review-pending'")
         sec_end = html.index("</section>", sec_start)
         rev_html = html[sec_start:sec_end]
-        self.assertIn("已为溪月解锁并上线轻量生图工具", rev_html)
         self.assertNotIn("1) 调研现状", rev_html)
-        self.assertNotIn("xiyue_image_gen", rev_html)
-        self.assertNotIn("xiyue-pi", rev_html)
         self.assertNotIn("前提下", rev_html)
-        self.assertNotIn("尚未自动审核", rev_html)
+        self.assertIn("暂未生成简报", rev_html)
+
+        # Owner updates the 4-item brief via official owner_form (with empty blocker -> 卡在什么点 omitted)
+        app = WorkbenchApp(
+            self.db,
+            host_token="h" * 24,
+            dashboard_token="d" * 24,
+            dashboard_workspace="ws",
+            dashboard_principal="owner",
+            owner_token="o" * 24,
+            clock=lambda: NOW,
+        )
+        msg = app.owner_form({
+            "action": "update_deliverable_brief",
+            "nonce": "b1",
+            "deliverable_id": "dlv-nb",
+            "boss_why": "替代停用的旧生图，让溪月能直接画自拍和场景图。",
+            "boss_what": "给溪月接入 Nano Banana 3 生图工具并上线 NAS。",
+            "boss_blocker": "",
+            "boss_verify": "已上线并实测出图正常；给溪月发一句“画一张海边自拍试试”即可验收。",
+        })
+        self.assertIn("已保存", msg)
+        html2 = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        sec2 = html2[html2.index("id='sec-review-pending'"):html2.index("</section>", html2.index("id='sec-review-pending'"))]
+        self.assertIn("为什么做", sec2)
+        self.assertIn("做了什么", sec2)
+        self.assertNotIn("卡在什么点", sec2)
+        self.assertIn("完成与验收", sec2)
+        self.assertIn("替代停用的旧生图，让溪月能直接画自拍和场景图。", sec2)
+
+        # Now add a real blocker -> 卡在什么点 appears cleanly
+        app.owner_form({
+            "action": "update_deliverable_brief",
+            "nonce": "b2",
+            "deliverable_id": "dlv-nb",
+            "boss_why": "替代停用的旧生图，让溪月能直接画自拍和场景图。",
+            "boss_what": "给溪月接入 Nano Banana 3 生图工具并上线 NAS。",
+            "boss_blocker": "需确认旧底图目录是否清理。",
+            "boss_verify": "给溪月发一句“画一张海边自拍试试”即可验收。",
+        })
+        html3 = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        sec3 = html3[html3.index("id='sec-review-pending'"):html3.index("</section>", html3.index("id='sec-review-pending'"))]
+        self.assertIn("卡在什么点", sec3)
+        self.assertIn("需确认旧底图目录是否清理。", sec3)
 
     def test_explicit_boss_summary_and_verify_hint_render_directly(self):
         with closing(sqlite3.connect(self.db)) as c, c:
@@ -325,6 +360,7 @@ class BossHomepageUxTest(unittest.TestCase):
                     "issues": [],
                     "boss_why": "让溪月能在聊天里直接按你的要求画自拍和场景图。",
                     "boss_what": "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。",
+                    "boss_blocker": "",
                     "boss_verify": "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。",
                     "evidence_type": "reported_third_party",
                 },
@@ -337,6 +373,7 @@ class BossHomepageUxTest(unittest.TestCase):
             self.assertIsNotNone(row)
             self.assertEqual(row["boss_why"], "让溪月能在聊天里直接按你的要求画自拍和场景图。")
             self.assertEqual(row["boss_what"], "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。")
+            self.assertEqual(row["boss_blocker"], "")
             self.assertEqual(row["boss_verify"], "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。")
             review_obj = dict(row)
             review_obj["checks"] = json.loads(review_obj["checks_json"])
@@ -352,7 +389,10 @@ class BossHomepageUxTest(unittest.TestCase):
         sec_start = html.index("id='sec-review-passed'")
         sec_end = html.index("</section>", sec_start)
         rev_html = html[sec_start:sec_end]
-        self.assertIn("为什么", rev_html)
+        self.assertIn("为什么做", rev_html)
+        self.assertIn("做了什么", rev_html)
+        self.assertNotIn("卡在什么点", rev_html)
+        self.assertIn("完成与验收", rev_html)
         self.assertIn("让溪月能在聊天里直接按你的要求画自拍和场景图。", rev_html)
         self.assertIn("给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", rev_html)
         self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", rev_html)
@@ -372,6 +412,7 @@ class BossHomepageUxTest(unittest.TestCase):
         ):
             self.assertIn("为什么做：\n让溪月能在聊天里直接按你的要求画自拍和场景图。", notice)
             self.assertIn("做了什么：\n给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", notice)
+            self.assertNotIn("卡在什么点：", notice)
             self.assertIn("需要你检查：\n给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", notice)
             self.assertNotIn("很长很长的旧技术交付描述", notice)
 

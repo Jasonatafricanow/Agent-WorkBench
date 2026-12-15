@@ -266,9 +266,10 @@ def format_review_notice(
     lines = [f"{tag} {header_title} (v{revision})"]
 
     # 0. 为什么做（优先使用独立审核员提炼的老板人话简报）
-    boss_why = _trim_clean(review.get("boss_why") or "", 80)
-    boss_what = _trim_clean(review.get("boss_what") or "", 120)
-    boss_verify = _trim_clean(review.get("boss_verify") or "", 120)
+    boss_why = _trim_clean(review.get("boss_why") or "", 100)
+    boss_what = _trim_clean(review.get("boss_what") or "", 160)
+    boss_blocker = _trim_clean(review.get("boss_blocker") or "", 140)
+    boss_verify = _trim_clean(review.get("boss_verify") or "", 160)
     if boss_why:
         lines.extend(["", f"为什么做：\n{boss_why}"])
 
@@ -278,6 +279,10 @@ def format_review_notice(
     )
     if what_done:
         lines.extend(["", f"做了什么：\n{what_done}"])
+
+    # 1.5 卡在什么点（没卡则略过）
+    if boss_blocker:
+        lines.extend(["", f"卡在什么点：\n{boss_blocker}"])
 
     # 2. 交付了什么
     delivered_parts: list[str] = []

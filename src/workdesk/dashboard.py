@@ -160,7 +160,7 @@ details.dlv-more[open]>summary{color:var(--ink);border-color:var(--pb-accent)}
 a.detail-link{display:inline-flex;align-items:center;font-size:12.5px;padding:4px 10px;border:1px solid var(--line);border-radius:var(--pb-r);color:var(--muted);text-decoration:none;white-space:nowrap}
 a.detail-link:hover{color:var(--pb-accent);border-color:var(--pb-accent)}
 .boss-brief{margin:6px 0 2px;padding:8px 11px;background:var(--pb-bg);border:1px solid var(--pb-line);border-radius:var(--pb-r);font-size:13px;line-height:1.55;color:var(--pb-ink);display:flex;flex-direction:column;gap:3px}
-.boss-brief .bb-line{display:grid;grid-template-columns:4.2em minmax(0,1fr);gap:6px;align-items:baseline}
+.boss-brief .bb-line{display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:8px;align-items:baseline}
 .boss-brief .bb-k{font-size:12px;color:var(--pb-muted);font-weight:600;white-space:nowrap}
 .boss-brief .bb-v{overflow-wrap:anywhere}
 .boss-brief .bb-res .bb-k{color:var(--pb-accent)}
@@ -409,172 +409,89 @@ def _review_badge(d: dict, chip_cls: str = "wd-chip") -> str:
     return f" <span class='{chip_cls} {cls}'>{escape(lbl)}</span>"
 
 
-def _strip_jargon_for_boss(text: str) -> str:
-    """Strip internal IDs, file paths, git hashes, URLs, snake_case identifiers, and tech parentheticals."""
-    s = str(text or "")
-    if not s:
-        return ""
-    s = re.sub(r"\[([^\]]+)\]\((?:https?|file)://[^)]+\)", r"\1", s)
-    s = re.sub(r"(?:https?|file)://\S+", "", s)
-    s = re.sub(r"[（(]\s*(?:task|dlv|rev|wake|chk|hum|apr|prj)-[a-zA-Z0-9_-]+\s*[）)]", "", s)
-    s = re.sub(r"\b(?:task|dlv|rev|wake|chk|hum|apr|prj)-[a-zA-Z0-9_-]{6,}\b", "", s)
-    s = re.sub(r"\bgit:[A-Za-z0-9_./@-]+\b", "", s)
-    s = re.sub(r"\b[0-9a-f]{7,40}(?:\.\.[0-9a-f]{7,40})?\b", "", s)
-    s = re.sub(r"[（(]\s*(?:origin/[a-zA-Z0-9_/-]+|v\d+(?:\.\d+)*)\s*[）)]", "", s)
-    # Strip parenthetical technical service/code names like (xiyue-pi), (conditional), (接入 Nano Banana 3)
-    s = re.sub(r"[（(]\s*[a-zA-Z][a-zA-Z0-9._/-]{1,28}\s*[）)]", "", s)
-    s = re.sub(r"[（(]\s*接入\s+[A-Za-z0-9\s._-]{2,28}\s*[）)]", "", s)
-    # Strip snake_case / UPPER_SNAKE code identifiers (e.g. xiyue_image_gen, MR_HTTP_TIMEOUT_MS)
-    s = re.sub(r"\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b", "", s)
-    s = re.sub(r"(?:[A-Za-z]:\\[^\s，。；、）)]+|/(?:vol\d+|var|etc|usr|home|xiyue|app|tmp)/[^\s，。；、）)]+)", "", s)
-    s = re.sub(r"\bassets/[A-Za-z0-9_.-]+\.(?:js|css)\b", "", s)
-    s = re.sub(r"[\*`#]+", "", s)
-    s = re.sub(r"[（(]\s*[，,·|/：:\s]*[）)]", "", s)
-    s = re.sub(r"\s+", " ", s).strip(" ··|-：:，,；;")
-    return s
-
-
-def _clip_clause(text: str, limit: int) -> str:
-    s = _strip_jargon_for_boss(text)
-    if len(s) <= limit:
-        return s
-    cut = s[:limit]
-    for sep in ("。", "；", "，"):
-        idx = cut.rfind(sep)
-        if idx >= max(16, int(limit * 0.55)):
-            return cut[: idx + (1 if sep == "。" else 0)].rstrip("，； ") + ("" if sep == "。" else "…")
-    return cut.rstrip("，；。 ") + "…"
-
-
-def _extract_boss_handin_fields(done_summary: str) -> dict[str, str]:
-    """Extract newest structured hand-in fields (why / done / did / next) via views.parse_handin."""
-    blocks = _split_progress_blocks(done_summary or "")
-    best: dict[str, str] = {}
-    for raw_block in blocks:
-        clean_block = _strip_source_stamp(raw_block)
-        if not clean_block:
-            continue
-        hi = views.parse_handin(clean_block)
-        if hi:
-            for k in ("why", "done", "did", "next"):
-                if not best.get(k) and (hi.get(k) or "").strip():
-                    best[k] = hi[k].strip()
-            if best.get("done"):
-                break
-    return best
-
-
-def _extract_boss_done_line(done_summary: str, dlv_title: str, task_title: str, *, limit: int = 80,
-                            boss_summary: str = "") -> str:
-    if (boss_summary or "").strip():
-        return _clip_clause(boss_summary.strip(), limit)
-    hi = _extract_boss_handin_fields(done_summary)
-    candidate = hi.get("done") or hi.get("did") or ""
-    if not candidate:
-        for raw_block in _split_progress_blocks(done_summary or ""):
-            clean_block = _strip_source_stamp(raw_block)
-            for ln in clean_block.splitlines():
-                clean_ln = ln.strip().lstrip("-•· ")
-                m = re.match(r"^(?:结果|做了什么|本次完成|完成内容|已完成|【完成】)[：:]\s*(.+)$", clean_ln)
-                if m:
-                    candidate = m.group(1)
-                    break
-                if not clean_ln or clean_ln.startswith(("来源时间", "交付物", "产物", "commit", "git:", "http", "1)", "1.")):
-                    continue
-                if re.match(r"^【[^】]+】$", clean_ln):
-                    continue
-                candidate = clean_ln
-                break
-            if candidate:
-                break
-    cleaned = _strip_jargon_for_boss(candidate)
-    if not cleaned:
-        dlv_clean = _strip_jargon_for_boss(dlv_title)
-        task_clean = _strip_jargon_for_boss(task_title)
-        cleaned = dlv_clean if (dlv_clean and dlv_clean != task_clean) else "已完成本项改动并提交结果"
-    return _clip_clause(cleaned, limit)
-
-
 def _extract_live_url(artifact_ref: str) -> str:
     m = re.search(r"https?://[^\s|）)\"']+", str(artifact_ref or ""))
     return m.group(0).rstrip(".,;)") if m else ""
 
 
-def _extract_boss_verify_html(d: dict, hi: dict[str, str]) -> tuple[str, str]:
-    """Return (verify_html, css_cls). Only returns actionable boss verification steps; never empty filler."""
-    explicit_hint = (d.get("verify_hint") or "").strip()
-    if explicit_hint:
-        return (escape(_clip_clause(explicit_hint, 65)), "bb-ok")
+def _resolve_boss_brief(d: dict) -> dict[str, str]:
+    """Read explicit structured 4-item boss brief without regex scraping or chopping.
 
-    st = (d.get("review_status") or "none").strip()
+    Priority 1: Auto-Reviewer's `boss_why / boss_what / boss_blocker / boss_verify` on `latest_review`.
+    Priority 2: Deliverable's explicit `boss_why / boss_what / boss_blocker / boss_verify`
+                (plus backward-compatible `boss_summary` -> what, `verify_hint` -> verify).
+    """
     rev = d.get("latest_review") or {}
-    issues = rev.get("issues") or []
-    rw = int(d.get("rework_count") or 0)
-    rw_txt = f"（已自动返工 {rw} 轮）" if rw > 0 else ""
-
-    if st == "passed":
-        return (escape(f"自动审核已通过{rw_txt}，可直接点确认结案。"), "bb-ok")
-    if st == "in_review":
-        return ("自动审核核验中，稍后出结论。", "bb-res")
-    if st == "failed":
-        first_issue = _strip_jargon_for_boss(issues[0].get("title", "")) if issues else ""
-        if first_issue:
-            return (escape(f"审核未通过：{_clip_clause(first_issue, 40)}。"), "bb-warn")
-        return ("自动审核未通过，建议打回返工或点详情查看。", "bb-warn")
-
-    # Conditional or unreviewed: prefer a concrete human test action over generic boilerplate
-    if st == "conditional" and issues:
-        first_issue = _strip_jargon_for_boss(issues[0].get("title", ""))
-        low_blob = f"{first_issue} {rev.get('summary', '')}".lower()
-        if first_issue and not any(k in low_blob for k in ("超时", "timeout", "冷启动")):
-            return (escape(f"审核提示：{_clip_clause(first_issue, 42)}。"), "bb-warn")
-
-    next_hint = _strip_jargon_for_boss(hi.get("next") or "")
-    if next_hint and not any(k in next_hint for k in ("验收", "结单", "Auto-Reviewer", "审单")):
-        return (escape(_clip_clause(next_hint, 58)), "bb-res")
-
-    live_url = _extract_live_url(d.get("artifact_ref") or "")
-    if live_url:
-        return (f"打开 <a href='{escape(live_url)}' target=_blank rel=noopener>线上链接</a> 试一下主要功能，正常即可签收。", "bb-res")
-
-    if st == "conditional":
-        return ("自动审核超时未复测，点下方试完或看详情后直接拍板。", "bb-warn")
-    return ("", "")
+    return {
+        "why": (rev.get("boss_why") or d.get("boss_why") or "").strip(),
+        "what": (rev.get("boss_what") or d.get("boss_what") or d.get("boss_summary") or "").strip(),
+        "blocker": (rev.get("boss_blocker") or d.get("boss_blocker") or "").strip(),
+        "verify": (rev.get("boss_verify") or d.get("boss_verify") or d.get("verify_hint") or "").strip(),
+    }
 
 
 def _render_boss_deliverable_brief(d: dict, display_title: str) -> str:
-    """Render a crisp <=150-char boss brief.
-
-    Priority 1: Auto-Reviewer's own synthesized `boss_why` / `boss_what` / `boss_verify` (written
-    with full task + diff + test context in the same submit_review call, zero extra tool calls).
-    Priority 2: Submitter's explicit `boss_summary` / `verify_hint`.
-    Priority 3: Clean fallback for legacy cards (never broken 为什么 fragments or empty filler).
-    """
-    rev = d.get("latest_review") or {}
-    rev_why = (rev.get("boss_why") or "").strip()
-    rev_what = (rev.get("boss_what") or "").strip()
-    rev_verify = (rev.get("boss_verify") or "").strip()
-
-    hi = _extract_boss_handin_fields(d.get("task_done_summary") or "")
-    did = _extract_boss_done_line(
-        d.get("task_done_summary") or "", d.get("title") or "", d.get("task_title") or "",
-        limit=72, boss_summary=rev_what or (d.get("boss_summary") or ""),
-    )
-    if rev_verify:
+    """Render the clean 4-item boss brief: 为什么做 / 做了什么 / 卡在什么点（没卡略过）/ 完成与验收."""
+    del display_title
+    brief = _resolve_boss_brief(d)
+    rows: list[str] = []
+    if brief["why"]:
+        rows.append(f"<div class='bb-line'><span class=bb-k>为什么做</span><span class=bb-v>{escape(brief['why'])}</span></div>")
+    if brief["what"]:
+        rows.append(f"<div class='bb-line'><span class=bb-k>做了什么</span><span class=bb-v>{escape(brief['what'])}</span></div>")
+    if brief["blocker"]:
+        rows.append(f"<div class='bb-line bb-warn'><span class=bb-k>卡在什么点</span><span class=bb-v>{escape(brief['blocker'])}</span></div>")
+    if brief["verify"]:
         rw = int(d.get("rework_count") or 0)
         rw_txt = f"（已自动返工 {rw} 轮）" if (rw > 0 and d.get("review_status") == "passed") else ""
         verify_cls = "bb-ok" if d.get("review_status") == "passed" else ("bb-warn" if d.get("review_status") == "failed" else "bb-res")
-        verify_html = escape(_clip_clause(rev_verify, 65) + rw_txt)
-    else:
-        verify_html, verify_cls = _extract_boss_verify_html(d, hi)
+        rows.append(f"<div class='bb-line {verify_cls}'><span class=bb-k>完成与验收</span><span class=bb-v>{escape(brief['verify'] + rw_txt)}</span></div>")
 
-    rows: list[str] = []
-    if rev_why:
-        rows.append(f"<div class='bb-line'><span class=bb-k>为什么</span><span class=bb-v>{escape(_clip_clause(rev_why, 42))}</span></div>")
-    rows.append(f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{escape(did)}</span></div>")
-    if verify_html:
-        rows.append(f"<div class='bb-line {verify_cls}'><span class=bb-k>怎么验</span><span class=bb-v>{verify_html}</span></div>")
+    if not rows:
+        st = (d.get("review_status") or "none").strip()
+        rev = d.get("latest_review") or {}
+        issues = rev.get("issues") or []
+        if st in ("conditional", "failed") and issues:
+            first_issue = str(issues[0].get("title") or "").strip()
+            if first_issue:
+                rows.append(f"<div class='bb-line bb-warn'><span class=bb-k>卡在什么点</span><span class=bb-v>{escape(first_issue)}</span></div>")
+        rw = int(d.get("rework_count") or 0)
+        rw_txt = f"（已自动返工 {rw} 轮）" if rw > 0 else ""
+        live_url = _extract_live_url(d.get("artifact_ref") or "")
+        url_part = f" · <a href='{escape(live_url)}' target=_blank rel=noopener>打开线上链接</a>" if live_url else ""
+        if st == "in_review":
+            msg, cls = "自动审核核验中，审核完成后自动生成简报。", "bb-res"
+        elif st == "passed":
+            msg, cls = f"自动审核已通过{rw_txt}，可直接确认收货并结案，或点看详情核对。", "bb-ok"
+        elif st == "failed":
+            msg, cls = "自动审核未通过，建议打回返工或点看详情查看具体问题。", "bb-warn"
+        else:
+            msg, cls = "暂未生成简报，可点下方“看详情”查看完整交付记录或编辑简报。", "bb-res"
+        rows.append(f"<div class='bb-line {cls}'><span class=bb-k>简报状态</span><span class=bb-v>{escape(msg)}{url_part}</span></div>")
     return f"<div class=boss-brief>{''.join(rows)}</div>"
+
+
+def _brief_edit_form(owner_csrf: str, d: dict, back: str) -> str:
+    """Collapsible owner form on /task/<id> to edit the 4 boss-brief fields anytime."""
+    if not owner_csrf:
+        return ""
+    import uuid as _uuid
+    brief = _resolve_boss_brief(d)
+    e = escape
+    return (
+        "<details style='margin-top:6px'><summary class=meta style='cursor:pointer'>编辑简报（为什么做 / 做了什么 / 卡在什么点 / 完成与验收）</summary>"
+        f"<form method=post action='{e(url_for('/owner/ops'))}' style='margin-top:6px;display:flex;flex-direction:column;gap:5px'>"
+        f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+        f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+        f"<input type=hidden name=back value='{e(back)}'>"
+        f"<input type=hidden name=action value=update_deliverable_brief>"
+        f"<input type=hidden name=deliverable_id value='{e(d['id'])}'>"
+        f"<input name=boss_why value='{e(brief['why'])}' placeholder='为什么做（一句话背景）' maxlength=160>"
+        f"<input name=boss_what value='{e(brief['what'])}' placeholder='做了什么（一句话实际改动）' maxlength=240>"
+        f"<input name=boss_blocker value='{e(brief['blocker'])}' placeholder='卡在什么点（没卡留空，留空首页自动隐藏）' maxlength=200>"
+        f"<input name=boss_verify value='{e(brief['verify'])}' placeholder='完成了什么 · 怎么验收（10秒亲自实测动作）' maxlength=240>"
+        "<div><button type=submit>保存简报</button></div></form></details>"
+    )
 
 
 def _review_summary_card(d: dict, names: dict) -> str:
@@ -1549,8 +1466,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                                        review_status=d.get("review_status") or "none",
                                        compact=True, detail_href=url_for(f"/task/{d['task_id']}"))
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
-        raw_title = (d.get("task_title") or d.get("title") or "未命名任务").strip()
-        clean_title = _strip_jargon_for_boss(raw_title) or raw_title
+        clean_title = (d.get("task_title") or d.get("title") or "未命名任务").strip()
         badge = _review_badge(d, "wd-chip")
         if not badge:
             lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
@@ -1588,14 +1504,9 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         return _row("alert", f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a>", meta, act, detail)
 
     def agent_review_item(item):
-        clean_title = _strip_jargon_for_boss(item.get("title") or "") or item.get("title") or "未命名任务"
-        did = _extract_boss_done_line(item.get("done_summary") or "", "", clean_title)
-        detail = (
-            "<div class=boss-brief>"
-            f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{e(did)}</span></div>"
-            "<div class='bb-line bb-ok'><span class=bb-k>结果</span><span class=bb-v>执行方已汇报完工，待你确认结案。</span></div>"
-            "</div>"
-        )
+        clean_title = (item.get("title") or "未命名任务").strip()
+        blocks = _split_progress_blocks(item.get("done_summary") or "")
+        detail = _render_handin_card(blocks[0]) if blocks else ""
         act = (rework_task_form(owner_csrf, item["id"], item["version"], back=back, task_state=item["state"])
                if owner_csrf else "")
         title = f"<a href='{_task_href(item['id'])}'>{e(clean_title)}</a> <span class='wd-chip ok'>已汇报待验收</span>"
@@ -1967,10 +1878,12 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                                            draft=d["status"] == "DRAFT", review_status=d.get("review_status") or "none")
                    if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
             atts_html = render_inline_attachments(dlv_atts.get(d["id"]))
+            brief_html = _render_boss_deliverable_brief(d, d["title"])
+            edit_brief_html = _brief_edit_form(owner_csrf, d, back) if d["status"] != "ACCEPTED" else ""
             rev_html = _review_summary_card(d, names)
             return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
                     f"<span class=meta>v{d['revision']}</span>{_review_badge(d, 'chip')}"
-                    f"<div class=meta>{ref_html}</div>{rev_html}{atts_html}{act}</div>")
+                    f"<div class=meta>{ref_html}</div>{brief_html}{edit_brief_html}{rev_html}{atts_html}{act}</div>")
         dlv_html = f"<h3 class=sub-h>交付物</h3>{''.join(dlv_row(d) for d in deliverables)}"
 
     watch_html = ""
