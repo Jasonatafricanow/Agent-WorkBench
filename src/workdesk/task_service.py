@@ -1891,7 +1891,12 @@ class _Batch:
             note_lines.append(f"合并说明：{reason}")
         if retired_dlv_notes:
             note_lines.append("已合流归档旧交付物：" + "；".join(retired_dlv_notes))
-        moved_summary = "、".join(f"{k}:{v}" for k, v in moved.items() if v)
+        moved_labels = {
+            "deliverables": "交付物", "retired_deliverables": "已归档旧交付物", "commitments": "承诺",
+            "checkpoints": "工作书签", "reminders": "提醒", "watches": "外部监控",
+            "human_actions": "待处理项", "approvals": "审批", "dependencies": "依赖", "message_links": "关联消息",
+        }
+        moved_summary = "、".join(f"{moved_labels.get(k, k)} {v} 项" for k, v in moved.items() if v)
         if moved_summary:
             note_lines.append(f"已迁移关联记录：{moved_summary}")
         merge_note = "\n".join(note_lines)
