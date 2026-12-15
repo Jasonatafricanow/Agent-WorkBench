@@ -2894,6 +2894,9 @@ class _Batch:
         if verdict not in REVIEW_VERDICTS:
             raise InvalidOperation(f"verdict must be one of {', '.join(REVIEW_VERDICTS)}", field="verdict")
         summary = _text(op.get("summary"), "summary", required=True)[:1200]
+        boss_why = _text(op.get("boss_why"), "boss_why")[:120]
+        boss_what = _text(op.get("boss_what"), "boss_what")[:160]
+        boss_verify = _text(op.get("boss_verify"), "boss_verify")[:160]
         checks = normalize_checks(op.get("checks"))
         issues = normalize_issues(op.get("issues"))
         report_ref = _text(op.get("report_ref"), "report_ref")[:400]
@@ -2907,10 +2910,12 @@ class _Batch:
 
         self.c.execute(
             """INSERT INTO deliverable_reviews(id,workspace_id,deliverable_id,task_id,deliverable_revision,
-                 reviewer_principal_id,reviewer_model,verdict,summary,checks_json,issues_json,report_ref,
-                 source_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 reviewer_principal_id,reviewer_model,verdict,summary,boss_why,boss_what,boss_verify,
+                 checks_json,issues_json,report_ref,source_ref,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (review_id, self.ws, did, task["id"], job["revision"], self.actor.principal_id, reviewer_model,
-             verdict, summary, _dumps(checks), _dumps(issues), report_ref, job["id"], self.now))
+             verdict, summary, boss_why, boss_what, boss_verify,
+             _dumps(checks), _dumps(issues), report_ref, job["id"], self.now))
         self.c.execute(
             """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
                WHERE workspace_id=? AND id=?""",
@@ -2952,8 +2957,10 @@ class _Batch:
             (self.ws, did),
         ).fetchone()
         dlv_summary = (sub_ev["reason"] if sub_ev and sub_ev["reason"] else "") or (task["done_summary"] or "")
-        review_obj = {"id": review_id, "verdict": verdict, "summary": summary, "checks": checks,
-                      "issues": issues, "counts": counts, "report_ref": report_ref, "reviewer_model": reviewer_model}
+        review_obj = {"id": review_id, "verdict": verdict, "summary": summary,
+                      "boss_why": boss_why, "boss_what": boss_what, "boss_verify": boss_verify,
+                      "checks": checks, "issues": issues, "counts": counts,
+                      "report_ref": report_ref, "reviewer_model": reviewer_model}
 
         rework_wake_id = None
         owner_notified = False

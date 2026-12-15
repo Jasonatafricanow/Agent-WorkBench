@@ -265,8 +265,17 @@ def format_review_notice(
     header_title = clean_task or clean_dlv or "未命名任务"
     lines = [f"{tag} {header_title} (v{revision})"]
 
+    # 0. 为什么做（优先使用独立审核员提炼的老板人话简报）
+    boss_why = _trim_clean(review.get("boss_why") or "", 80)
+    boss_what = _trim_clean(review.get("boss_what") or "", 120)
+    boss_verify = _trim_clean(review.get("boss_verify") or "", 120)
+    if boss_why:
+        lines.extend(["", f"为什么做：\n{boss_why}"])
+
     # 1. 做了什么
-    what_done = _trim_clean(deliverable_summary, 220) if deliverable_summary else _trim_clean(review.get("summary") or "", 200)
+    what_done = boss_what or (
+        _trim_clean(deliverable_summary, 220) if deliverable_summary else _trim_clean(review.get("summary") or "", 200)
+    )
     if what_done:
         lines.extend(["", f"做了什么：\n{what_done}"])
 
@@ -285,13 +294,16 @@ def format_review_notice(
     sev_map = {"high": "高风险", "medium": "需核对", "low": "提示"}
     check_items: list[str] = []
     seen_titles: set[str] = set()
+    if boss_verify:
+        check_items.append(f"实测验收：{boss_verify}")
+        seen_titles.add(boss_verify)
     for iss in (review.get("issues") or [])[:3]:
         sev = sev_map.get(str(iss.get("severity") or "medium").lower(), "需核对")
         t = _trim_clean(iss.get("title") or "", 90)
         if t and t not in seen_titles:
             seen_titles.add(t)
             check_items.append(f"[{sev}] {t}")
-    if len(check_items) < 3:
+    if len(check_items) < 3 and not boss_verify:
         for chk in (review.get("checks") or []):
             res = str(chk.get("result") or "").lower()
             if res not in ("fail", "warn", "unknown"):
@@ -306,8 +318,11 @@ def format_review_notice(
                 break
 
     if check_items:
-        numbered = "\n".join(f"{idx}. {item}" for idx, item in enumerate(check_items, 1))
-        lines.extend(["", f"需要你检查：\n{numbered}"])
+        if len(check_items) == 1 and boss_verify:
+            lines.extend(["", f"需要你检查：\n{boss_verify}"])
+        else:
+            numbered = "\n".join(f"{idx}. {item}" for idx, item in enumerate(check_items, 1))
+            lines.extend(["", f"需要你检查：\n{numbered}"])
     elif verdict == "passed":
         lines.extend(["", "需要你检查：\n合规已全项复核通过，无待核风险，确认无异议直接签收即可。"])
     else:

@@ -543,16 +543,35 @@ def _extract_boss_verify_html(d: dict, hi: dict[str, str]) -> tuple[str, str]:
 
 
 def _render_boss_deliverable_brief(d: dict, display_title: str) -> str:
-    """Render an ultra-clean 1-2 line boss card (做了啥 + 怎么验, <=120 chars, zero filler/codes)."""
+    """Render a crisp <=150-char boss brief.
+
+    Priority 1: Auto-Reviewer's own synthesized `boss_why` / `boss_what` / `boss_verify` (written
+    with full task + diff + test context in the same submit_review call, zero extra tool calls).
+    Priority 2: Submitter's explicit `boss_summary` / `verify_hint`.
+    Priority 3: Clean fallback for legacy cards (never broken 为什么 fragments or empty filler).
+    """
+    rev = d.get("latest_review") or {}
+    rev_why = (rev.get("boss_why") or "").strip()
+    rev_what = (rev.get("boss_what") or "").strip()
+    rev_verify = (rev.get("boss_verify") or "").strip()
+
     hi = _extract_boss_handin_fields(d.get("task_done_summary") or "")
     did = _extract_boss_done_line(
         d.get("task_done_summary") or "", d.get("title") or "", d.get("task_title") or "",
-        limit=72, boss_summary=d.get("boss_summary") or "",
+        limit=72, boss_summary=rev_what or (d.get("boss_summary") or ""),
     )
-    verify_html, verify_cls = _extract_boss_verify_html(d, hi)
-    rows: list[str] = [
-        f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{escape(did)}</span></div>"
-    ]
+    if rev_verify:
+        rw = int(d.get("rework_count") or 0)
+        rw_txt = f"（已自动返工 {rw} 轮）" if (rw > 0 and d.get("review_status") == "passed") else ""
+        verify_cls = "bb-ok" if d.get("review_status") == "passed" else ("bb-warn" if d.get("review_status") == "failed" else "bb-res")
+        verify_html = escape(_clip_clause(rev_verify, 65) + rw_txt)
+    else:
+        verify_html, verify_cls = _extract_boss_verify_html(d, hi)
+
+    rows: list[str] = []
+    if rev_why:
+        rows.append(f"<div class='bb-line'><span class=bb-k>为什么</span><span class=bb-v>{escape(_clip_clause(rev_why, 42))}</span></div>")
+    rows.append(f"<div class='bb-line'><span class=bb-k>做了啥</span><span class=bb-v>{escape(did)}</span></div>")
     if verify_html:
         rows.append(f"<div class='bb-line {verify_cls}'><span class=bb-k>怎么验</span><span class=bb-v>{verify_html}</span></div>")
     return f"<div class=boss-brief>{''.join(rows)}</div>"
