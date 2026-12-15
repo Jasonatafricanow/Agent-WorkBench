@@ -609,6 +609,8 @@ def task_panel(csrf: str, task: dict, focus_slot: str | None, tz: ZoneInfo) -> s
     hand = _post(csrf, back,
                  _who_input(task.get("people", ()), task.get("recent", ()), "交给谁", list_id="wb-holders-hand") +
                  _executor_select(task.get("executors", ()), heartbeats=task.get("heartbeats")) +
+                 "<label class=meta style='display:inline-flex;align-items:center;gap:4px'>"
+                 "<input type=checkbox name=pin_executor value=1> 仅限该执行器（不可用时不切流）</label>" +
                  "<input type=text name=ask placeholder='要对方做什么（可空）' maxlength=400>"
                  f"<button class=primary>{'改交给他' if holder else '交给他'}</button>",
                  action="handoff", state=state, cancel=open_deps, title=task["title"], from_executor=int(from_agent), **common)
@@ -762,7 +764,9 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         wclass = (form.get("work_class") or "").strip() or REPORT_WORK_CLASS
         alevel = (form.get("autonomy_level") or "").strip() or "agent_supervised"
         return {"op": "assign_responsibility", "task_id": task_id, "executor_id": receiver, "work_class": wclass,
-                "autonomy_level": alevel, "allowed_actions": [], **base, "reason": "主人指派执行 Agent"}
+                "autonomy_level": alevel, "allowed_actions": [],
+                "pin_executor": form.get("pin_executor") == "1",
+                **base, "reason": "主人指派执行 Agent"}
     if action == "create":
         op = {"op": "create_task", "ref": "new", "title": form.get("title", ""), "state": form.get("state") or "READY",
               "priority": int(form.get("priority") or 2), **base, "reason": "主人在网页工作台新建"}

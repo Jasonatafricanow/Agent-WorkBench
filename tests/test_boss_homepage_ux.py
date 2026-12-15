@@ -645,6 +645,97 @@ class BossHomepageUxTest(unittest.TestCase):
             self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-c'").fetchone()[0], "CANCELLED")
             self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-b'").fetchone()[0], "DONE")
 
+    def test_unavailable_executor_auto_fallbacks_unless_pinned_and_avoids_ping_pong(self):
+        from workdesk import DelegationProfileAdmin
+        from workdesk.executors import REPORT_WORK_CLASS, heartbeat, inbox, register
+
+        register(self.db, "ws", "claude", "Claude Code · ThinkPad", "c" * 40)
+        register(self.db, "ws", "agy", "Antigravity (agy) · ThinkPad", "a" * 40)
+        DelegationProfileAdmin(self.db, clock=lambda: NOW).publish(
+            owner=self.actor, work_class=REPORT_WORK_CLASS, max_autonomy_level="agent_supervised", allowed_actions=[]
+        )
+        claude_actor = ActorContext("ws", "claude", "editor", "executor")
+        agy_actor = ActorContext("ws", "agy", "editor", "executor")
+        heartbeat(self.db, claude_actor, host_name="ThinkPad", runner_status="idle", now=NOW)
+        heartbeat(self.db, agy_actor, host_name="ThinkPad", runner_status="idle", now=NOW)
+
+        # Case 1: Normal unpinned task -> Claude billing past due -> auto-fallback to ThinkPad agy!
+        t1 = self.svc.apply(
+            actor=self.actor, idempotency_key="fb-create-1",
+            operations=[
+                {"op": "create_task", "ref": "t1", "title": "上线 Statebar 至 NAS", "state": "READY",
+                 "priority": 1, "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "create"},
+                {"op": "assign_responsibility", "task_id": "$t1", "executor_id": "claude",
+                 "work_class": REPORT_WORK_CLASS, "autonomy_level": "agent_supervised", "allowed_actions": [],
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "assign"},
+            ],
+        )[0]["task_id"]
+        c_aid = inbox(self.db, claude_actor, now=NOW)["assignments"][0]["assignment_id"]
+        self.svc.apply(actor=claude_actor, idempotency_key="fb-claim-1", operations=[
+            {"op": "executor_receipt", "assignment_id": c_aid, "action": "claim", "evidence_type": "system"}
+        ])
+        fail_res = self.svc.apply(actor=claude_actor, idempotency_key="fb-fail-1", operations=[
+            {"op": "executor_receipt", "assignment_id": c_aid, "action": "report", "failed": True,
+             "exit_code": 1,
+             "error_summary": "Claude Code can't use your Claude subscription, usually because a payment is past due",
+             "text": "Claude Code can't use your Claude subscription", "evidence_type": "reported_third_party"}
+        ])[0]
+        self.assertEqual(fail_res["fallback_switched_to"], "agy")
+        # ThinkPad agy immediately has the handoff job in its inbox!
+        agy_jobs = [j for j in inbox(self.db, agy_actor, now=NOW)["assignments"] if j["task_id"] == t1]
+        self.assertEqual(len(agy_jobs), 1)
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(c.execute("SELECT status FROM wake_events WHERE id=?", (c_aid,)).fetchone()[0], "failed")
+            notice = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (t1,)
+            ).fetchone()[0])["text"]
+            self.assertIn("[自动切流]", notice)
+            self.assertIn("Antigravity (agy)", notice)
+
+        # Anti-ping-pong: if agy ALSO fails with quota error, it MUST NOT bounce back to claude!
+        a_aid = agy_jobs[0]["assignment_id"]
+        self.svc.apply(actor=agy_actor, idempotency_key="fb-claim-2", operations=[
+            {"op": "executor_receipt", "assignment_id": a_aid, "action": "claim", "evidence_type": "system"}
+        ])
+        fail_res2 = self.svc.apply(actor=agy_actor, idempotency_key="fb-fail-2", operations=[
+            {"op": "executor_receipt", "assignment_id": a_aid, "action": "report", "failed": True,
+             "exit_code": 1, "error_summary": "insufficient_quota: quota exceeded",
+             "text": "quota exceeded", "evidence_type": "reported_third_party"}
+        ])[0]
+        self.assertNotIn("fallback_switched_to", fail_res2)
+
+        # Case 2: Explicitly pinned task (pin_executor=True) -> NO fallback, alerts owner directly!
+        t2 = self.svc.apply(
+            actor=self.actor, idempotency_key="fb-create-2",
+            operations=[
+                {"op": "create_task", "ref": "t2", "title": "测试 Claude 专属能力", "state": "READY",
+                 "priority": 1, "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "create"},
+                {"op": "assign_responsibility", "task_id": "$t2", "executor_id": "claude", "pin_executor": True,
+                 "work_class": REPORT_WORK_CLASS, "autonomy_level": "agent_supervised", "allowed_actions": [],
+                 "evidence_type": "explicit_user", "source_ref": "owner:test", "reason": "pin"},
+            ],
+        )[0]["task_id"]
+        c_aid2 = [j for j in inbox(self.db, claude_actor, now=NOW)["assignments"] if j["task_id"] == t2][0]["assignment_id"]
+        self.svc.apply(actor=claude_actor, idempotency_key="fb-claim-p", operations=[
+            {"op": "executor_receipt", "assignment_id": c_aid2, "action": "claim", "evidence_type": "system"}
+        ])
+        pin_res = self.svc.apply(actor=claude_actor, idempotency_key="fb-fail-p", operations=[
+            {"op": "executor_receipt", "assignment_id": c_aid2, "action": "report", "failed": True,
+             "exit_code": 1, "error_summary": "Claude Code can't use your Claude subscription, payment is past due",
+             "text": "payment is past due", "evidence_type": "reported_third_party"}
+        ])[0]
+        self.assertNotIn("fallback_switched_to", pin_res)
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(
+                c.execute("SELECT current_executor_id FROM task_responsibilities WHERE task_id=?", (t2,)).fetchone()[0],
+                "claude",
+            )
+            notice2 = json.loads(c.execute(
+                "SELECT payload_json FROM delivery_outbox WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (t2,)
+            ).fetchone()[0])["text"]
+            self.assertIn("[执行异常]", notice2)
+            self.assertIn("已明确指定该执行器，未自动切换", notice2)
+
 
 if __name__ == "__main__":
     unittest.main()
