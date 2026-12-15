@@ -80,6 +80,12 @@ def main(argv=None) -> int:
     ro.add_argument("--workspace", required=True)
     ro.add_argument("--principal", required=True)
     ro.add_argument("--file", required=True)
+    ra = sub.add_parser("reassign-executor", help="owner reassigns a task to another active executor and dispatches wake")
+    ra.add_argument("--workspace", required=True)
+    ra.add_argument("--principal", required=True)
+    ra.add_argument("--task-id", required=True)
+    ra.add_argument("--executor-id", required=True)
+    ra.add_argument("--reason", default="原执行器不可用，切流至可用执行器继续执行")
     bk = sub.add_parser("backup")
     bk.add_argument("--to", required=True)
     sub.add_parser("verify", help="integrity/restore check of a database file")
@@ -234,6 +240,35 @@ def main(argv=None) -> int:
             svc.apply(actor=actor, idempotency_key=f"cli:retire:{tid}:{utc_now()}:{idx}", operations=[op_item])
             retired.append({"task_id": tid, "action": mode})
         print(json.dumps({"retired_count": len(retired), "items": retired}, ensure_ascii=False))
+    elif a.cmd == "reassign-executor":
+        from .executors import REPORT_WORK_CLASS
+        from .storage import connect
+        from .task_service import SqliteTaskService
+        migrate(a.db)
+        with connect(a.db) as conn:
+            trow = conn.execute("SELECT version, state FROM tasks WHERE workspace_id=? AND id=?", (a.workspace, a.task_id)).fetchone()
+        if trow is None:
+            print("task not found", file=sys.stderr)
+            return 2
+        actor = ActorContext(a.workspace, a.principal, "owner", "cli")
+        svc = SqliteTaskService(a.db)
+        res = svc.apply(
+            actor=actor,
+            idempotency_key=f"cli:reassign:{a.task_id}:{a.executor_id}:{utc_now()}",
+            operations=[{
+                "op": "assign_responsibility",
+                "task_id": a.task_id,
+                "expected_version": trow["version"],
+                "executor_id": a.executor_id,
+                "work_class": REPORT_WORK_CLASS,
+                "autonomy_level": "agent_supervised",
+                "allowed_actions": [],
+                "reason": a.reason,
+                "evidence_type": "explicit_user",
+                "source_ref": "cli:reassign-executor",
+            }],
+        )[0]
+        print(json.dumps(res, ensure_ascii=False))
     elif a.cmd == "backup":
         from .storage import backup
         print(backup(a.db, a.to))

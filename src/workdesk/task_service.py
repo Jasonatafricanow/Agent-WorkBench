@@ -2213,6 +2213,105 @@ class _Batch:
                         **({"review": True, "deliverable_id": job["deliverable_id"]} if is_review else {}),
                     },
                 )
+
+                # Auto-fallback when the current executor is unavailable (subscription expired, billing past due,
+                # quota/auth/CLI error), UNLESS the task explicitly pinned this executor.
+                unavail_reason_cn = ""
+                pinned_no_fallback = False
+                if not is_review and not is_triage and not is_manual_wrap_up:
+                    is_unavail, unavail_reason_cn = self._is_executor_unavailable_error(
+                        error_summary, stop_reason, exit_code
+                    )
+                    if is_unavail:
+                        resp = self.c.execute(
+                            "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                            (self.ws, job["task_id"]),
+                        ).fetchone()
+                        if resp is not None:
+                            if self._is_executor_pinned(task, resp):
+                                pinned_no_fallback = True
+                            else:
+                                # Exclude any executor that already failed with unavailability on this task in the last 30m
+                                cutoff = (datetime.fromisoformat(self.now[:-1]) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                prev_fail_rows = self.c.execute(
+                                    """SELECT after_json FROM task_events
+                                       WHERE workspace_id=? AND task_id=? AND kind='executor_run_failed' AND occurred_at>=?""",
+                                    (self.ws, job["task_id"], cutoff),
+                                ).fetchall()
+                                failed_execs: set[str] = {self.actor.principal_id}
+                                for fr in prev_fail_rows:
+                                    try:
+                                        fa = json.loads(fr["after_json"] or "{}")
+                                    except ValueError:
+                                        fa = {}
+                                    if fa.get("executor_id"):
+                                        fe_unavail, _ = self._is_executor_unavailable_error(
+                                            str(fa.get("error_summary") or ""),
+                                            fa.get("stop_reason"),
+                                            fa.get("exit_code"),
+                                        )
+                                        if fe_unavail:
+                                            failed_execs.add(str(fa["executor_id"]))
+                                fb_target = self._pick_fallback_coding_executor(
+                                    exclude_principals=failed_execs,
+                                    prefer_same_host_as=self.actor.principal_id,
+                                )
+                                if fb_target:
+                                    # Cleanly mark old wake failed (not unknown) so it doesn't clutter unknown_outcomes
+                                    self.c.execute(
+                                        "UPDATE wake_events SET status='failed', lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=?",
+                                        (self.now, self.ws, job["id"]),
+                                    )
+                                    self.c.execute(
+                                        """UPDATE task_responsibilities
+                                           SET current_executor_id=?, version=version+1, updated_by_principal_id=?, updated_at=?
+                                           WHERE workspace_id=? AND task_id=?""",
+                                        (fb_target, self.actor.principal_id, self.now, self.ws, job["task_id"]),
+                                    )
+                                    profile = self.s._profile(self.c, self.ws, resp["profile_id"]) if resp["profile_id"] else None
+                                    fb_reason = f"原执行器 {who_name} 不可用（{unavail_reason_cn}），自动切流至 {fb_target} 继续执行"
+                                    self._responsibility_event(
+                                        job["task_id"], "delegated",
+                                        {"reason": fb_reason, "source_ref": job["id"]},
+                                        resp, fb_target, resp["autonomy_level"], profile,
+                                    )
+                                    fb_ev_id = self.event(
+                                        job["task_id"], "executor_unavailable_fallback",
+                                        {"reason": fb_reason, "source_ref": job["id"]},
+                                        evidence,
+                                        before={"executor_id": self.actor.principal_id},
+                                        after={
+                                            "from_executor_id": self.actor.principal_id,
+                                            "to_executor_id": fb_target,
+                                            "unavailable_reason": unavail_reason_cn,
+                                            "error_summary": error_summary,
+                                        },
+                                    )
+                                    fb_wake_id = self._notify_executor(
+                                        job["task_id"], fb_ev_id, "agent_handoff", cross_device_handoff=True
+                                    )
+                                    fb_prow = self.c.execute("SELECT display_name FROM principals WHERE id=?", (fb_target,)).fetchone()
+                                    fb_name = fb_prow["display_name"] if fb_prow else fb_target
+                                    self._enqueue_owner_notice(
+                                        job["task_id"],
+                                        "\n".join([
+                                            "[自动切流] 执行器不可用，已自动切给备选 Agent 继续执行",
+                                            f"任务：{task_title}",
+                                            f"原执行器：{who_name}（{unavail_reason_cn}）",
+                                            f"接手执行器：{fb_name}（无需人工干预）",
+                                        ]),
+                                        dedupe_key=f"exec-fallback:{job['id']}:{fb_target}",
+                                        kind="executor_fallback",
+                                    )
+                                    return {
+                                        "task_id": job["task_id"],
+                                        "assignment_id": job["id"],
+                                        "event_id": event_id,
+                                        "executor_id": self.actor.principal_id,
+                                        "fallback_switched_to": fb_target,
+                                        "fallback_wake_event_id": fb_wake_id,
+                                    }
+
                 is_abnormal_error = (exit_code is not None and exit_code != 0) or bool(stop_reason)
                 if is_manual_wrap_up:
                     header = "[已按指令收尾] 任务已保存断点并暂停"
@@ -2230,6 +2329,10 @@ class _Batch:
                     reason_part = f" · {stop_reason}" if stop_reason else ""
                     alert_lines.append(f"原因：{code_part}{reason_part}" if is_manual_wrap_up else f"退出码：{code_part}{reason_part}")
                 alert_lines.append(f"收尾说明：{error_summary}" if is_manual_wrap_up else f"报错摘要：{error_summary}")
+                if pinned_no_fallback:
+                    alert_lines.append(f"切流说明：检测到{unavail_reason_cn}，但本任务已明确指定该执行器，未自动切换。")
+                elif unavail_reason_cn:
+                    alert_lines.append(f"切流说明：检测到{unavail_reason_cn}，但当前没有其他在线可用的备选执行器。")
                 self._enqueue_owner_notice(
                     job["task_id"],
                     "\n".join(alert_lines),
@@ -2261,27 +2364,93 @@ class _Batch:
         return {"task_id": job["task_id"], "assignment_id": job["id"], "event_id": event_id,
                 "executor_id": self.actor.principal_id}
 
-    def _pick_fallback_coding_executor(self, *, exclude_principal: str) -> str | None:
-        """Pick one distinct active non-reviewer coding executor (preferring online devices)."""
+    @staticmethod
+    def _is_executor_unavailable_error(error_summary: str, stop_reason: str | None, exit_code: int | None) -> tuple[bool, str]:
+        """Detect executor-level unavailability (expired subscription/billing, quota, auth, CLI missing)."""
+        del exit_code
+        blob = f"{error_summary or ''} {stop_reason or ''}".lower()
+        if not blob.strip():
+            return False, ""
+        if any(k in blob for k in (
+            "payment is past due", "past due", "settings/billing", "billing",
+            "can't use your claude subscription", "subscription", "credit balance",
+            "insufficient_quota", "quota exceeded", "out of quota", "plan limit", "usage limit",
+        )):
+            return True, "订阅欠费或额度不可用"
+        if any(k in blob for k in (
+            "not logged in", "authentication_error", "invalid_api_key", "invalid api key",
+            "login required", "token expired", "unauthorized", "oauth", "re-authenticate",
+        )):
+            return True, "账号登录或授权失效"
+        if any(k in blob for k in (
+            "rate limit", "too many requests", "overloaded", "service unavailable",
+            "capacity exhausted", "model unavailable",
+        )):
+            return True, "服务限流或容量耗尽"
+        if any(k in blob for k in (
+            "command not found", "not recognized as an internal or external command",
+            "executable not found", "winerror 2", "enoent",
+        )):
+            return True, "本机执行器 CLI 未就绪"
+        return False, ""
+
+    @staticmethod
+    def _is_executor_pinned(task, resp) -> bool:
+        """Return True only when the owner explicitly pinned this task to a specific executor."""
+        try:
+            if resp is not None and int(resp["pin_executor"] or 0) == 1:
+                return True
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        text = f"{task['title'] or ''}\n{task['goal'] or ''}".lower()
+        # Only honor explicit pinning phrases (e.g. "派单 Claude", "指定 claude", "必须用 codex", "仅限 agy")
+        return bool(re.search(
+            r"(?:明确指定|指定|仅用|仅限|必须用|只用|派单)\s*(?:claude|claude\s*code|codex|agy|antigravity)",
+            text,
+        ))
+
+    def _pick_fallback_coding_executor(
+        self,
+        *,
+        exclude_principal: str = "",
+        exclude_principals: set[str] | None = None,
+        prefer_same_host_as: str | None = None,
+    ) -> str | None:
+        """Pick one distinct active non-reviewer coding executor (preferring online same-host devices first)."""
         from .executors import heartbeats_map, roster
         from .reviews import DEFAULT_REVIEWER_ID
 
+        excluded = set(exclude_principals or ())
+        if exclude_principal:
+            excluded.add(exclude_principal)
         hbs = heartbeats_map(self.c, self.ws, self.now)
         candidates = [
             pid for pid, _ in roster(self.c, self.ws)
-            if pid != exclude_principal and pid != DEFAULT_REVIEWER_ID
+            if pid not in excluded and pid != DEFAULT_REVIEWER_ID
         ]
         if not candidates:
             return None
+
+        src_host = ((hbs.get(prefer_same_host_as or "") or {}).get("host_name") or "").strip().lower()
+        online_cands: list[tuple[int, int, str]] = []
+        offline_cands: list[str] = []
         for pid in candidates:
             hb = hbs.get(pid) or {}
             caps = hb.get("capabilities") or {}
-            if hb.get("online") and not caps.get("review_only"):
-                return pid
-        for pid in candidates:
-            caps = (hbs.get(pid) or {}).get("capabilities") or {}
-            if not caps.get("review_only"):
-                return pid
+            if caps.get("review_only"):
+                continue
+            if hb.get("online"):
+                same_host = 0 if (src_host and (hb.get("host_name") or "").strip().lower() == src_host) else 1
+                is_idle = 0 if (hb.get("runner_status") == "idle") else 1
+                online_cands.append((same_host, is_idle, pid))
+            else:
+                offline_cands.append(pid)
+        if online_cands:
+            online_cands.sort()
+            return online_cands[0][2]
+        # For unavailable-executor fallback, prefer only online executors unless caller only passed exclude_principal
+        if exclude_principals is None and offline_cands:
+            return offline_cands[0]
         return None
 
     def _evaluate_auto_continue(
@@ -4256,6 +4425,7 @@ class _Batch:
             "evidence_requirements_json": profile["evidence_requirements_json"] if profile else "[]",
             "escalation_policy_json": profile["escalation_policy_json"] if profile else "{}",
             "profile_version": profile["version"] if profile else 1, "status": "active",
+            "pin_executor": 1 if op.get("pin_executor") else 0,
         }
         try:
             self.s._envelope(row | {"profile_version": row["profile_version"]}, profile)
