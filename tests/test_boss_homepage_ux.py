@@ -416,6 +416,92 @@ class BossHomepageUxTest(unittest.TestCase):
             self.assertIn("需要你检查：\n给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", notice)
             self.assertNotIn("很长很长的旧技术交付描述", notice)
 
+    def test_zero_wake_supersede_and_merge_retire_deliverables_into_done_task(self):
+        from workdesk.dashboard import render_task
+
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,done_summary,state,priority,version,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("t-old-1", "ws", "owner", "放宽超时至 8000ms", "已放宽至 8000ms", "READY", 1, 1, NOW, NOW),
+                    ("t-old-2", "ws", "owner", "v1.6.7 紧急画布修复", "已修画布循环", "READY", 1, 1, NOW, NOW),
+                    ("t-new-done", "ws", "owner", "v1.6.9 奇遇重构上线", "v1.6.9 已全量上线", "DONE", 1, 1, NOW, NOW),
+                ],
+            )
+            c.executemany(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'SUBMITTED',1,'deploy','conditional',?,?)""",
+                [
+                    ("dlv-old-1", "ws", "t-old-1", "8000ms 放宽", "nas:xiyue", NOW, NOW),
+                    ("dlv-old-2", "ws", "t-old-2", "v1.6.7 修复", "http://192.144.160.5/", NOW, NOW),
+                ],
+            )
+
+        # Homepage shows the compact 合流 / 已覆盖 fold button on pending cards
+        html0 = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        self.assertIn("合流 / 已覆盖", html0)
+        self.assertIn("已由后续处理 · 归档（不拉起 Agent）", html0)
+        self.assertIn("v1.6.9 奇遇重构上线", html0)
+
+        app = WorkbenchApp(
+            self.db,
+            host_token="h" * 24,
+            dashboard_token="d" * 24,
+            dashboard_workspace="ws",
+            dashboard_principal="owner",
+            owner_token="o" * 24,
+            clock=lambda: NOW,
+        )
+
+        # 1. Zero-wake direct archive (supersede_task)
+        msg1 = app.owner_form({
+            "action": "supersede_task",
+            "nonce": "sup1",
+            "task_id": "t-old-1",
+            "version": "1",
+            "reason": "已在后续根治回路并升级为 15s/30s",
+        })
+        self.assertIn("未拉起 Agent", msg1)
+
+        # 2. Zero-wake merge into an ALREADY DONE task with retire_deliverables=1
+        msg2 = app.owner_form({
+            "action": "merge_task",
+            "nonce": "mrg1",
+            "task_id": "t-old-2",
+            "version": "1",
+            "target_task_id": "t-new-done",
+            "retire_deliverables": "1",
+            "reason": "已由 v1.6.9 完整覆盖",
+        })
+        self.assertIn("未拉起 Agent", msg2)
+
+        with closing(sqlite3.connect(self.db)) as c:
+            c.row_factory = sqlite3.Row
+            # Zero wake_events created (no Agent woken!)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM wake_events").fetchone()[0], 0)
+            # Both old tasks cancelled, both old deliverables marked superseded
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-old-1'").fetchone()[0], "CANCELLED")
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-old-2'").fetchone()[0], "CANCELLED")
+            d1 = c.execute("SELECT status, acceptance_source_ref FROM deliverables WHERE id='dlv-old-1'").fetchone()
+            d2 = c.execute("SELECT status, acceptance_source_ref FROM deliverables WHERE id='dlv-old-2'").fetchone()
+            self.assertEqual(d1["status"], "REJECTED")
+            self.assertTrue(d1["acceptance_source_ref"].startswith("superseded:"))
+            self.assertEqual(d2["status"], "REJECTED")
+            self.assertEqual(d2["acceptance_source_ref"], "superseded:merged_into:t-new-done")
+            # Target DONE task absorbed the merge note cleanly without receiving unaccepted deliverables
+            tgt = c.execute("SELECT done_summary FROM tasks WHERE id='t-new-done'").fetchone()[0]
+            self.assertIn("已合流归档旧交付物：v1.6.7 修复 (v1)", tgt)
+            self.assertEqual(
+                c.execute("SELECT COUNT(*) FROM deliverables WHERE task_id='t-new-done'").fetchone()[0], 0
+            )
+
+        # Pending queue is now empty, and detail page renders 已合流/覆盖 badge
+        ov = self.svc.overview(actor=self.actor, limit=50)
+        self.assertEqual(ov["deliverables_pending"], [])
+        detail_html = render_task(self.svc, self.actor, str(self.db), "t-old-1", NOW, owner_csrf="csrf-1")
+        self.assertIn("已合流/覆盖", detail_html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1292,6 +1292,18 @@ def _human_detail(h: dict, names: dict) -> tuple[str, bool, bool]:
     return meta_part + ask_html, can_apply, needs_delay
 
 
+def _merge_targets(database: str, workspace_id: str) -> list[tuple[str, str, str]]:
+    if not (database and workspace_id):
+        return []
+    with closing(connect(database)) as conn:
+        return [(r[0], r[1], r[2]) for r in conn.execute(
+            """SELECT id, title, state FROM tasks
+               WHERE workspace_id=? AND state != 'CANCELLED' AND title NOT LIKE '% 开发进度'
+               ORDER BY state='DONE', updated_at DESC LIMIT 60""",
+            (workspace_id,),
+        )]
+
+
 def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", task_meta: dict | None = None,
                 back: str = "/", agent_reviews: list[dict] = (),
                 doing_stale: list[dict] = (),
@@ -1299,6 +1311,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                 now: str = "", database: str = "", workspace_id: str = "") -> str:
     task_meta = task_meta or {}
     dlv_atts_cache: dict[str, dict[str, list[dict]]] = {}
+    merge_candidates = _merge_targets(database, workspace_id) if (owner_csrf and ov.get("deliverables_pending")) else []
 
     def _task_href(tid: str) -> str:
         return e(url_for(f"/task/{tid}"))
@@ -1464,7 +1477,8 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
                                        task_state=meta.get("state", ""), draft=d["status"] == "DRAFT",
                                        review_status=d.get("review_status") or "none",
-                                       compact=True, detail_href=url_for(f"/task/{d['task_id']}"))
+                                       compact=True, detail_href=url_for(f"/task/{d['task_id']}"),
+                                       merge_targets=merge_candidates)
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
         clean_title = (d.get("task_title") or d.get("title") or "未命名任务").strip()
         badge = _review_badge(d, "wd-chip")
@@ -1869,13 +1883,18 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
     deliverables = view.get("deliverables") or []
     dlv_html = ""
     if deliverables:
+        detail_merge_targets = _merge_targets(database, actor.workspace_id) if owner_csrf else []
         def dlv_row(d):
-            lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
+            if d["status"] == "REJECTED" and str(d.get("acceptance_source_ref") or "").startswith("superseded:"):
+                lbl, cls = "已合流/覆盖", ""
+            else:
+                lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
             ref_str = d.get("artifact_ref") or ""
             ref_html = (f"<a href='{e(ref_str)}' target=_blank rel=noopener>{e(ref_str)}</a>"
                         if ref_str.startswith(("http://", "https://")) else e(ref_str))
             act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"],
-                                           draft=d["status"] == "DRAFT", review_status=d.get("review_status") or "none")
+                                           draft=d["status"] == "DRAFT", review_status=d.get("review_status") or "none",
+                                           merge_targets=detail_merge_targets)
                    if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
             atts_html = render_inline_attachments(dlv_atts.get(d["id"]))
             brief_html = _render_boss_deliverable_brief(d, d["title"])

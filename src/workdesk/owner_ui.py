@@ -184,6 +184,8 @@ def merge_task_form(csrf: str, task_id: str, version: int,
                 csrf, back,
                 f"<select name=target_task_id required aria-label='目标任务'><option value=''>选择要并入的目标任务…</option>{opts}</select>"
                 "<input type=text name=reason placeholder='合并说明（可选）' maxlength=300>"
+                "<label class=meta style='display:flex;align-items:center;gap:4px'>"
+                "<input type=checkbox name=retire_deliverables value=1 checked> 同时归档旧待验收交付物（支持并入已完结任务，不拉起 Agent）</label>"
                 "<button class=danger>确认合并并关闭当前任务</button>",
                 action="merge_task", task_id=task_id, version=version,
             ) + "</details>")
@@ -407,7 +409,8 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
                             *, task_state: str = "", draft: bool = False, review_status: str = "none",
-                            compact: bool = False, detail_href: str = "") -> str:
+                            compact: bool = False, detail_href: str = "",
+                            merge_targets: list[tuple[str, str, str]] = ()) -> str:
     if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
         done_btn = ("<button class=primary name=accept_done value=1>拍板签收并结案</button>"
                     if task_state != "DONE" else "")
@@ -463,10 +466,36 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
               "<input type=text name=reason placeholder='打回原因（留空不发）' required maxlength=500>"
               "<button class=danger>打回返工</button></form>")
     detail_link = f"<a class='btn detail-link' href='{e(detail_href)}'>看详情</a>" if detail_href else ""
+
+    # Zero-wake closeout options: merge into a follow-up task OR archive as superseded without waking Agent
+    supersede_parts: list[str] = [
+        (f"<form method=post action='{_ops_action()}' class=inline-act>"
+         f"{_hidden(csrf, back, action='supersede_task', task_id=task_id, version=version)}"
+         "<input type=text name=reason placeholder='后续处理说明（可选，例如：已在后续升级覆盖）' maxlength=300>"
+         "<button>已由后续处理 · 归档（不拉起 Agent）</button></form>")
+    ]
+    others = [(cid, title, state) for cid, title, state in (merge_targets or ()) if cid != task_id]
+    if others:
+        opts = "".join(
+            f"<option value='{e(cid)}'>[{e(STATE_LABELS.get(state, state))}] {e(title[:48])}</option>"
+            for cid, title, state in others
+        )
+        supersede_parts.append(
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='merge_task', task_id=task_id, version=version, retire_deliverables='1')}"
+            f"<select name=target_task_id required aria-label='合流目标任务'><option value=''>合流到其他任务…</option>{opts}</select>"
+            "<input type=text name=reason placeholder='合流说明（可选）' maxlength=300>"
+            "<button>合流并关闭本单</button></form>"
+        )
+    merge_fold = (
+        "<details class=dlv-more><summary>合流 / 已覆盖</summary>"
+        f"<div class=dlv-more-body>{''.join(supersede_parts)}</div></details>"
+    )
     if compact:
-        return f"<div class=dlv-actions>{primary_accept}{rework}{detail_link}</div>"
-    more_html = (f"<details class=dlv-more><summary>更多操作</summary><div class=dlv-more-body>{''.join(secondary_forms)}</div></details>"
-                 if secondary_forms else "")
+        return f"<div class=dlv-actions>{primary_accept}{rework}{detail_link}{merge_fold}</div>"
+    all_more = secondary_forms + supersede_parts
+    more_html = (f"<details class=dlv-more><summary>更多操作 / 合流</summary><div class=dlv-more-body>{''.join(all_more)}</div></details>"
+                 if all_more else "")
     return f"<div class=dlv-actions>{primary_accept}{rework}{more_html}</div>"
 
 
@@ -982,8 +1011,18 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
         target_id = (form.get("target_task_id") or "").strip()
         if not target_id:
             raise InvalidOperation("请选择要并入的目标任务", field="target_task_id")
-        return [{"op": "merge_tasks", "task_id": form.get("task_id", ""), "expected_version": version,
-                 "target_task_id": target_id, **base, "reason": reason or "主人在工作台合并重复任务"}], "已将任务合并到目标任务"
+        retire = form.get("retire_deliverables") == "1"
+        op_merge: dict[str, object] = {
+            "op": "merge_tasks", "task_id": form.get("task_id", ""), "expected_version": version,
+            "target_task_id": target_id, **base, "reason": reason or "主人在工作台合流任务",
+        }
+        if retire:
+            op_merge["retire_deliverables"] = True
+        msg = "已合流到目标任务并归档本单（未拉起 Agent）" if retire else "已将任务合并到目标任务"
+        return [op_merge], msg
+    if action == "supersede_task":
+        return [{"op": "supersede_task", "task_id": form.get("task_id", ""), "expected_version": version,
+                 **base, "reason": reason or "已由后续处理覆盖，直接归档"}], "已归档关闭（未拉起 Agent）"
     if action == "defer_later":
         tid = form.get("task_id")
         why = reason or "主人标记为之后做，暂移出当前焦点"

@@ -1765,23 +1765,41 @@ class _Batch:
             raise InvalidOperation("source task is already cancelled", field="task_id")
         if target["state"] == "CANCELLED":
             raise InvalidOperation("cannot merge into a cancelled task", field="target_task_id")
-        if target["state"] == "DONE" and self.c.execute(
-                f"""SELECT 1 FROM deliverables WHERE workspace_id=? AND task_id=?
-                    AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))}) LIMIT 1""",
-                (self.ws, source["id"], *self.SETTLED_DELIVERABLES)).fetchone():
+        retire_deliverables = bool(op.get("retire_deliverables"))
+        open_dlvs = self.c.execute(
+            f"""SELECT id, title, revision, artifact_ref, status FROM deliverables
+                WHERE workspace_id=? AND task_id=?
+                  AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})""",
+            (self.ws, source["id"], *self.SETTLED_DELIVERABLES)).fetchall()
+        if target["state"] == "DONE" and open_dlvs and not retire_deliverables:
             # Moving unaccepted deliverables under a closed task would skip the acceptance gate (ADR-0005).
-            raise InvalidOperation("源任务还有未验收的交付物，不能并入已完结的任务：请先验收/退回，或先重新打开目标任务",
+            raise InvalidOperation("源任务还有未验收的交付物，不能并入已完结的任务：请先验收/退回，或勾选归档旧交付物后合流",
                                    field="target_task_id")
         if target["id"] not in self.touched:
             self.touched[target["id"]] = target["version"]
 
         reason = _text(op.get("reason"), "reason") or f"合并至任务：{target['title']}"
         moved: dict[str, int] = {}
+        retired_dlv_notes: list[str] = []
 
-        # Move deliverables, commitments, checkpoints
-        moved["deliverables"] = self.c.execute(
-            "UPDATE deliverables SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
-            (target["id"], self.now, self.ws, source["id"])).rowcount
+        # Deliverables: either retire open ones cleanly (zero-wake合流) or relocate all to target
+        if retire_deliverables:
+            for d in open_dlvs:
+                retired_dlv_notes.append(f"{d['title']} (v{d['revision']})")
+            moved["retired_deliverables"] = self.c.execute(
+                f"""UPDATE deliverables
+                    SET status='REJECTED', acceptance_source_ref=?, version=version+1, updated_at=?
+                    WHERE workspace_id=? AND task_id=?
+                      AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})""",
+                (f"superseded:merged_into:{target['id']}", self.now, self.ws, source["id"],
+                 *self.SETTLED_DELIVERABLES)).rowcount
+            moved["deliverables"] = self.c.execute(
+                "UPDATE deliverables SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=? AND status='ACCEPTED'",
+                (target["id"], self.now, self.ws, source["id"])).rowcount
+        else:
+            moved["deliverables"] = self.c.execute(
+                "UPDATE deliverables SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
+                (target["id"], self.now, self.ws, source["id"])).rowcount
         moved["commitments"] = self.c.execute(
             "UPDATE commitments SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
             (target["id"], self.now, self.ws, source["id"])).rowcount
@@ -1854,6 +1872,8 @@ class _Batch:
             note_lines.append(f"原进展摘要：\n{(source['done_summary'] or '').strip()}")
         if reason:
             note_lines.append(f"合并说明：{reason}")
+        if retired_dlv_notes:
+            note_lines.append("已合流归档旧交付物：" + "；".join(retired_dlv_notes))
         moved_summary = "、".join(f"{k}:{v}" for k, v in moved.items() if v)
         if moved_summary:
             note_lines.append(f"已迁移关联记录：{moved_summary}")
@@ -1894,6 +1914,60 @@ class _Batch:
             "moved": moved,
             "target_event_id": target_evt,
             "source_event_id": source_evt,
+        }
+
+    def op_supersede_task(self, op: dict, evidence: str) -> dict:
+        """Archive a task whose pending deliverable has already been superseded by follow-up work (zero Agent wake)."""
+        self.owner_only("supersede task", op)
+        self.strong(op, evidence, "superseding task")
+        task = self.task(op)
+        if task["state"] == "CANCELLED":
+            raise InvalidOperation("task is already cancelled", field="task_id")
+        reason = _text(op.get("reason"), "reason") or "已由后续处理覆盖，直接归档"
+        src_ref = str(op.get("source_ref") or f"owner-supersede:{task['id']}").strip()[:200]
+        open_dlvs = self.c.execute(
+            f"""SELECT id, title, revision FROM deliverables
+                WHERE workspace_id=? AND task_id=?
+                  AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})""",
+            (self.ws, task["id"], *self.SETTLED_DELIVERABLES)).fetchall()
+        retired_ids = [d["id"] for d in open_dlvs]
+        if retired_ids:
+            self.c.execute(
+                f"""UPDATE deliverables
+                    SET status='REJECTED', acceptance_source_ref=?, version=version+1, updated_at=?
+                    WHERE workspace_id=? AND task_id=?
+                      AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})""",
+                (f"superseded:{src_ref}", self.now, self.ws, task["id"], *self.SETTLED_DELIVERABLES))
+            self.event(
+                task["id"], "deliverable_superseded", dict(op, reason=reason), evidence,
+                after={"retired_deliverable_ids": retired_ids,
+                       "retired_titles": [f"{d['title']} (v{d['revision']})" for d in open_dlvs]},
+            )
+        self.c.execute("DELETE FROM task_focus WHERE workspace_id=? AND task_id=?", (self.ws, task["id"]))
+        self._supersede_dispatch(task["id"])
+        self._supersede_deliverable_reviews(task_id=task["id"])
+        self.c.execute(
+            """UPDATE task_responsibilities SET status='revoked', updated_by_principal_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status IN ('active','paused')""",
+            (self.actor.principal_id, self.now, self.ws, task["id"]))
+        note = f"【已由后续处理并归档】{reason}"
+        prev = (task["done_summary"] or "").strip()
+        combined = (prev + "\n\n" + note).strip() if prev else note
+        if len(combined) > MAX_TEXT:
+            combined = combined[-MAX_TEXT:]
+        self.c.execute(
+            "UPDATE tasks SET state='CANCELLED', completed_at=?, done_summary=? WHERE workspace_id=? AND id=?",
+            (self.now, combined, self.ws, task["id"]))
+        ev_id = self.event(
+            task["id"], "state_changed", dict(op, reason=reason), evidence,
+            before={"state": task["state"]},
+            after={"state": "CANCELLED", "superseded": True, "retired_deliverables": len(retired_ids)},
+        )
+        return {
+            "task_id": task["id"],
+            "state": "CANCELLED",
+            "retired_deliverables": len(retired_ids),
+            "event_id": ev_id,
         }
 
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:

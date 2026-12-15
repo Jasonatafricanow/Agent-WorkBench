@@ -1203,7 +1203,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 back = "/"
             try:
                 result = "ok=" + quote(app.owner_form(form))
-                if form.get("action") == "merge_task":
+                if form.get("action") == "merge_task" and not (back == "/" and form.get("retire_deliverables") == "1"):
                     tgt = (form.get("target_task_id") or "").strip()
                     if tgt and all(ch.isalnum() or ch in ("-", "_") for ch in tgt):
                         back = f"/task/{tgt}"
