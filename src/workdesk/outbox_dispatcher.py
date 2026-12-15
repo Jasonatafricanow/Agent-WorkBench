@@ -110,40 +110,40 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
     )
     if did and len(did) <= 55 and owner_decision:
         if payload.get("one_click_accept") or verdict == "passed":
-            accept_btn = {"text": "✅ 确认收货并结案", "callback_data": f"accept:{did}"}
+            accept_btn = {"text": "确认收货并结案", "callback_data": f"accept:{did}"}
         elif verdict == "conditional":
-            accept_btn = {"text": "✅ 拍板签收", "callback_data": f"accept:{did}"}
+            accept_btn = {"text": "拍板签收", "callback_data": f"accept:{did}"}
         else:
-            accept_btn = {"text": "✅ 强行拍板签收", "callback_data": f"wb:do:{did}"}
+            accept_btn = {"text": "强行拍板签收", "callback_data": f"wb:do:{did}"}
         row1 = [accept_btn]
         if tid_ok:
-            row1.append({"text": "🔁 打回返工", "callback_data": f"wb:tr:{tid}"})
+            row1.append({"text": "打回返工", "callback_data": f"wb:tr:{tid}"})
         rows = [row1]
         if tid_ok:
             rows.append([
-                {"text": "✍️ 写批示", "callback_data": f"wb:tn:{tid}"},
-                {"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"},
+                {"text": "写批示", "callback_data": f"wb:tn:{tid}"},
+                {"text": "任务详情", "callback_data": f"wb:t:{tid}"},
             ])
         return {"inline_keyboard": rows}
     hid = str(payload.get("human_action_id") or payload.get("human_request_id") or "").strip()
     if hid and len(hid) <= 55:
-        row1 = [{"text": "✍️ 回复这条", "callback_data": f"wb:hr:{hid}"}]
+        row1 = [{"text": "回复这条", "callback_data": f"wb:hr:{hid}"}]
         if tid_ok:
-            row1.append({"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"})
+            row1.append({"text": "任务详情", "callback_data": f"wb:t:{tid}"})
         return {"inline_keyboard": [row1]}
     aid = str(payload.get("approval_id") or "").strip()
     if aid and len(aid) <= 52:
         rows = [[
-            {"text": "✅ 批准", "callback_data": f"wb:apr:1:{aid}"},
-            {"text": "⛔ 拒绝", "callback_data": f"wb:apr:0:{aid}"},
+            {"text": "批准", "callback_data": f"wb:apr:1:{aid}"},
+            {"text": "拒绝", "callback_data": f"wb:apr:0:{aid}"},
         ]]
         if tid_ok:
-            rows.append([{"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"}])
+            rows.append([{"text": "任务详情", "callback_data": f"wb:t:{tid}"}])
         return {"inline_keyboard": rows}
     if tid_ok:
         return {"inline_keyboard": [[
-            {"text": "✍️ 写批示", "callback_data": f"wb:tn:{tid}"},
-            {"text": "📄 任务详情", "callback_data": f"wb:t:{tid}"},
+            {"text": "写批示", "callback_data": f"wb:tn:{tid}"},
+            {"text": "任务详情", "callback_data": f"wb:t:{tid}"},
         ]]}
     return None
 

@@ -72,6 +72,13 @@ class TelegramCardsUxTest(Base):
         self.assertEqual(m_gen["inline_keyboard"][0][1]["callback_data"], "wb:t:task-6")
 
         self.assertIsNone(build_telegram_reply_markup({"kind": "mr_proactive", "task_id": "task-7"}))
+        # Owner decision: zero emoji in Telegram button labels
+        import re
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+        for m in (m_pass, m_cond, m_esc, m_hum, m_apr, m_gen):
+            for row in m["inline_keyboard"]:
+                for btn in row:
+                    self.assertIsNone(emoji_re.search(btn["text"]), f"unexpected emoji in {btn['text']!r}")
 
     def test_tg_send_disables_link_preview_and_collects_all_chunk_ids(self):
         captured: list[dict] = []
@@ -102,7 +109,7 @@ class TelegramCardsUxTest(Base):
                 captured_bodies.append(req.data)
                 return _FakeResponse({"ok": True, "result": {"message_id": 201}})
 
-        markup = {"inline_keyboard": [[{"text": "✍️ 回复这条", "callback_data": "wb:hr:hum-1"}]]}
+        markup = {"inline_keyboard": [[{"text": "回复这条", "callback_data": "wb:hr:hum-1"}]]}
         sent_ids: list[str] = []
         att = [{"kind": "photo", "name": "shot.png", "bytes_b64": base64.b64encode(b"PNGDATA").decode("ascii")}]
         with mock.patch("workdesk.outbox_dispatcher._tg_opener", return_value=_FakeOpener()):
