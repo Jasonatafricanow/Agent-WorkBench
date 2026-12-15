@@ -647,7 +647,7 @@ class BossHomepageUxTest(unittest.TestCase):
 
     def test_unavailable_executor_auto_fallbacks_unless_pinned_and_avoids_ping_pong(self):
         from workdesk import DelegationProfileAdmin
-        from workdesk.executors import REPORT_WORK_CLASS, heartbeat, inbox, register
+        from workdesk.executors import REPORT_WORK_CLASS, inbox, record_heartbeat, register
 
         register(self.db, "ws", "claude", "Claude Code · ThinkPad", "c" * 40)
         register(self.db, "ws", "agy", "Antigravity (agy) · ThinkPad", "a" * 40)
@@ -656,8 +656,8 @@ class BossHomepageUxTest(unittest.TestCase):
         )
         claude_actor = ActorContext("ws", "claude", "editor", "executor")
         agy_actor = ActorContext("ws", "agy", "editor", "executor")
-        heartbeat(self.db, claude_actor, host_name="ThinkPad", runner_status="idle", now=NOW)
-        heartbeat(self.db, agy_actor, host_name="ThinkPad", runner_status="idle", now=NOW)
+        record_heartbeat(self.db, claude_actor, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, agy_actor, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
 
         # Case 1: Normal unpinned task -> Claude billing past due -> auto-fallback to ThinkPad agy!
         t1 = self.svc.apply(
@@ -675,7 +675,7 @@ class BossHomepageUxTest(unittest.TestCase):
             {"op": "executor_receipt", "assignment_id": c_aid, "action": "claim", "evidence_type": "system"}
         ])
         fail_res = self.svc.apply(actor=claude_actor, idempotency_key="fb-fail-1", operations=[
-            {"op": "executor_receipt", "assignment_id": c_aid, "action": "report", "failed": True,
+            {"op": "executor_receipt", "assignment_id": c_aid, "action": "report", "final": False, "failed": True,
              "exit_code": 1,
              "error_summary": "Claude Code can't use your Claude subscription, usually because a payment is past due",
              "text": "Claude Code can't use your Claude subscription", "evidence_type": "reported_third_party"}
@@ -698,7 +698,7 @@ class BossHomepageUxTest(unittest.TestCase):
             {"op": "executor_receipt", "assignment_id": a_aid, "action": "claim", "evidence_type": "system"}
         ])
         fail_res2 = self.svc.apply(actor=agy_actor, idempotency_key="fb-fail-2", operations=[
-            {"op": "executor_receipt", "assignment_id": a_aid, "action": "report", "failed": True,
+            {"op": "executor_receipt", "assignment_id": a_aid, "action": "report", "final": False, "failed": True,
              "exit_code": 1, "error_summary": "insufficient_quota: quota exceeded",
              "text": "quota exceeded", "evidence_type": "reported_third_party"}
         ])[0]
@@ -720,7 +720,7 @@ class BossHomepageUxTest(unittest.TestCase):
             {"op": "executor_receipt", "assignment_id": c_aid2, "action": "claim", "evidence_type": "system"}
         ])
         pin_res = self.svc.apply(actor=claude_actor, idempotency_key="fb-fail-p", operations=[
-            {"op": "executor_receipt", "assignment_id": c_aid2, "action": "report", "failed": True,
+            {"op": "executor_receipt", "assignment_id": c_aid2, "action": "report", "final": False, "failed": True,
              "exit_code": 1, "error_summary": "Claude Code can't use your Claude subscription, payment is past due",
              "text": "payment is past due", "evidence_type": "reported_third_party"}
         ])[0]
