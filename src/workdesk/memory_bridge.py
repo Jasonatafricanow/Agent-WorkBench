@@ -113,6 +113,101 @@ def _extract_search_items(data: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _shape_truespan_search_result(
+    data: dict[str, Any], *, limit: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, int]]:
+    """Rank TrueSpan v4.1 search results by z_score descending and bound payload to `limit`.
+
+    Prevents interactive MCP callers (`work_memory_search(limit=5)`) from receiving hundreds of
+    summaries and thousands of raw spans (500KB–2MB) when the store grows past 1,000+ blocks.
+    """
+    raw_summaries = [s for s in (data.get("summaries") or []) if isinstance(s, dict)]
+    raw_spans = [sp for sp in (data.get("spans") or []) if isinstance(sp, dict)]
+    raw_conflicts = list(data.get("conflict_pairs") or [])
+
+    def _score_of(sb: dict[str, Any]) -> float:
+        for k in ("z_score", "score", "relevance"):
+            v = sb.get(k)
+            if isinstance(v, (int, float)):
+                return float(v)
+        return 0.0
+
+    # Rank non-standing query-matched blocks by z_score descending; keep standing blocks separate
+    non_standing = [s for s in raw_summaries if not s.get("standing")]
+    standing = [s for s in raw_summaries if s.get("standing")]
+    non_standing.sort(key=_score_of, reverse=True)
+    selected_summaries = non_standing[:limit]
+
+    # Collect bound span_ids from selected summaries (if present)
+    selected_gids = {str(s.get("global_id") or s.get("id") or "") for s in selected_summaries}
+    bound_span_ids: list[str] = []
+    seen_sids: set[str] = set()
+    for sb in selected_summaries:
+        for sid in (sb.get("spans") or []):
+            s_str = str(sid)
+            if s_str and s_str not in seen_sids:
+                seen_sids.add(s_str)
+                bound_span_ids.append(s_str)
+
+    max_spans = max(limit * 3, 12)
+    spans_by_id = {str(sp.get("span_id") or sp.get("id") or ""): sp for sp in raw_spans}
+    if bound_span_ids:
+        chosen_spans = [spans_by_id[sid] for sid in bound_span_ids if sid in spans_by_id][:max_spans]
+    else:
+        chosen_spans = raw_spans[:max_spans]
+
+    # Trim oversized span text to keep MCP responses compact
+    trimmed_spans: list[dict[str, Any]] = []
+    for sp in chosen_spans:
+        sp_copy = dict(sp)
+        ft = sp_copy.get("full_text")
+        if isinstance(ft, str) and len(ft) > 600:
+            sp_copy["full_text"] = ft[:580].rstrip() + "…"
+        trimmed_spans.append(sp_copy)
+
+    # Filter conflict pairs to those involving selected blocks (preserve all when small)
+    if selected_gids and len(raw_conflicts) > limit:
+        chosen_conflicts = [
+            pair for pair in raw_conflicts
+            if isinstance(pair, (list, tuple)) and any(str(x) in selected_gids for x in pair)
+        ][:limit]
+    else:
+        chosen_conflicts = raw_conflicts[:limit]
+
+    # Build concise `items` without duplicating all raw spans
+    items: list[dict[str, Any]] = []
+    for sb in selected_summaries:
+        gid = str(sb.get("global_id") or sb.get("id") or "")
+        items.append(
+            {
+                "id": f"sb:{gid}" if gid and not gid.startswith("sb:") else gid,
+                "z_score": _score_of(sb),
+                "text": str(sb.get("text") or sb.get("summary") or ""),
+                "facets": list(sb.get("facets") or []),
+            }
+        )
+    if not items:
+        # Fallback to raw extracted items bounded by limit (e.g. mock responses without summaries)
+        items = _extract_search_items(data)[:limit]
+    elif standing:
+        # Include at most 2 compact standing items if caller has room (kept behind query hits)
+        for sb in standing[:2]:
+            gid = str(sb.get("global_id") or sb.get("id") or "")
+            items.append(
+                {
+                    "id": f"standing:{gid}" if gid and not gid.startswith("standing:") else gid,
+                    "standing": True,
+                    "text": str(sb.get("text") or sb.get("summary") or ""),
+                }
+            )
+
+    meta = {
+        "total_matched_summaries": len(non_standing),
+        "total_matched_spans": len(raw_spans),
+    }
+    return items, selected_summaries, trimmed_spans, chosen_conflicts, meta
+
+
 def _to_truespan_add_payload(
     payload: dict[str, Any],
     *,
@@ -329,17 +424,28 @@ class MemoryBridge:
                 },
             )
         if status == 200:
+            if self._api_mode == "truespan_v41":
+                shaped_items, shaped_summaries, shaped_spans, shaped_conflicts, shape_meta = (
+                    _shape_truespan_search_result(data, limit=limit)
+                )
+                return {
+                    "executor_id": actor.principal_id,
+                    "memory_user_id": user_id,
+                    "mode": data.get("mode", preset),
+                    "engine_mode": "truespan_v41",
+                    "items": shaped_items,
+                    "summaries": shaped_summaries,
+                    "spans": shaped_spans,
+                    "conflict_pairs": shaped_conflicts,
+                    "total_matched_summaries": shape_meta["total_matched_summaries"],
+                    "total_matched_spans": shape_meta["total_matched_spans"],
+                }
             out: dict[str, Any] = {
                 "executor_id": actor.principal_id,
                 "memory_user_id": user_id,
-                "mode": data.get("mode", preset if self._api_mode == "truespan_v41" else mode),
-                "items": _extract_search_items(data),
+                "mode": data.get("mode", mode),
+                "items": _extract_search_items(data)[:limit],
             }
-            if self._api_mode == "truespan_v41":
-                out["engine_mode"] = "truespan_v41"
-                out["summaries"] = data.get("summaries", [])
-                out["spans"] = data.get("spans", [])
-                out["conflict_pairs"] = data.get("conflict_pairs", [])
             return out
         if 400 <= status < 500:
             raise InvalidOperation(f"memory search rejected ({status}): {data.get('error', '')}")
