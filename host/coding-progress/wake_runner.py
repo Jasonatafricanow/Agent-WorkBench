@@ -344,7 +344,52 @@ def _should_start_fresh_session(job):
     return job.get("origin") == "workbench.continue" or bool(job.get("cross_device_handoff"))
 
 
+def build_triage_prompt(agent, job):
+    """Lightweight read-only prompt for auditing pending deliverables (obsolete/mergeable/accept)."""
+    aid = job.get("assignment_id") or ""
+    tc = job.get("triage_context") or {}
+    rec_model = tc.get("recommended_model") or "gemini-4-neon-medium"
+    pending = tc.get("pending_deliverables") or []
+    recent = tc.get("recent_tasks") or []
+    lines = [
+        f"你是 WorkBench 轻量批量体检 Agent（只读，执行器 `{agent}`），老板刚在验收栏点击了“AI 体检过时/可合流单”。",
+        f"- **assignment_id**: `{aid}`",
+        f"- **待体检交付物共 {len(pending)} 条**：",
+    ]
+    for idx, d in enumerate(pending, 1):
+        why = sanitize_text(d.get("boss_why") or "", 80)
+        what = sanitize_text(d.get("boss_what") or d.get("boss_summary") or "", 100)
+        lines.append(
+            f"  {idx}. dlv=`{d.get('deliverable_id')}` | task=`{d.get('task_id')}` | 时间={d.get('submitted_at') or ''} | "
+            f"审核={d.get('review_status') or 'none'} | 任务={sanitize_text(d.get('task_title') or d.get('dlv_title') or '', 70)}"
+        )
+        if what or why:
+            lines.append(f"     简报：{why} / {what}")
+        if d.get("artifact_ref"):
+            lines.append(f"     产物：{sanitize_text(d.get('artifact_ref') or '', 120)}")
+    if recent:
+        lines.append("")
+        lines.append("近期可作为合流目标的活跃/已完结任务（供 action='merge' 选 target_task_id）：")
+        for t in recent[:35]:
+            lines.append(f"  - task=`{t.get('task_id')}` [{t.get('state')}] {sanitize_text(t.get('title') or '', 70)}")
+    lines.extend([
+        "",
+        "【体检原则（全程只读，快速完成，≤2 分钟）】",
+        "1. 严禁修改任何文件、代码或数据库，不要调用多余工具；仅凭上方清单即可完成大部分判断（极少数不确定的可用 1 条只读 git log 核对版本先后）。",
+        "2. 逐条给出分类 action：",
+        "   - `merge`：属于同一项目/功能的旧版本修复或前置子单，已被清单中更新的某条大单覆盖（必须填 `target_task_id`）。",
+        "   - `supersede`：已过时、属于早期历史里程碑、跨设备同步子单，或已在后续直接处理完毕无需再验收。",
+        "   - `accept`：已是最新有效版本且信息清楚、无明显风险，推荐老板一键签收。",
+        "   - `keep`：存在真实卡点、待老板人工实测或重要决策，建议保留单独看。",
+        "3. `summary` 用一句大白话汇总（例：`共体检 8 条：2 条已被新版本覆盖建议合流，4 条最新可一键签收，2 条需重点核对`），每条 `reason` 控制在 30 字以内大白话（零路径/零代码名/零 emoji）。",
+        f"4. 最后必须调用 `submit_triage(assignment_id='{aid}', summary='...', recommendations=[{{'deliverable_id':'...','task_id':'...','action':'merge'|'supersede'|'accept'|'keep','target_task_id':'...','reason':'...'}}], reviewer_model='{rec_model}')` 结束体检。",
+    ])
+    return "\n".join(lines)
+
+
 def build_prompt(agent, job, config):
+    if job.get("origin") == "workbench.triage" or job.get("triage_context"):
+        return build_triage_prompt(agent, job)
     if job.get("origin") == "workbench.review" or job.get("review_context"):
         return build_review_prompt(agent, job)
     chk = job.get("latest_checkpoint") or {}
@@ -555,10 +600,13 @@ def compute_three_stage_timeouts(config, agent_cfg, job=None):
     wr = (config or {}).get("wake_runner") or {}
     acfg = agent_cfg or {}
     job = job or {}
-    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context"))
+    is_triage = (job.get("origin") == "workbench.triage") or bool(job.get("triage_context"))
+    is_review = is_triage or (job.get("origin") == "workbench.review") or bool(job.get("review_context"))
     rc_budget = (job.get("review_context") or {}).get("review_budget") or {}
 
-    if is_review and acfg.get("timeout_seconds") is None and rc_budget.get("total_timeout_s"):
+    if is_triage and acfg.get("timeout_seconds") is None:
+        eff_acfg = dict(acfg, timeout_seconds=180)
+    elif is_review and acfg.get("timeout_seconds") is None and rc_budget.get("total_timeout_s"):
         eff_acfg = dict(acfg, timeout_seconds=int(rc_budget["total_timeout_s"]))
     else:
         eff_acfg = acfg
@@ -715,7 +763,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900
     )
     cli = _cli_for(agent, agent_cfg)
-    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    is_triage = (job.get("origin") == "workbench.triage") or bool(job.get("triage_context"))
+    is_review = is_triage or (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
     full_access = _is_full_access_enabled(config, agent_cfg, is_review=is_review)
     assert not (is_review and full_access), "review runs must never enable full_access"
     if cli == "agy":
@@ -769,9 +818,13 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         if mode:
             cmd += ["--mode", mode]
         if is_review:
-            rc = job.get("review_context") or {}
-            model = (agent_cfg.get("force_model") or rc.get("recommended_model")
-                     or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+            if is_triage:
+                tc = job.get("triage_context") or {}
+                model = agent_cfg.get("triage_model") or tc.get("recommended_model") or "gemini-4-neon-medium"
+            else:
+                rc = job.get("review_context") or {}
+                model = (agent_cfg.get("force_model") or rc.get("recommended_model")
+                         or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
         else:
             model = agent_cfg.get("model")
         if model:
@@ -831,6 +884,13 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
 
 def build_wrapup_prompt(agent, job, stop_reason, grace_seconds, log_tail=""):
     aid = job.get("assignment_id") or ""
+    if job.get("origin") == "workbench.triage" or job.get("triage_context"):
+        tc = job.get("triage_context") or {}
+        rec_model = tc.get("recommended_model") or "gemini-4-neon-medium"
+        return "\n".join([
+            f"【收尾通知】轻量批量体检已触发 {stop_reason}，请在 {grace_seconds} 秒内直接调用 submit_triage 输出结论。",
+            f"立刻调用 `submit_triage(assignment_id='{aid}', summary='...', recommendations=[...], reviewer_model='{rec_model}')` 结束体检。",
+        ])
     if job.get("origin") == "workbench.review" or job.get("review_context"):
         rc = job.get("review_context") or {}
         rec_model = rc.get("recommended_model") or select_review_model(rc.get("executor_model"))
@@ -863,7 +923,8 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
     """
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     cli = _cli_for(agent, agent_cfg)
-    is_review = (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
+    is_triage = (job.get("origin") == "workbench.triage") or bool(job.get("triage_context"))
+    is_review = is_triage or (job.get("origin") == "workbench.review") or bool(job.get("review_context")) or (agent == "reviewer")
     full_access = False  # Hardcoded: wrap-up turns must never elevate permissions
     assert not full_access
     if cli == "agy":
@@ -890,9 +951,13 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
         if session_id:
             cmd += ["--resume", str(session_id)]
         if is_review:
-            rc = job.get("review_context") or {}
-            model = (agent_cfg.get("force_model") or rc.get("recommended_model")
-                     or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
+            if is_triage:
+                tc = job.get("triage_context") or {}
+                model = agent_cfg.get("triage_model") or tc.get("recommended_model") or "gemini-4-neon-medium"
+            else:
+                rc = job.get("review_context") or {}
+                model = (agent_cfg.get("force_model") or rc.get("recommended_model")
+                         or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
         else:
             model = agent_cfg.get("model")
         if model:

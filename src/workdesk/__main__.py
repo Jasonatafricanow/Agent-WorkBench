@@ -76,6 +76,10 @@ def main(argv=None) -> int:
     sb.add_argument("--workspace", required=True)
     sb.add_argument("--principal", required=True)
     sb.add_argument("--file", required=True)
+    ro = sub.add_parser("retire-obsolete", help="owner batch-merges/supersedes obsolete pending tasks without waking Agents")
+    ro.add_argument("--workspace", required=True)
+    ro.add_argument("--principal", required=True)
+    ro.add_argument("--file", required=True)
     bk = sub.add_parser("backup")
     bk.add_argument("--to", required=True)
     sub.add_parser("verify", help="integrity/restore check of a database file")
@@ -198,6 +202,38 @@ def main(argv=None) -> int:
             )[0]
             updated.append(res["deliverable_id"])
         print(json.dumps({"updated_count": len(updated), "deliverable_ids": updated}, ensure_ascii=False))
+    elif a.cmd == "retire-obsolete":
+        from .storage import connect
+        from .task_service import SqliteTaskService
+        migrate(a.db)
+        entries = json.loads(open(a.file, encoding="utf-8").read())
+        actor = ActorContext(a.workspace, a.principal, "owner", "cli")
+        svc = SqliteTaskService(a.db)
+        retired = []
+        for idx, item in enumerate(entries, 1):
+            tid = str(item["task_id"]).strip()
+            mode = str(item.get("action") or "supersede").strip()
+            reason = str(item.get("reason") or "已由后续版本覆盖归档").strip()
+            with connect(a.db) as conn:
+                trow = conn.execute(
+                    "SELECT version, state FROM tasks WHERE workspace_id=? AND id=?", (a.workspace, tid)
+                ).fetchone()
+            if trow is None or trow["state"] in ("DONE", "CANCELLED"):
+                continue
+            if mode == "merge" and item.get("target_task_id"):
+                op_item = {
+                    "op": "merge_tasks", "task_id": tid, "expected_version": trow["version"],
+                    "target_task_id": str(item["target_task_id"]).strip(), "retire_deliverables": True,
+                    "reason": reason, "evidence_type": "explicit_user", "source_ref": "cli:retire-obsolete",
+                }
+            else:
+                op_item = {
+                    "op": "supersede_task", "task_id": tid, "expected_version": trow["version"],
+                    "reason": reason, "evidence_type": "explicit_user", "source_ref": "cli:retire-obsolete",
+                }
+            svc.apply(actor=actor, idempotency_key=f"cli:retire:{tid}:{utc_now()}:{idx}", operations=[op_item])
+            retired.append({"task_id": tid, "action": mode})
+        print(json.dumps({"retired_count": len(retired), "items": retired}, ensure_ascii=False))
     elif a.cmd == "backup":
         from .storage import backup
         print(backup(a.db, a.to))

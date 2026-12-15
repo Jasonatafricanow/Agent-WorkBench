@@ -502,6 +502,149 @@ class BossHomepageUxTest(unittest.TestCase):
         detail_html = render_task(self.svc, self.actor, str(self.db), "t-old-1", NOW, owner_csrf="csrf-1")
         self.assertIn("已合流/覆盖", detail_html)
 
+    def test_delegated_sync_substep_auto_closes_in_solo_mode_without_boss_notice(self):
+        from workdesk import DelegationProfileAdmin
+        from workdesk.executors import REPORT_WORK_CLASS, inbox, register
+        from workdesk.policy import set_workspace_policy
+
+        set_workspace_policy(self.db, "ws", governance_mode="solo")
+        register(self.db, "ws", "dev_tp", "ThinkPad", "a" * 40)
+        register(self.db, "ws", "dev_pc", "JSCSR", "b" * 40)
+        DelegationProfileAdmin(self.db, clock=lambda: NOW).publish(
+            owner=self.actor, work_class=REPORT_WORK_CLASS, max_autonomy_level="agent_supervised", allowed_actions=[]
+        )
+        tp_actor = ActorContext("ws", "dev_tp", "editor", "executor")
+        pc_actor = ActorContext("ws", "dev_pc", "editor", "executor")
+        del_res = self.svc.apply(
+            actor=tp_actor,
+            idempotency_key="del-sync-1",
+            operations=[{
+                "op": "executor_delegate",
+                "title": "JSCSR 同步最新交单脚本",
+                "to_executor_id": "dev_pc",
+                "next_action": "拉取 main 并同步脚本",
+                "evidence_type": "reported_third_party",
+            }],
+        )[0]
+        child_tid = del_res["task_id"]
+        jobs = inbox(self.db, pc_actor, now=NOW)["assignments"]
+        self.assertEqual(len(jobs), 1)
+        aid = jobs[0]["assignment_id"]
+        self.svc.apply(
+            actor=pc_actor,
+            idempotency_key="pc-run-1",
+            operations=[
+                {"op": "executor_receipt", "assignment_id": aid, "action": "claim", "evidence_type": "system"},
+                {"op": "executor_receipt", "assignment_id": aid, "action": "report",
+                 "text": "同步完成，脚本一致且单测全绿", "final": True, "evidence_type": "reported_third_party"},
+            ],
+        )
+        with closing(sqlite3.connect(self.db)) as c:
+            row = c.execute("SELECT state, step_kind FROM tasks WHERE id=?", (child_tid,)).fetchone()
+            self.assertEqual(row[0], "DONE")
+            self.assertEqual(row[1], "internal_step")
+            notices = c.execute("SELECT COUNT(*) FROM delivery_outbox WHERE task_id=?", (child_tid,)).fetchone()[0]
+            self.assertEqual(notices, 0)
+
+    def test_bulk_deliverables_and_full_ai_triage_loop(self):
+        from workdesk.executors import inbox, register
+
+        register(self.db, "ws", "reviewer", "Auto-Reviewer", "r" * 40)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("t-a", "ws", "owner", "旧版热修 v1.6.7", "READY", 1, 1, NOW, NOW),
+                    ("t-b", "ws", "owner", "新版完整版 v1.6.9", "READY", 1, 1, NOW, NOW),
+                    ("t-c", "ws", "owner", "早期同步单", "READY", 1, 1, NOW, NOW),
+                    ("t-d", "ws", "owner", "手动批量测试单", "READY", 1, 1, NOW, NOW),
+                ],
+            )
+            c.executemany(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'SUBMITTED',1,'deploy','conditional',?,?)""",
+                [
+                    ("dlv-a", "ws", "t-a", "v1.6.7 热修", "http://198.51.100.5/", NOW, NOW),
+                    ("dlv-b", "ws", "t-b", "v1.6.9 完整版", "http://198.51.100.5/", NOW, NOW),
+                    ("dlv-c", "ws", "t-c", "同步脚本", "git:repo@1", NOW, NOW),
+                    ("dlv-d", "ws", "t-d", "批量单", "git:repo@2", NOW, NOW),
+                ],
+            )
+
+        app = WorkbenchApp(
+            self.db,
+            host_token="h" * 24,
+            dashboard_token="d" * 24,
+            dashboard_workspace="ws",
+            dashboard_principal="owner",
+            owner_token="o" * 24,
+            clock=lambda: NOW,
+        )
+        # 1. Manual bulk archive checkbox action
+        msg_bulk = app.owner_form({
+            "action": "bulk_deliverables",
+            "nonce": "blk1",
+            "bulk_mode": "supersede",
+            "__multi__": {"deliverable_ids": ["dlv-d"]},
+        })
+        self.assertIn("1 条", msg_bulk)
+
+        # 2. Owner clicks AI 体检过时/可合流单
+        msg_req = app.owner_form({"action": "request_triage", "nonce": "trg1"})
+        self.assertIn("体检 Agent", msg_req)
+        html_wait = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        self.assertIn("AI 体检 Agent 排查中", html_wait)
+
+        # 3. Reviewer polls inbox, claims triage job, submits structured recommendations
+        rev_actor = ActorContext("ws", "reviewer", "editor", "executor")
+        triage_jobs = [j for j in inbox(self.db, rev_actor, now=NOW)["assignments"] if j["origin"] == "workbench.triage"]
+        self.assertEqual(len(triage_jobs), 1)
+        t_aid = triage_jobs[0]["assignment_id"]
+        self.assertEqual(len(triage_jobs[0]["triage_context"]["pending_deliverables"]), 3)
+        rep_id = triage_jobs[0]["triage_context"]["report_id"]
+
+        self.svc.apply(
+            actor=rev_actor,
+            idempotency_key="trg-run-1",
+            operations=[
+                {"op": "executor_receipt", "assignment_id": t_aid, "action": "claim", "evidence_type": "system"},
+                {
+                    "op": "executor_submit_triage",
+                    "assignment_id": t_aid,
+                    "summary": "共体检 3 条：1 条可合流、1 条过时归档、1 条推荐签收。",
+                    "recommendations": [
+                        {"deliverable_id": "dlv-a", "task_id": "t-a", "action": "merge", "target_task_id": "t-b", "reason": "已被 v1.6.9 覆盖"},
+                        {"deliverable_id": "dlv-c", "task_id": "t-c", "action": "supersede", "reason": "早期同步单已过时"},
+                        {"deliverable_id": "dlv-b", "task_id": "t-b", "action": "accept", "reason": "最新线上版本"},
+                    ],
+                    "reviewer_model": "gemini-4-neon-medium",
+                    "evidence_type": "reported_third_party",
+                },
+            ],
+        )
+
+        # 4. Homepage renders AI triage card -> owner one-click applies all 3 recommendations
+        html_ready = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        self.assertIn("AI 批量体检建议", html_ready)
+        self.assertIn("一键执行已选清理", html_ready)
+        self.assertIn("已被 v1.6.9 覆盖", html_ready)
+
+        msg_apply = app.owner_form({
+            "action": "apply_triage_batch",
+            "nonce": "app1",
+            "report_id": rep_id,
+            "__multi__": {"triage_item": ["dlv-a", "dlv-c", "dlv-b"]},
+        })
+        self.assertIn("3 条", msg_apply)
+        ov = self.svc.overview(actor=self.actor, limit=50)
+        self.assertEqual(ov["deliverables_pending"], [])
+        self.assertIsNone(ov["triage_report"])
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-a'").fetchone()[0], "CANCELLED")
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-c'").fetchone()[0], "CANCELLED")
+            self.assertEqual(c.execute("SELECT state FROM tasks WHERE id='t-b'").fetchone()[0], "DONE")
+
 
 if __name__ == "__main__":
     unittest.main()

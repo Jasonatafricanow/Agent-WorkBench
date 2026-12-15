@@ -561,6 +561,200 @@ class WorkbenchApp:
                 except Exception:  # noqa: BLE001
                     pass
             return f"已清理归档 {cleared} 条待核对记录" if cleared else "当前没有待清理的核对记录"
+        if action == "request_triage":
+            nonce = (form.get("nonce") or "").strip() or "triage"
+            res = self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"owner:triage:{nonce}",
+                operations=[{
+                    "op": "request_deliverable_triage",
+                    "evidence_type": "explicit_user",
+                    "source_ref": f"owner-web:triage:{nonce}",
+                }],
+            )[0]
+            if res.get("already_pending"):
+                return "已有体检 Agent 正在排查中，请稍候刷新查看建议"
+            return "已拉起轻量体检 Agent 独立排查待验收单，完成后会在此展示一键清理建议"
+        if action == "dismiss_triage":
+            rid = (form.get("report_id") or "").strip()
+            nonce = (form.get("nonce") or "").strip() or "dismiss"
+            self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"owner:triage-dismiss:{rid}:{nonce}",
+                operations=[{
+                    "op": "resolve_triage_report",
+                    "report_id": rid,
+                    "status": "dismissed",
+                    "evidence_type": "explicit_user",
+                    "source_ref": f"owner-web:triage-dismiss:{nonce}",
+                }],
+            )
+            return "已关闭本次体检报告"
+        if action == "bulk_deliverables":
+            nonce = (form.get("nonce") or "").strip() or "bulk"
+            mode = (form.get("bulk_mode") or "accept_done").strip()
+            raw_ids = form.get("__multi__", {}).get("deliverable_ids") if isinstance(form.get("__multi__"), dict) else None
+            if not raw_ids:
+                single = (form.get("deliverable_ids") or "").strip()
+                raw_ids = [x.strip() for x in single.split(",") if x.strip()] if single else []
+            if not raw_ids:
+                raise InvalidOperation("请先勾选至少一条待验收单", field="deliverable_ids")
+            done_n = 0
+            with closing(connect(self.db)) as conn:
+                rows = [dict(r) for r in conn.execute(
+                    f"""SELECT d.id, d.task_id, d.status, t.version, t.state
+                        FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                        WHERE d.workspace_id=? AND d.id IN ({','.join('?' * len(raw_ids))})""",
+                    (ws, *raw_ids),
+                )]
+            for idx, r in enumerate(rows, 1):
+                if r["state"] in ("DONE", "CANCELLED") or r["status"] in ("ACCEPTED", "REJECTED"):
+                    continue
+                if mode == "supersede":
+                    self.tasks.apply(
+                        actor=self.owner_actor,
+                        idempotency_key=f"owner:bulk-sup:{r['id']}:{nonce}:{idx}",
+                        operations=[{
+                            "op": "supersede_task",
+                            "task_id": r["task_id"],
+                            "expected_version": r["version"],
+                            "reason": (form.get("reason") or "").strip() or "批量归档：已由后续处理覆盖",
+                            "evidence_type": "explicit_user",
+                            "source_ref": f"owner-web:bulk:{nonce}",
+                        }],
+                    )
+                else:
+                    self.tasks.apply(
+                        actor=self.owner_actor,
+                        idempotency_key=f"owner:bulk-acc:{r['id']}:{nonce}:{idx}",
+                        operations=[
+                            {
+                                "op": "update_deliverable",
+                                "deliverable_id": r["id"],
+                                "task_id": r["task_id"],
+                                "expected_version": r["version"],
+                                "status": "ACCEPTED",
+                                "reason": "主人批量验收通过",
+                                "evidence_type": "explicit_user",
+                                "source_ref": f"owner-web:bulk:{nonce}",
+                            },
+                            {
+                                "op": "transition",
+                                "task_id": r["task_id"],
+                                "to": "DONE",
+                                "reason": "主人批量签收并结案",
+                                "evidence_type": "explicit_user",
+                                "source_ref": f"owner-web:bulk:{nonce}",
+                            },
+                        ],
+                    )
+                done_n += 1
+            if mode == "supersede":
+                return f"已批量归档 {done_n} 条待验收单（未拉起 Agent）"
+            return f"已批量签收并结案 {done_n} 条待验收单"
+        if action == "apply_triage_batch":
+            rid = (form.get("report_id") or "").strip()
+            nonce = (form.get("nonce") or "").strip() or "apply-triage"
+            raw_sel = form.get("__multi__", {}).get("triage_item") if isinstance(form.get("__multi__"), dict) else None
+            if not raw_sel:
+                single = (form.get("triage_item") or "").strip()
+                raw_sel = [single] if single else []
+            with closing(connect(self.db)) as conn:
+                rep = conn.execute(
+                    "SELECT recommendations_json FROM deliverable_triage_reports WHERE workspace_id=? AND id=?",
+                    (ws, rid),
+                ).fetchone()
+            if rep is None:
+                raise NotFound("体检报告不存在")
+            recs = json.loads(rep["recommendations_json"] or "[]")
+            sel_set = set(raw_sel)
+            applied_n = 0
+            for idx, rec in enumerate(recs, 1):
+                did = rec.get("deliverable_id") or ""
+                if sel_set and did not in sel_set:
+                    continue
+                act = rec.get("action") or "keep"
+                if act == "keep":
+                    continue
+                with closing(connect(self.db)) as conn:
+                    row = conn.execute(
+                        """SELECT d.id, d.task_id, d.status, t.version, t.state
+                           FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                           WHERE d.workspace_id=? AND d.id=?""",
+                        (ws, did),
+                    ).fetchone()
+                if row is None or row["state"] in ("DONE", "CANCELLED") or row["status"] in ("ACCEPTED", "REJECTED"):
+                    continue
+                why = rec.get("reason") or "按 AI 批量体检建议收口"
+                try:
+                    if act == "merge" and rec.get("target_task_id") and rec["target_task_id"] != row["task_id"]:
+                        self.tasks.apply(
+                            actor=self.owner_actor,
+                            idempotency_key=f"owner:trg-mrg:{rid}:{did}:{nonce}:{idx}",
+                            operations=[{
+                                "op": "merge_tasks",
+                                "task_id": row["task_id"],
+                                "expected_version": row["version"],
+                                "target_task_id": rec["target_task_id"],
+                                "retire_deliverables": True,
+                                "reason": why,
+                                "evidence_type": "explicit_user",
+                                "source_ref": f"owner-web:triage-apply:{rid}",
+                            }],
+                        )
+                    elif act == "supersede":
+                        self.tasks.apply(
+                            actor=self.owner_actor,
+                            idempotency_key=f"owner:trg-sup:{rid}:{did}:{nonce}:{idx}",
+                            operations=[{
+                                "op": "supersede_task",
+                                "task_id": row["task_id"],
+                                "expected_version": row["version"],
+                                "reason": why,
+                                "evidence_type": "explicit_user",
+                                "source_ref": f"owner-web:triage-apply:{rid}",
+                            }],
+                        )
+                    elif act == "accept":
+                        self.tasks.apply(
+                            actor=self.owner_actor,
+                            idempotency_key=f"owner:trg-acc:{rid}:{did}:{nonce}:{idx}",
+                            operations=[
+                                {
+                                    "op": "update_deliverable",
+                                    "deliverable_id": row["id"],
+                                    "task_id": row["task_id"],
+                                    "expected_version": row["version"],
+                                    "status": "ACCEPTED",
+                                    "reason": why,
+                                    "evidence_type": "explicit_user",
+                                    "source_ref": f"owner-web:triage-apply:{rid}",
+                                },
+                                {
+                                    "op": "transition",
+                                    "task_id": row["task_id"],
+                                    "to": "DONE",
+                                    "reason": why,
+                                    "evidence_type": "explicit_user",
+                                    "source_ref": f"owner-web:triage-apply:{rid}",
+                                },
+                            ],
+                        )
+                    applied_n += 1
+                except WorkbenchError:
+                    pass
+            self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"owner:trg-done:{rid}:{nonce}",
+                operations=[{
+                    "op": "resolve_triage_report",
+                    "report_id": rid,
+                    "status": "applied",
+                    "evidence_type": "explicit_user",
+                    "source_ref": f"owner-web:triage-apply:{rid}",
+                }],
+            )
+            return f"已按体检建议批量处理 {applied_n} 条（未拉起 Agent）"
         if action == "update_deliverable_brief":
             did = (form.get("deliverable_id") or "").strip()
             nonce = (form.get("nonce") or "").strip() or "brief"
@@ -1195,7 +1389,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 500_000:
                 return self._send(413, {"code": "TOO_LARGE"})
-            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items() if v}
+            parsed_multi = parse_qs(self.rfile.read(length).decode("utf-8"))
+            form = {k: v[0] for k, v in parsed_multi.items() if v}
+            form["__multi__"] = parsed_multi
             if not hmac.compare_digest(form.get("csrf", ""), csrf_value(app.owner_token)):
                 return self._send(403, {"code": "CSRF"})
             back = form.get("back", "/")
@@ -1239,7 +1435,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 20_000:
                 return self._send(413, {"code": "TOO_LARGE"})
-            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items() if v}
+            parsed_multi = parse_qs(self.rfile.read(length).decode("utf-8"))
+            form = {k: v[0] for k, v in parsed_multi.items() if v}
+            form["__multi__"] = parsed_multi
             from .requester_ui import requester_csrf, run_requester_form
             if not hmac.compare_digest(form.get("csrf", ""), requester_csrf(app.requester_tokens[req_pid])):
                 return self._send(403, {"code": "CSRF"})
@@ -1296,7 +1494,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
-                "/v1/executor/submit_deliverable", "/v1/executor/submit_review",
+                "/v1/executor/submit_deliverable", "/v1/executor/submit_review", "/v1/executor/submit_triage",
                 "/v1/executor/memory_search", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
             )
@@ -1371,7 +1569,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "delegate":
                             op = {"op": "executor_delegate", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("title", "goal", "next_action", "to_executor_id",
-                                                          "parent_assignment_id", "project_id", "priority",
+                                                          "parent_assignment_id", "project_id", "priority", "step_kind",
                                                           "completed_steps", "unverified", "blockers",
                                                           "artifact_refs", "repo_ref", "reason") if k in body}}
                         elif action == "ask_human":
@@ -1400,6 +1598,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                   **{k: body[k] for k in ("assignment_id", "verdict", "summary",
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "checks", "issues", "report_ref", "reviewer_model") if k in body}}
+                        elif action == "submit_triage":
+                            op = {"op": "executor_submit_triage", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("assignment_id", "summary", "recommendations",
+                                                          "reviewer_model") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})

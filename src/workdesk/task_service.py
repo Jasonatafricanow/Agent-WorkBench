@@ -503,7 +503,24 @@ class SqliteTaskService:
                        AND status IN ('pending','in_progress') ORDER BY
                        CASE urgency WHEN 'interrupt' THEN 0 WHEN 'notify' THEN 1 ELSE 2 END,
                        due_at IS NULL, due_at, created_at LIMIT ?""", (ws, actor.principal_id, limit))],
+                "triage_report": self._latest_triage_report(conn, ws),
             }
+
+    def _latest_triage_report(self, conn, ws: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            """SELECT * FROM deliverable_triage_reports
+               WHERE workspace_id=? AND status IN ('open', 'pending')
+               ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 1""",
+            (ws,),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["recommendations"] = json.loads(d.pop("recommendations_json") or "[]")
+        except ValueError:
+            d["recommendations"] = []
+        return d
 
     def changes_since(self, *, actor: ActorContext, view: str = "default", limit: int = 200,
                       mark_seen: bool = False) -> dict[str, Any]:
@@ -1971,27 +1988,36 @@ class _Batch:
         }
 
     def op_executor_receipt(self, op: dict, evidence: str) -> dict:
-        from .executors import _previous_task_executor, assignment, is_pool_id, review_assignment
+        from .executors import _previous_task_executor, assignment, is_pool_id, review_assignment, triage_assignment
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
         is_review = False
+        is_triage = False
         try:
             job = assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
         except NotFound:
-            job = review_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
-            is_review = True
+            try:
+                job = review_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
+                is_review = True
+            except NotFound:
+                job = triage_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
+                is_triage = True
         task_op = {"task_id": job["task_id"], "expected_version": job["version"], "source_ref": job["id"]}
-        is_standing = False if is_review else self._is_standing_card(job["task_id"])
+        is_standing = False if (is_review or is_triage) else self._is_standing_card(job["task_id"])
         if op["action"] == "claim":
             if job["status"] != "pending":
                 raise VersionConflict("assignment has already been accepted")
-            if not is_review and job["available_at"] and job["available_at"] > self.now:
+            if not is_review and not is_triage and job["available_at"] and job["available_at"] > self.now:
                 raise InvalidOperation(
                     f"assignment is in cooldown until {job['available_at']}", field="assignment_id"
                 )
             task = self.task(task_op)
-            run = (f"review:{self.actor.principal_id}:v{job['revision']}" if is_review
-                   else f"executor:{self.actor.principal_id}:{job['assignment_version']}")
+            if is_triage:
+                run = f"review:{self.actor.principal_id}:triage:{job['report_id']}"
+            elif is_review:
+                run = f"review:{self.actor.principal_id}:v{job['revision']}"
+            else:
+                run = f"executor:{self.actor.principal_id}:{job['assignment_version']}"
             lease_until = None
             if not is_standing:
                 raw_lease = op.get("lease_seconds")
@@ -1999,7 +2025,7 @@ class _Batch:
                 lease_until = (datetime.fromisoformat(self.now[:-1]) + timedelta(seconds=lease_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
             is_cross = False
             prev_exec = None
-            if not is_review:
+            if not is_review and not is_triage:
                 prev_exec = _previous_task_executor(self.c, self.ws, job["task_id"])
                 assigned_exec = job["current_executor_id"]
                 is_cross = (
@@ -2021,7 +2047,12 @@ class _Batch:
                     "UPDATE deliverables SET review_executor_id=?, updated_at=? WHERE workspace_id=? AND id=?",
                     (self.actor.principal_id, self.now, self.ws, job["deliverable_id"]),
                 )
-            if not is_standing and not is_review:
+            if is_triage and job["reviewer_principal_id"] != self.actor.principal_id:
+                self.c.execute(
+                    "UPDATE deliverable_triage_reports SET reviewer_principal_id=? WHERE workspace_id=? AND id=?",
+                    (self.actor.principal_id, self.ws, job["report_id"]),
+                )
+            if not is_standing and not is_review and not is_triage:
                 if task["loop_started_at"] is None:
                     self.c.execute(
                         "UPDATE tasks SET loop_started_at=? WHERE workspace_id=? AND id=? AND loop_started_at IS NULL",
@@ -2032,7 +2063,9 @@ class _Batch:
                     self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
                                evidence, before={"state": "READY"}, after={"state": "DOING"})
             after_accept: dict[str, Any] = {"executor_id": self.actor.principal_id}
-            if is_review:
+            if is_triage:
+                after_accept.update(triage=True, report_id=job["report_id"])
+            elif is_review:
                 after_accept.update(review=True, deliverable_id=job["deliverable_id"], revision=job["revision"])
                 if job["target_pool"]:
                     after_accept["target_pool"] = job["target_pool"]
@@ -2068,33 +2101,58 @@ class _Batch:
             if op["final"]:
                 self.c.execute("UPDATE wake_events SET status='completed',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
-                if not is_standing:
-                    if task["state"] == "DOING":
-                        self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
-                                       (self.ws, job["task_id"]))
-                        self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已完成汇报，待主人验收"),
-                                   evidence, before={"state": "DOING"}, after={"state": "READY"})
-                    from .reviews import workspace_review_policy
-                    rp_final = workspace_review_policy(self.c, self.ws)
-                    has_in_review = self.c.execute(
-                        """SELECT 1 FROM deliverables
-                           WHERE workspace_id=? AND task_id=? AND review_status='in_review'
-                           LIMIT 1""",
-                        (self.ws, job["task_id"]),
+                if not is_standing and not is_triage:
+                    from .policy import load_workspace_policy
+                    ws_pol_final = load_workspace_policy(self.c, self.ws)
+                    rp_final = ws_pol_final.review_policy
+                    has_unsettled_dlv = self.c.execute(
+                        f"""SELECT 1 FROM deliverables
+                            WHERE workspace_id=? AND task_id=?
+                              AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})
+                            LIMIT 1""",
+                        (self.ws, job["task_id"], *self.SETTLED_DELIVERABLES),
                     ).fetchone() is not None
-                    if not (has_in_review and rp_final.quiet_rework):
-                        trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
-                                              (self.ws, job["task_id"])).fetchone()
-                        prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
-                                              (self.actor.principal_id,)).fetchone()
-                        who_name = prow["display_name"] if prow else self.actor.principal_id
-                        snippet = text.strip().replace("\n", " ")[:240]
-                        self._enqueue_owner_notice(
-                            job["task_id"],
-                            f"✅ Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
-                            dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
-                    if not (has_in_review and (task["step_kind"] or "deliverable") == "internal_step"):
+                    is_sync_substep = (
+                        (task["step_kind"] or "deliverable") == "internal_step"
+                        and not has_unsettled_dlv
+                        and ws_pol_final.governance_mode == "solo"
+                    )
+                    if is_sync_substep:
+                        self.c.execute(
+                            "UPDATE tasks SET state='DONE', completed_at=? WHERE workspace_id=? AND id=?",
+                            (self.now, self.ws, job["task_id"]),
+                        )
+                        self.event(
+                            job["task_id"], "state_changed",
+                            dict(task_op, reason="协作/同步子单已完成并回传主会话，自动收口"),
+                            evidence, before={"state": task["state"]}, after={"state": "DONE", "auto_closed_substep": True},
+                        )
                         self._resume_delegators(job["task_id"], event_id, evidence)
+                    else:
+                        if task["state"] == "DOING":
+                            self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                                           (self.ws, job["task_id"]))
+                            self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已完成汇报，待主人验收"),
+                                       evidence, before={"state": "DOING"}, after={"state": "READY"})
+                        has_in_review = self.c.execute(
+                            """SELECT 1 FROM deliverables
+                               WHERE workspace_id=? AND task_id=? AND review_status='in_review'
+                               LIMIT 1""",
+                            (self.ws, job["task_id"]),
+                        ).fetchone() is not None
+                        if not (has_in_review and rp_final.quiet_rework):
+                            trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                                  (self.ws, job["task_id"])).fetchone()
+                            prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                                  (self.actor.principal_id,)).fetchone()
+                            who_name = prow["display_name"] if prow else self.actor.principal_id
+                            snippet = text.strip().replace("\n", " ")[:240]
+                            self._enqueue_owner_notice(
+                                job["task_id"],
+                                f"Agent 已完成汇报待验收\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
+                                dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+                        if not (has_in_review and (task["step_kind"] or "deliverable") == "internal_step"):
+                            self._resume_delegators(job["task_id"], event_id, evidence)
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
@@ -3490,7 +3548,7 @@ class _Batch:
             "next_action": next_action,
             "state": "READY",
             "priority": op.get("priority", 2),
-            "step_kind": op.get("step_kind") or "deliverable",
+            "step_kind": op.get("step_kind") or "internal_step",
             "project_id": project_id,
             "assignee_id": owner_id,
             "reason": op.get("reason") or f"由 {self.actor.principal_id} 派发给 {target}",
@@ -3539,6 +3597,141 @@ class _Batch:
         if parent_task_id and not self._is_standing_card(parent_task_id):
             result.update(self._wait_on_delegate(parent_job, task_id, target, title, evidence))
         return result
+
+    def op_request_deliverable_triage(self, op: dict, evidence: str) -> dict:
+        """Owner triggers a lightweight read-only Agent to audit pending deliverables for obsolete/mergeable items."""
+        from .executors import POOL_REVIEW
+        from .reviews import pick_reviewer, workspace_review_policy
+        self.owner_only("request deliverable triage", op)
+        existing = self.c.execute(
+            """SELECT id, wake_event_id FROM deliverable_triage_reports
+               WHERE workspace_id=? AND status='pending' ORDER BY created_at DESC LIMIT 1""",
+            (self.ws,),
+        ).fetchone()
+        if existing is not None:
+            return {"report_id": existing["id"], "wake_event_id": existing["wake_event_id"], "already_pending": True}
+        first_dlv = self.c.execute(
+            """SELECT d.task_id FROM deliverables d
+               JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+               WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED','REJECTED')
+                 AND t.state NOT IN ('DONE','CANCELLED')
+               ORDER BY d.updated_at DESC LIMIT 1""",
+            (self.ws,),
+        ).fetchone()
+        if first_dlv is None:
+            raise InvalidOperation("当前没有待验收的交付物，无需体检")
+        rp = workspace_review_policy(self.c, self.ws)
+        pool_cands = rp.project_device_priorities.get(POOL_REVIEW) or rp.project_device_priorities.get("__reviewer__")
+        reviewer_id = pick_reviewer(
+            self.c, self.ws, exclude_principal=None,
+            preferred=op.get("reviewer_id"),
+            priority_candidates=pool_cands,
+            now=self.now,
+        )
+        if reviewer_id is None:
+            raise InvalidOperation("还没有注册可用的审核 Agent（请先 register-executor reviewer）")
+        report_id = self.s._new_id("trg")
+        wake_id = self.s._new_id("wake")
+        target_pool = POOL_REVIEW if reviewer_id == POOL_REVIEW else None
+        actual_reviewer = reviewer_id
+        if reviewer_id == POOL_REVIEW:
+            from .executors import roster
+            cands = roster(self.c, self.ws)
+            actual_reviewer = cands[0][0] if cands else "reviewer"
+        self.c.execute(
+            """INSERT INTO deliverable_triage_reports(id,workspace_id,wake_event_id,reviewer_principal_id,
+                 status,summary,recommendations_json,created_at)
+               VALUES(?,?,?,?,'pending','','[]',?)""",
+            (report_id, self.ws, wake_id, actual_reviewer, self.now),
+        )
+        self.c.execute(
+            """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
+                 deferred_ref,status,target_pool,created_at,updated_at)
+               VALUES(?,?,?,'workbench.triage',?,'responsibility_changed',?,?,'pending',?,?,?)""",
+            (wake_id, self.ws, first_dlv["task_id"], f"triage:{report_id}",
+             op.get("source_ref") or f"owner-triage:{report_id}", report_id, target_pool, self.now, self.now),
+        )
+        return {"report_id": report_id, "wake_event_id": wake_id, "reviewer_id": actual_reviewer}
+
+    def op_executor_submit_triage(self, op: dict, evidence: str) -> dict:
+        """Lightweight triage Agent submits structured obsolete/mergeable/accept recommendations."""
+        from .executors import triage_assignment
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        job = triage_assignment(self.c, self.actor, op.get("assignment_id"), now=self.now)
+        report_id = job["report_id"]
+        summary = _text(op.get("summary"), "summary", required=True)[:600]
+        raw_recs = op.get("recommendations")
+        if not isinstance(raw_recs, list):
+            raise InvalidOperation("recommendations must be a list", field="recommendations")
+        allowed_actions = ("merge", "supersede", "accept", "keep")
+        clean_recs: list[dict[str, str]] = []
+        for entry in raw_recs[:60]:
+            if not isinstance(entry, dict):
+                continue
+            did = str(entry.get("deliverable_id") or "").strip()
+            tid = str(entry.get("task_id") or "").strip()
+            act = str(entry.get("action") or "keep").strip().lower()
+            if not did or act not in allowed_actions:
+                continue
+            if not tid:
+                drow = self.c.execute(
+                    "SELECT task_id FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
+                ).fetchone()
+                tid = drow["task_id"] if drow else ""
+            if not tid:
+                continue
+            clean_recs.append({
+                "deliverable_id": did,
+                "task_id": tid,
+                "action": act,
+                "target_task_id": str(entry.get("target_task_id") or "").strip(),
+                "reason": str(entry.get("reason") or "").strip()[:200],
+            })
+        raw_model = op.get("reviewer_model")
+        reviewer_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
+        self.c.execute(
+            """UPDATE deliverable_triage_reports
+               SET status='open', summary=?, recommendations_json=?, reviewer_model=?,
+                   reviewer_principal_id=?, completed_at=?
+               WHERE workspace_id=? AND id=?""",
+            (summary, _dumps(clean_recs), reviewer_model, self.actor.principal_id, self.now, self.ws, report_id),
+        )
+        self.c.execute(
+            """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (f"review:{self.actor.principal_id}:triage:{report_id}:done", self.now, self.ws, job["id"]),
+        )
+        self._enqueue_owner_notice(
+            job["task_id"],
+            f"[待验收批量体检完成]\n{summary}\n打开 WorkBench 首页即可一键执行推荐清理。",
+            dedupe_key=f"triage-done:{report_id}",
+            kind="triage_ready",
+        )
+        return {"report_id": report_id, "recommendation_count": len(clean_recs), "status": "open"}
+
+    def op_resolve_triage_report(self, op: dict, evidence: str) -> dict:
+        self.owner_only("resolve triage report", op)
+        rid = str(op.get("report_id") or "").strip()
+        new_st = str(op.get("status") or "dismissed").strip().lower()
+        if new_st not in ("applied", "dismissed"):
+            raise InvalidOperation("status must be applied or dismissed", field="status")
+        row = self.c.execute(
+            "SELECT id, wake_event_id FROM deliverable_triage_reports WHERE workspace_id=? AND id=?",
+            (self.ws, rid),
+        ).fetchone()
+        if row is None:
+            raise NotFound("triage report not found")
+        self.c.execute(
+            "UPDATE deliverable_triage_reports SET status=?, resolved_at=? WHERE workspace_id=? AND id=?",
+            (new_st, self.now, self.ws, rid),
+        )
+        if row["wake_event_id"]:
+            self.c.execute(
+                "UPDATE wake_events SET status='completed', lease_until=NULL, updated_at=? WHERE workspace_id=? AND id=? AND status IN ('pending','leased')",
+                (self.now, self.ws, row["wake_event_id"]),
+            )
+        return {"report_id": rid, "status": new_st}
 
     def _wait_on_delegate(self, parent_job, child_id: str, target: str, title: str, evidence: str) -> dict:
         """The delegating Run pauses on its own task until the delegate finishes: a prerequisite_task
