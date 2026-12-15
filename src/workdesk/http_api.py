@@ -539,7 +539,28 @@ class WorkbenchApp:
             if row["status"] != "unknown":
                 raise InvalidOperation(f"delivery is already {row['status']}")
             self.delivery.settle(workspace_id=ws, delivery_id=delivery_id, status=status, provider_message_id=receipt)
-            return "已核实发出" if status == "sent" else "已标记失败"
+            return "已核实发出" if status == "sent" else "已忽略归档"
+        if action == "dismiss_unknown_bulk":
+            nonce = (form.get("nonce") or "").strip() or "bulk"
+            with closing(connect(self.db)) as conn:
+                wake_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM wake_events WHERE workspace_id=? AND status='unknown'", (ws,)).fetchall()]
+                deliv_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM delivery_outbox WHERE workspace_id=? AND status='unknown'", (ws,)).fetchall()]
+            cleared = 0
+            for wid in wake_ids:
+                try:
+                    self.dispatcher.settle(ws, wid, HostOutcome("failed", f"owner-web:bulk-dismiss:{nonce}"))
+                    cleared += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            for did in deliv_ids:
+                try:
+                    self.delivery.settle(workspace_id=ws, delivery_id=did, status="failed", provider_message_id=None)
+                    cleared += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            return f"已清理归档 {cleared} 条待核对记录" if cleared else "当前没有待清理的核对记录"
         if action == "retract_source":
             # Telegram does not tell a bot about deletions in ordinary chats: the owner says it here.
             inbox_id = (form.get("inbox_id") or "").strip()

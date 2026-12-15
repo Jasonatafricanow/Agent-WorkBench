@@ -117,7 +117,7 @@ class DeliverableReviewFlowTests(Base):
         home_html = self.fixture.get("/", self.fixture.owner_auth)
         self.assertIn("Agent 有条件通过", home_html)
         self.assertIn("gemini-4-carbon-medium", home_html)
-        self.assertIn("✅ 2 / ⚠️ 1 / ❌ 0 / ❓ 0", home_html)
+        self.assertIn("通过 2 / 警示 1 / 失败 0 / 待核 0", home_html)
         self.assertIn("文案可微调", home_html)
         self.assertNotIn("<script>alert(1)</script>", home_html)
 

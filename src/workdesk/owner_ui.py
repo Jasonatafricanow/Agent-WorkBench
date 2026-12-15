@@ -284,17 +284,33 @@ def resolve_dep_button(csrf: str, dependency_id: str, task_id: str, version: int
 
 def reconcile_unknown_form(csrf: str, item: dict, back: str = "/") -> str:
     if item.get("kind") == "delivery":
-        return (f"<form method=post action='{_ops_action()}' class=inline-act>"
-                f"{_hidden(csrf, back, action='reconcile_delivery', delivery_id=item['id'])}"
-                "<input type=text name=receipt placeholder='回执编号（确认已发时必填）' maxlength=120>"
-                "<button class=primary name=status value=sent>核实已发出</button>"
-                "<button class=danger name=status value=failed>标记未发失败</button></form>")
-    rewake = ("<button name=status value=rewake>🔄 重新唤醒 Agent</button>" if item.get("task_id") else "")
+        quick_ignore = (
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='reconcile_delivery', delivery_id=item['id'])}"
+            "<button name=status value=failed>忽略（无需补发）</button></form>"
+        )
+        manual_sent = (
+            "<details class=dlv-more><summary>已确认发出（补录回执）</summary>"
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='reconcile_delivery', delivery_id=item['id'])}"
+            "<input type=text name=receipt placeholder='回执编号（确认已发时必填）' maxlength=120>"
+            "<button class=primary name=status value=sent>核实已发出</button></form></details>"
+        )
+        return quick_ignore + manual_sent
+    rewake = ("<button name=status value=rewake>重新唤醒 Agent</button>" if item.get("task_id") else "")
     return (f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='reconcile_wake', event_id=item['id'])}"
-            "<button class=primary name=status value=completed>核实已完成</button>"
+            "<button name=status value=failed>忽略归档</button>"
             f"{rewake}"
-            "<button class=danger name=status value=failed>核实失败</button></form>")
+            "<button class=primary name=status value=completed>核实已完成</button></form>")
+
+
+def dismiss_unknown_bulk_form(csrf: str, count: int, back: str = "/") -> str:
+    if not csrf or count <= 0:
+        return ""
+    return (f"<form method=post action='{_ops_action()}' class=inline-act style='margin-left:auto'>"
+            f"{_hidden(csrf, back, action='dismiss_unknown_bulk')}"
+            f"<button class=muted-btn>一键清理全部（{int(count)} 条）</button></form>")
 
 
 def project_create_form(csrf: str, back: str = "/projects") -> str:
@@ -391,48 +407,70 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
                             *, task_state: str = "", draft: bool = False, review_status: str = "none") -> str:
-    if review_status == "passed" and not draft and task_state != "DONE":
-        quick_confirm = (
-            f"<form method=post action='{_ops_action()}' class=inline-act>"
-            f"{_hidden(csrf, back, action='confirm_deliverable_close', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            "<button class=primary>✅ 确认收货并结案</button></form>"
-        )
-        accept_only = (
-            quick_confirm
-            + f"<form method=post action='{_ops_action()}' class=inline-act>"
-            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            "<button name=status value=ACCEPTED>仅验收通过</button></form>"
-        )
-    else:
-        done_btn = ("<button class=primary name=accept_done value=1>验收并完结任务</button>"
+    if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
+        done_btn = ("<button class=primary name=accept_done value=1>拍板签收并结案</button>"
                     if task_state != "DONE" else "")
         accept_only = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                        f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-                       f"<button class=primary name=status value=ACCEPTED>验收通过</button>{done_btn}</form>")
-    if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
+                       f"{done_btn}<button name=status value=ACCEPTED>仅验收通过</button></form>")
         discard = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                    f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REJECTED', discard_draft='1')}"
                    "<input type=text name=reason placeholder='作废原因' required maxlength=500>"
                    "<button class=danger>作废草稿</button></form>")
         return accept_only + discard
-    ask_rev = ""
+
+    secondary_forms: list[str] = []
+    if review_status == "passed" and task_state != "DONE":
+        primary_accept = (
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='confirm_deliverable_close', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button class=primary>确认收货并结案</button></form>"
+        )
+        secondary_forms.append(
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
+        )
+    elif task_state != "DONE":
+        primary_label = "拍板签收并结案" if review_status in ("conditional", "failed") else "验收并完结任务"
+        primary_accept = (
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            f"<button class=primary name=accept_done value=1>{primary_label}</button></form>"
+        )
+        secondary_forms.append(
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
+        )
+    else:
+        primary_accept = (
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            "<button class=primary name=status value=ACCEPTED>验收通过</button></form>"
+        )
+
     if review_status != "in_review":
-        label = "🔍 重新请 Agent 审核" if review_status in ("passed", "conditional", "failed") else "🔍 请 Agent 审核"
-        ask_rev = (f"<form method=post action='{_ops_action()}' class=inline-act>"
-                   f"{_hidden(csrf, back, action='request_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-                   f"<button>{label}</button></form>")
+        label = "重新请 Agent 审核" if review_status in ("passed", "conditional", "failed") else "请 Agent 审核"
+        secondary_forms.append(
+            f"<form method=post action='{_ops_action()}' class=inline-act>"
+            f"{_hidden(csrf, back, action='request_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
+            f"<button>{label}</button></form>"
+        )
     rework = (f"<form method=post action='{_ops_action()}' class=inline-act>"
               f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, status='REVIEW_REQUIRED')}"
-              "<input type=text name=reason placeholder='退回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
-              "<button class=danger>退回返工</button></form>")
-    return accept_only + ask_rev + rework
+              "<input type=text name=reason placeholder='打回返工意见（提交后自动唤醒 Agent）' required maxlength=500>"
+              "<button class=danger>打回返工</button></form>")
+    more_html = (f"<details class=dlv-more><summary>更多操作</summary><div class=dlv-more-body>{''.join(secondary_forms)}</div></details>"
+                 if secondary_forms else "")
+    return f"<div class=dlv-actions>{primary_accept}{rework}{more_html}</div>"
 
 
 def rework_task_form(csrf: str, task_id: str, version: int, back: str = "/", *, task_state: str = "") -> str:
     done_btn = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                 f"{_hidden(csrf, back, action='move', task_id=task_id, version=version, to='DONE', reason='主人验收完成')}"
-                "<button class=primary>✅ 验收完结 (DONE)</button></form>") if task_state != "DONE" else ""
-    btn_label = "🔄 重新打开并退回返工 / 唤醒 Agent" if task_state == "DONE" else "🔄 退回返工 / 唤醒 Agent"
+                "<button class=primary>验收完结 (DONE)</button></form>") if task_state != "DONE" else ""
+    btn_label = "重新打开并退回返工 / 唤醒 Agent" if task_state == "DONE" else "打回返工 / 唤醒 Agent"
     rework_btn = (f"<form method=post action='{_ops_action()}' class=inline-act>"
                   f"{_hidden(csrf, back, action='rework_task', task_id=task_id, version=version)}"
                   "<input type=text name=feedback placeholder='退回返工或追加指令（自动唤醒执行 Agent）' required maxlength=800>"

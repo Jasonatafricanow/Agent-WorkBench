@@ -495,11 +495,7 @@ class SqliteTaskService:
                     """SELECT id,task_id,requested_by,tool_name,request_summary,details_text,host_deferred_ref,created_at,expires_at FROM approval_requests
                        WHERE workspace_id=? AND approver_id=? AND status='pending' ORDER BY created_at LIMIT ?""",
                     (ws, actor.principal_id, limit))],
-                "unknown_outcomes": [dict(r) for r in conn.execute(
-                    """SELECT id,kind,task_id,updated_at FROM wake_events WHERE workspace_id=? AND status='unknown'
-                       ORDER BY updated_at LIMIT ?""", (ws, limit))] + [dict(r) for r in conn.execute(
-                    """SELECT id,'delivery' AS kind,task_id,updated_at FROM delivery_outbox WHERE workspace_id=?
-                       AND status='unknown' ORDER BY updated_at LIMIT ?""", (ws, limit))],
+                "unknown_outcomes": self._enriched_unknown_outcomes(conn, ws, limit),
                 "my_human_actions": [dict(r) for r in conn.execute(
                     """SELECT * FROM human_action_requests WHERE workspace_id=? AND assignee_principal_id=?
                        AND status IN ('pending','in_progress') ORDER BY
@@ -641,6 +637,98 @@ class SqliteTaskService:
     @staticmethod
     def _row_dict(row) -> dict | None:
         return None if row is None else dict(row)
+
+    @staticmethod
+    def _enriched_unknown_outcomes(conn, workspace_id: str, limit: int) -> list[dict]:
+        """Return only actionable unknown wake/delivery outcomes enriched with task title & reason.
+
+        Automatically suppresses stale noise whose task is already DONE/CANCELLED, standing device
+        progress cards, and wake events already superseded by a newer completed/active wake event
+        for the same (task_id, origin).
+        """
+        wake_rows = conn.execute(
+            """SELECT w.id, w.kind, w.task_id, w.origin, w.host_run_ref, w.attempts, w.updated_at,
+                      t.title AS task_title, t.state AS task_state,
+                      c.executor_id AS control_executor_id, c.action AS control_action, c.reason AS control_reason
+               FROM wake_events w
+               LEFT JOIN tasks t ON t.workspace_id = w.workspace_id AND t.id = w.task_id
+               LEFT JOIN executor_run_controls c ON c.workspace_id = w.workspace_id AND c.assignment_id = w.id
+               WHERE w.workspace_id = ? AND w.status = 'unknown'
+                 AND (t.state IS NULL OR t.state NOT IN ('DONE', 'CANCELLED'))
+                 AND (t.title IS NULL OR t.title NOT LIKE '% 开发进度')
+                 AND (
+                   w.task_id IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM wake_events w2
+                     WHERE w2.workspace_id = w.workspace_id
+                       AND w2.task_id = w.task_id
+                       AND w2.origin = w.origin
+                       AND w2.id != w.id
+                       AND w2.status IN ('completed', 'leased', 'pending')
+                       AND w2.updated_at > w.updated_at
+                   )
+                 )
+               ORDER BY w.updated_at DESC LIMIT ?""",
+            (workspace_id, limit),
+        ).fetchall()
+        out: list[dict] = []
+        for r in wake_rows:
+            item = dict(r)
+            detail_parts: list[str] = []
+            origin = (item.get("origin") or "").strip()
+            origin_lbl = {
+                "workbench.review": "独立审核",
+                "workbench.assignment": "任务执行",
+                "workbench.resume": "答复续跑",
+                "workbench.approval": "审批续跑",
+                "workbench.timer": "定时触发",
+            }.get(origin, "")
+            if origin_lbl:
+                detail_parts.append(origin_lbl)
+            if item.get("control_reason"):
+                detail_parts.append(str(item["control_reason"]).strip()[:80])
+            elif (item.get("attempts") or 0) > 1:
+                detail_parts.append(f"尝试 {int(item['attempts'])} 次后超时/中断")
+            item["detail"] = " · ".join(detail_parts)
+            out.append(item)
+
+        deliv_rows = conn.execute(
+            """SELECT d.id, 'delivery' AS kind, d.task_id, d.channel, d.payload_json, d.attempts, d.updated_at,
+                      t.title AS task_title, t.state AS task_state
+               FROM delivery_outbox d
+               LEFT JOIN tasks t ON t.workspace_id = d.workspace_id AND t.id = d.task_id
+               WHERE d.workspace_id = ? AND d.status = 'unknown'
+                 AND (t.state IS NULL OR t.state NOT IN ('DONE', 'CANCELLED'))
+               ORDER BY d.updated_at DESC LIMIT ?""",
+            (workspace_id, limit),
+        ).fetchall()
+        for r in deliv_rows:
+            item = dict(r)
+            preview = ""
+            raw_payload = item.pop("payload_json", None) or ""
+            try:
+                pdata = json.loads(raw_payload) if raw_payload else {}
+            except ValueError:
+                pdata = {}
+            if isinstance(pdata, dict):
+                raw_txt = (
+                    pdata.get("title")
+                    or pdata.get("summary")
+                    or pdata.get("text")
+                    or pdata.get("message")
+                    or ""
+                )
+                first_line = next((ln.strip() for ln in str(raw_txt).splitlines() if ln.strip() and ln.strip() != "[WorkBench]"), "")
+                preview = first_line[:90]
+            ch = (item.get("channel") or "").strip()
+            detail_bits = []
+            if ch:
+                detail_bits.append(f"渠道 {ch}")
+            if preview:
+                detail_bits.append(preview)
+            item["detail"] = " · ".join(detail_bits)
+            out.append(item)
+        out.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return out[:limit]
 
     @staticmethod
     def _attach_latest_reviews(conn, workspace_id: str, deliverables: list[dict]) -> list[dict]:
