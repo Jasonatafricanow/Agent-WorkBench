@@ -165,6 +165,25 @@ def server(agent):
                 payload["boss_verify"] = boss_verify.strip()
             return http_call(config, agent, "submit_review", payload)
 
+        @mcp.tool()
+        def submit_triage(assignment_id: str, summary: str, recommendations: list[dict],
+                          reviewer_model: str = "", triage_id: str = "") -> dict:
+            """Submit structured batch triage recommendations for a workbench.triage assignment.
+            recommendations: list of {"deliverable_id": "dlv-...", "task_id": "task-...",
+            "action": "merge"|"supersede"|"accept"|"keep", "target_task_id": "(required for merge)",
+            "reason": "一句大白话理由"}."""
+            config = settings()
+            key = triage_id.strip() or digest("trg", agent, assignment_id, summary)[:32]
+            payload = {
+                "idempotency_key": "trg-" + key,
+                "assignment_id": assignment_id,
+                "summary": summary,
+                "recommendations": recommendations or [],
+            }
+            if reviewer_model.strip():
+                payload["reviewer_model"] = reviewer_model.strip()
+            return http_call(config, agent, "submit_triage", payload)
+
         return mcp
 
     @mcp.tool()
@@ -259,16 +278,20 @@ def server(agent):
 
     @mcp.tool()
     def delegate_task(title: str, to_executor_id: str, next_action: str, goal: str = "",
-                      parent_assignment_id: str = "", priority: int = 2,
+                      parent_assignment_id: str = "", priority: int = 2, step_kind: str = "internal_step",
                       completed_steps: list[str] | None = None, reason: str = "",
                       delegation_id: str = "") -> dict:
         """Create and assign a new task (or sub-task) to another active Agent (from list_agents).
+
+        step_kind defaults to 'internal_step' so cross-device sync / helper sub-tasks auto-close cleanly
+        when the receiving Agent finishes and reports back (avoiding redundant boss sign-off cards on WorkBench).
+        Pass step_kind='deliverable' only when the delegated task is a standalone boss-facing deliverable.
 
         Pass parent_assignment_id (your current assignment) when you need the result back: your task then
         pauses (WAITING) and you are woken automatically with the delegate's result in
         resume_context.delegated_results once it finishes - end your Run after delegating. As the receiving
         Agent, "replying" means finishing your own assignment with report_progress(final=True) (plus
-        submit_deliverable if any); never create a separate receipt/reply task back to the delegator."""
+        submit_deliverable only for real standalone deliverables); never create a separate receipt/reply task back to the delegator."""
         config = settings()
         key = delegation_id.strip() or digest("delegate", agent, title, to_executor_id, next_action, parent_assignment_id)[:32]
         payload = {
@@ -278,6 +301,7 @@ def server(agent):
             "next_action": next_action,
             "goal": goal,
             "priority": priority,
+            "step_kind": step_kind or "internal_step",
             "completed_steps": completed_steps or [],
             "reason": reason,
         }

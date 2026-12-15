@@ -1252,7 +1252,96 @@ def inbox(database, actor, *, now: str | None = None):
                 "previous_reviews": prev,
             }
             out.append(r)
+
+        # 3. Pending lightweight AI triage assignments (`workbench.triage`) for reviewers
+        triage_rows = conn.execute(
+            """SELECT w.id AS assignment_id, w.origin, w.kind AS wake_kind, w.task_id,
+                      w.status, w.created_at, w.available_at, w.target_pool, w.host_run_ref,
+                      tr.id AS report_id, tr.reviewer_principal_id
+               FROM wake_events w
+               JOIN deliverable_triage_reports tr
+                 ON tr.workspace_id=w.workspace_id AND tr.id=w.deferred_ref
+               WHERE w.workspace_id=? AND w.origin='workbench.triage' AND tr.status='pending'
+                 AND (
+                   (w.status='leased' AND w.host_run_ref='review:'||?||':triage:'||tr.id)
+                   OR w.status='pending'
+                 )
+               ORDER BY w.created_at ASC""",
+            (actor.workspace_id, actor.principal_id),
+        ).fetchall()
+        for row in triage_rows:
+            if row["status"] == "pending":
+                rev_exec = row["reviewer_principal_id"]
+                tpool = row["target_pool"]
+                if rev_exec != actor.principal_id and tpool != POOL_REVIEW:
+                    continue
+                if tpool == POOL_REVIEW and rev_exec != actor.principal_id:
+                    routed = _select_best_executor_conn(
+                        conn, actor.workspace_id, pool=POOL_REVIEW, hbs=hbs, now=ref,
+                    )
+                    if routed["executor_id"] != actor.principal_id:
+                        continue
+            pending_dlvs = [dict(x) for x in conn.execute(
+                """SELECT d.id AS deliverable_id, d.task_id, t.title AS task_title, d.title AS dlv_title,
+                          d.revision, d.status, d.review_status, d.artifact_ref, d.submitted_at,
+                          d.boss_why, d.boss_what, d.boss_blocker, d.boss_verify, d.boss_summary, d.verify_hint
+                   FROM deliverables d
+                   JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                   WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED','REJECTED')
+                     AND t.state NOT IN ('DONE','CANCELLED')
+                   ORDER BY d.updated_at DESC LIMIT 60""",
+                (actor.workspace_id,),
+            )]
+            recent_tasks = [dict(x) for x in conn.execute(
+                """SELECT id AS task_id, title, state, updated_at
+                   FROM tasks
+                   WHERE workspace_id=? AND state != 'CANCELLED' AND title NOT LIKE '% 开发进度'
+                   ORDER BY state='DONE', updated_at DESC LIMIT 50""",
+                (actor.workspace_id,),
+            )]
+            out.append({
+                "assignment_id": row["assignment_id"],
+                "origin": "workbench.triage",
+                "wake_kind": row["wake_kind"],
+                "task_id": row["task_id"],
+                "title": f"批量体检待验收交付物（共 {len(pending_dlvs)} 条）",
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "available_at": row["available_at"],
+                "target_pool": row["target_pool"],
+                "triage_context": {
+                    "report_id": row["report_id"],
+                    "pending_deliverables": pending_dlvs,
+                    "recent_tasks": recent_tasks,
+                    "recommended_model": "gemini-4-neon-medium",
+                },
+            })
         return {"executor_id": actor.principal_id, "assignments": out}
+
+
+def triage_assignment(conn, actor, assignment_id, *, now: str | None = None):
+    """Look up a pending/leased/unknown workbench.triage wake event routable to `actor`."""
+    ref = now or utc_now()
+    row = conn.execute(
+        """SELECT w.id, w.status, w.origin, w.host_run_ref, w.target_pool, w.task_id,
+                  tr.id AS report_id, tr.reviewer_principal_id,
+                  t.version
+           FROM wake_events w
+           JOIN deliverable_triage_reports tr
+             ON tr.workspace_id=w.workspace_id AND tr.id=w.deferred_ref
+           JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+           WHERE w.workspace_id=? AND w.id=? AND w.origin='workbench.triage' AND tr.status='pending'""",
+        (actor.workspace_id, assignment_id),
+    ).fetchone()
+    if row is None:
+        raise NotFound("triage assignment is no longer in this reviewer's inbox")
+    expected_ref = f"review:{actor.principal_id}:triage:{row['report_id']}"
+    if row["status"] in ("leased", "unknown") and row["host_run_ref"] == expected_ref:
+        return row
+    if row["status"] == "pending":
+        if row["reviewer_principal_id"] == actor.principal_id or row["target_pool"] == POOL_REVIEW:
+            return row
+    raise NotFound("triage assignment is no longer in this reviewer's inbox")
 
 
 def review_assignment(conn, actor, assignment_id, *, now: str | None = None):

@@ -166,6 +166,12 @@ a.detail-link:hover{color:var(--pb-accent);border-color:var(--pb-accent)}
 .boss-brief .bb-res .bb-k{color:var(--pb-accent)}
 .boss-brief .bb-warn .bb-k{color:var(--pb-warn)}
 .boss-brief .bb-ok .bb-k{color:var(--pb-ok)}
+.bulk-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px;padding:8px 11px;background:var(--pb-surface-alt);border:1px solid var(--pb-line);border-radius:var(--pb-r);font-size:12.5px}
+.bulk-bar label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--pb-ink)}
+.triage-card{margin:0 0 12px;padding:10px 12px;background:var(--pb-panel);border:1px solid var(--pb-accent);border-left:3px solid var(--pb-accent);border-radius:var(--pb-r);font-size:13px}
+.triage-card .tr-item{display:flex;align-items:flex-start;gap:7px;padding:5px 0;border-top:1px solid var(--pb-line)}
+.triage-card .tr-item:first-of-type{border-top:0;margin-top:6px}
+.dlv-chk{margin-right:6px;vertical-align:middle;cursor:pointer}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
 .cmd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}
@@ -1485,7 +1491,9 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         if not badge:
             lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
             badge = f" <span class='wd-chip {cls}'>{e(lbl)}</span>"
-        title = f"<a href='{href}'>{e(clean_title)}</a>{badge}"
+        chk = (f"<input type=checkbox class=dlv-chk name=deliverable_ids value='{e(d['id'])}' form=wb-bulk-dlv aria-label='勾选此项'>"
+               if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
+        title = f"{chk}<a href='{href}'>{e(clean_title)}</a>{badge}"
         brief_html = _render_boss_deliverable_brief(d, clean_title)
         return _row("ok" if d.get("review_status") == "passed" else "", title, "", act, brief_html, stacked=bool(act))
 
@@ -1653,9 +1661,81 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
 
     review_sections = [r for r in top_full if r[5].startswith("sec-review-")]
     action_sections = [r for r in top_full if r[5].startswith("sec-action-")]
+
+    # Bulk acceptance bar + AI triage button + AI triage recommendation card
+    bulk_and_triage_html = ""
+    if owner_csrf and (ov.get("deliverables_pending") or ov.get("triage_report")):
+        import uuid as _uuid
+        tr = ov.get("triage_report")
+        dlv_by_id = {d["id"]: d for d in (ov.get("deliverables_pending") or [])}
+        tgt_titles = {cid: title for cid, title, _ in merge_candidates}
+        if ov.get("deliverables_pending"):
+            triage_btn = (
+                "<span class='wd-chip do'>AI 体检 Agent 排查中，稍候刷新</span>"
+                if (tr and tr.get("status") == "pending") else
+                (f"<form method=post action='{e(url_for('/owner/ops'))}' class=inline-act>"
+                 f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+                 f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+                 f"<input type=hidden name=back value='{e(back)}'>"
+                 "<input type=hidden name=action value=request_triage>"
+                 "<button type=submit>AI 体检过时/可合流单</button></form>")
+            )
+            bulk_and_triage_html += (
+                f"<form id=wb-bulk-dlv method=post action='{e(url_for('/owner/ops'))}' style='display:none'>"
+                f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+                f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+                f"<input type=hidden name=back value='{e(back)}'>"
+                "<input type=hidden name=action value=bulk_deliverables></form>"
+                "<div class=bulk-bar>"
+                "<label><input type=checkbox onclick=\"document.querySelectorAll('.dlv-chk').forEach(function(c){c.checked=this.checked;}.bind(this))\"> 全选待验收</label>"
+                "<button type=submit form=wb-bulk-dlv name=bulk_mode value=accept_done class=primary>批量签收并结案</button>"
+                "<button type=submit form=wb-bulk-dlv name=bulk_mode value=supersede>批量归档（已覆盖）</button>"
+                f"{triage_btn}</div>"
+            )
+        if tr and tr.get("status") == "open":
+            recs = tr.get("recommendations") or []
+            act_labels = {"merge": ("合流归档", "warn"), "supersede": ("过时归档", "warn"),
+                          "accept": ("推荐签收", "ok"), "keep": ("建议保留核对", "")}
+            items_html: list[str] = []
+            for rec in recs:
+                did = rec.get("deliverable_id") or ""
+                act = rec.get("action") or "keep"
+                lbl, cls = act_labels.get(act, ("核对", ""))
+                d_info = dlv_by_id.get(did) or {}
+                d_name = d_info.get("task_title") or d_info.get("title") or did
+                tgt_txt = ""
+                if act == "merge" and rec.get("target_task_id"):
+                    tgt_name = tgt_titles.get(rec["target_task_id"], rec["target_task_id"])
+                    tgt_txt = f" → 并入「{e(tgt_name[:32])}」"
+                chk_html = (
+                    f"<input type=checkbox name=triage_item value='{e(did)}' checked style='margin-top:3px'>"
+                    if act in ("merge", "supersede", "accept") else "<span class=meta style='min-width:14px'>·</span>"
+                )
+                items_html.append(
+                    f"<label class=tr-item>{chk_html}<div><span class='wd-chip {cls}'>{e(lbl)}</span> "
+                    f"<b>{e(d_name)}</b>{tgt_txt}"
+                    f"<div class=meta>{e(rec.get('reason') or '')}</div></div></label>"
+                )
+            apply_btn = ("<button type=submit class=primary>一键执行已选清理（不拉起 Agent）</button>"
+                         if any((r.get("action") in ("merge", "supersede", "accept")) for r in recs) else "")
+            bulk_and_triage_html += (
+                "<div class=triage-card>"
+                f"<div><b>AI 批量体检建议</b> <span class=meta>{e(tr.get('summary') or '')}</span></div>"
+                f"<form method=post action='{e(url_for('/owner/ops'))}'>"
+                f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+                f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+                f"<input type=hidden name=back value='{e(back)}'>"
+                "<input type=hidden name=action value=apply_triage_batch>"
+                f"<input type=hidden name=report_id value='{e(tr['id'])}'>"
+                f"{''.join(items_html)}"
+                f"<div style='margin-top:8px;display:flex;gap:8px;flex-wrap:wrap'>{apply_btn}"
+                f"<button type=submit name=action value=dismiss_triage>忽略本次体检报告</button></div>"
+                "</form></div>"
+            )
+
     review_wrap = (
-        f"<div id=sec-review>{''.join(_render_section(*r) for r in review_sections)}</div>"
-        if review_sections else "<div id=sec-review></div>"
+        f"<div id=sec-review>{bulk_and_triage_html}{''.join(_render_section(*r) for r in review_sections)}</div>"
+        if (review_sections or bulk_and_triage_html) else "<div id=sec-review></div>"
     )
     action_wrap = (
         f"<div id=sec-action>{''.join(_render_section(*r) for r in action_sections)}</div>"

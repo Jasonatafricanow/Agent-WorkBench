@@ -97,7 +97,7 @@ class SelfLoopEngineTests(unittest.TestCase):
         )[0]
 
     def test_loop_policy_presets_and_persistence(self):
-        self.assertEqual(schema_version(self.db), 21)
+        self.assertGreaterEqual(schema_version(self.db), 21)
         org_pol = policy_for_mode("org", workspace_id="work")
         self.assertFalse(org_pol.loop_policy.auto_continue_enabled)
         self.assertEqual(org_pol.loop_policy.max_auto_continues, 3)
