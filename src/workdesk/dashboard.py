@@ -23,7 +23,7 @@ from .storage import connect
 from .owner_ui import (
     FORM_CSS, FREQ_LABELS, PROJECT_STATE_LABELS, REMINDER_KIND_LABELS, WATCH_KIND_LABELS,
     adopt_soft_due_button, approval_buttons, calendar_event_form, cancel_reminder_button, commitment_buttons,
-    defer_later_button, deliverable_review_form, demote_doing_button, human_action_form, project_create_form,
+    defer_later_button, deliverable_review_form, demote_doing_button, dismiss_unknown_bulk_form, human_action_form, project_create_form,
     project_edit_form, reconcile_unknown_form, resolve_dep_button, restore_later_button, retract_source_button,
     rework_task_form, schedule_create_form, schedule_toggle_button, today_focus_button, watch_cancel_button,
     watch_create_form,
@@ -148,6 +148,15 @@ ol.thread .when{font:12px var(--pb-mono);color:var(--muted)}ol.thread .what{font
 .pcard{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
 .digest{display:grid;grid-template-columns:4.5em 1fr;gap:2px 10px;margin:6px 0 4px;font-size:14px}.digest dt{color:var(--muted);font-size:12px;line-height:1.7}.digest dd{margin:0;line-height:1.6;overflow-wrap:anywhere}.digest-head{margin:10px 0 0;font-size:13px}.muted{color:var(--muted)}.story{margin:6px 0;font-size:14px;line-height:1.6;color:var(--ink)}.tl-topic{margin:4px 0 0;font-size:12px;color:var(--muted)}.tl-sum{margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--accent);font-size:13px;color:var(--ink)}
 .fold-list summary{cursor:pointer;font-size:12px;color:var(--muted);margin:6px 0}
+a.wd-stat{display:block;color:inherit;text-decoration:none;cursor:pointer;transition:border-color .12s,background .12s}
+a.wd-stat:hover{border-color:var(--pb-accent);background:var(--pb-hover)}
+.dlv-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+details.dlv-more{display:inline-block;margin:0}
+details.dlv-more>summary{cursor:pointer;font-size:12px;color:var(--muted);padding:4px 6px;border:1px solid var(--line);border-radius:var(--pb-r);list-style:none}
+details.dlv-more>summary::-webkit-details-marker{display:none}
+details.dlv-more[open]>summary{color:var(--ink);border-color:var(--pb-accent)}
+.dlv-more-body{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;padding:6px 8px;background:var(--pb-surface-alt);border:1px solid var(--line);border-radius:var(--pb-r)}
+.muted-btn{font-size:12px;color:var(--muted)}
 .review-bar{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}
 .dlv-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
 .cmd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}
@@ -376,10 +385,10 @@ def _step_kind_badge(step_kind: str | None, chip_cls: str = "chip") -> str:
     return f"<span class='{chip_cls}{' ' + cls if cls else ''}'>{escape(lbl)}</span>"
 
 REVIEW_STATUS_BADGES = {
-    "in_review": ("🔍 Agent 审核中", "do"),
-    "passed": ("✅ Agent 审核通过", "ok"),
-    "conditional": ("🟡 Agent 有条件通过", "warn"),
-    "failed": ("❌ Agent 审核退回", "bad"),
+    "in_review": ("Agent 审核中", "do"),
+    "passed": ("Agent 审核通过", "ok"),
+    "conditional": ("Agent 有条件通过", "warn"),
+    "failed": ("Agent 审核退回", "bad"),
 }
 
 
@@ -399,13 +408,13 @@ def _review_summary_card(d: dict, names: dict) -> str:
     in_review_html = ""
     if in_review:
         who_wait = names.get(d.get("review_executor_id"), d.get("review_executor_id") or "审核 Agent")
-        in_review_html = f"<div class=meta style='margin-top:4px'>🔍 当前 v{cur_rev} 已派给 {escape(str(who_wait))} 独立核验，完成后通知确认</div>"
+        in_review_html = f"<div class=meta style='margin-top:4px'>当前 v{cur_rev} 已派给 {escape(str(who_wait))} 独立核验，完成后通知确认</div>"
     if not rev:
         return in_review_html
     who = rev.get("reviewer_name") or names.get(rev.get("reviewer_principal_id"), rev.get("reviewer_principal_id") or "审核 Agent")
     model = f" ({escape(str(rev['reviewer_model']))})" if rev.get("reviewer_model") else ""
     c = rev.get("counts") or {}
-    counts_str = f"✅ {c.get('pass', 0)} / ⚠️ {c.get('warn', 0)} / ❌ {c.get('fail', 0)} / ❓ {c.get('unknown', 0)}"
+    counts_str = f"通过 {c.get('pass', 0)} / 警示 {c.get('warn', 0)} / 失败 {c.get('fail', 0)} / 待核 {c.get('unknown', 0)}"
     issues = rev.get("issues") or []
     issues_html = ""
     if issues:
@@ -1232,17 +1241,18 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     needs_me_n = len(ov["my_approvals"]) + len(ov["my_human_actions"])
     review_pending_n = len(ov["deliverables_pending"]) + len(agent_reviews_list)
     stale_n = len(doing_stale_list)
+    unknown_n = len(ov["unknown_outcomes"])
     summary_cells = [
-        ("DOING", len(ov.get("doing") or []), "正在被推动", ""),
-        ("待我处理", needs_me_n, "审批 / 待回复", "warn" if needs_me_n else ""),
-        ("三天没动", stale_n, "进行中但停滞", "alert" if stale_n else ""),
-        ("待验收", review_pending_n, "交付 / Agent 汇报", "warn" if review_pending_n else ""),
-        ("本周到期", len(ov.get("due_this_week") or []), "官方 + Soft", ""),
+        ("待验收", review_pending_n, "点此直达拍板区", "warn" if review_pending_n else "", "#sec-review"),
+        ("待我处理", needs_me_n, "审批 / 待回复", "warn" if needs_me_n else "", "#sec-action"),
+        ("DOING", len(ov.get("doing") or []), "正在被推动", "", "#sec-focus"),
+        ("三天没动", stale_n, "进行中但停滞", "alert" if stale_n else "", "#sec-stale"),
+        ("需核对", unknown_n, "异常运行 / 外发", "warn" if unknown_n else "", "#sec-unknown"),
     ]
     summary_html = "<div class=wd-summary>" + "".join(
-        f"<div class='wd-stat{(' ' + sev) if sev else ''}'><span class=wd-k>{e(k)}</span>"
-        f"<div class=wd-n>{n}</div><div class=wd-s>{e(s)}</div></div>"
-        for k, n, s, sev in summary_cells) + "</div>"
+        f"<a class='wd-stat{(' ' + sev) if sev else ''}' href='{href}'><span class=wd-k>{e(k)}</span>"
+        f"<div class=wd-n>{n}</div><div class=wd-s>{e(s)}</div></a>"
+        for k, n, s, sev, href in summary_cells) + "</div>"
     mob_quick = ""
     if owner_csrf:
         import uuid as _uuid
@@ -1369,10 +1379,17 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         rw = int(d.get("rework_count") or 0)
         rw_chip = f" <span class='wd-chip warn'>已自动返工 {rw} 轮</span>" if rw > 0 else ""
         sk_chip = (" " + _step_kind_badge(d.get("step_kind"), "wd-chip")) if d.get("step_kind") else ""
+        task_title = (d.get("task_title") or "").strip()
+        meta_bits = []
+        if task_title and task_title != (d.get("title") or "").strip():
+            meta_bits.append(f"任务：{e(task_title)}")
+        if ref_html:
+            meta_bits.append(f"产物：{ref_html}")
+        meta_line = " <span class=sep>·</span> ".join(meta_bits)
         title = (f"<a href='{_task_href(d['task_id'])}'>{e(d['title'])}</a> "
                  f"<span class='wd-chip {cls}'>{e(lbl)}</span> <span class='wd-chip v'>v{d['revision']}</span>"
                  f"{sk_chip}{_review_badge(d, 'wd-chip')}{rw_chip}")
-        return _row("ok" if d.get("review_status") == "passed" else "", title, ref_html, act, rev_html + atts_html, stacked=bool(act))
+        return _row("ok" if d.get("review_status") == "passed" else "", title, meta_line, act, rev_html + atts_html, stacked=bool(act))
 
     def companion_pending_item(m):
         when = _local(m.get("received_at"), tz)
@@ -1412,7 +1429,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         meta = f"执行：{e(who)} <span class=sep>·</span> 汇报于 {e(_local(item.get('reported_at'), tz))}"
         return _row("ok", title, meta, act, detail, stacked=True)
 
-    # Humanize wake_events whose auto-wake did not confirm: no raw "human_action_completed · wake-xxx"
+    # Humanize wake_events whose auto-wake did not confirm: show actual task title + cause, never raw wake-xxx
     def unknown_item(u):
         kind = (u.get("kind") or "").strip()
         if kind == "delivery":
@@ -1428,13 +1445,27 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                 "delegation_review_due": "子任务到期后的续跑",
             }.get(kind, "一次自动续跑")
             hint = "没有确认是否结单，核实它完成没有"
-        tlink = f"<a href='{_task_href(u['task_id'])}'>查看任务</a>" if u.get("task_id") else ""
-        parts = [_local(u['updated_at'], tz), hint]
-        if tlink:
-            parts.append(tlink)
-        meta = " <span class=sep>·</span> ".join(e(p) if i < 2 else p for i, p in enumerate(parts))
+        task_title = (u.get("task_title") or "").strip()
+        if u.get("task_id") and task_title:
+            title_html = f"<a href='{_task_href(u['task_id'])}'>{e(task_title)}</a> <span class='wd-chip warn'>{e(label)}</span>"
+        elif u.get("task_id"):
+            title_html = f"{e(label)} <a href='{_task_href(u['task_id'])}'>查看任务</a>"
+        else:
+            title_html = e(label)
+        exec_id = (u.get("control_executor_id") or "").strip()
+        exec_name = _clean_display_name(names.get(exec_id, exec_id)) if exec_id else ""
+        detail = (u.get("detail") or "").strip()
+        parts = [_local(u['updated_at'], tz)]
+        if exec_name:
+            parts.append(f"执行器 {exec_name}")
+        if detail:
+            parts.append(detail)
+        parts.append(hint)
+        meta = " <span class=sep>·</span> ".join(e(p) for p in parts if p)
+        if u.get("task_id") and not task_title:
+            meta += f" <span class=sep>·</span> <a href='{_task_href(u['task_id'])}'>查看任务</a>"
         act = reconcile_unknown_form(owner_csrf, u, back=back) if owner_csrf else ""
-        return _row("warn", label, meta, act)
+        return _row("warn", title_html, meta, act, stacked=bool(act))
 
     def commitment_item(c):
         who = (f"我欠 {e(names.get(c['promisee_id'], c['promisee_id']))}" if c["direction"] == "owner_owes" and c.get("promisee_id")
@@ -1473,39 +1504,67 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
     passed_ready_ids = {d["id"] for d in passed_ready_dlvs}
     other_pending_dlvs = [d for d in (ov.get("deliverables_pending") or []) if d["id"] not in passed_ready_ids]
 
-    attention = [
-        ("合规已过 · 待最终确认", "合规总监已审核通过 · 老板一键确认收货并结案", passed_ready_dlvs, deliverable_item, "ok"),
-        ("待审批", "owner-action · 批准、延后或拒绝", ov["my_approvals"], approval_item, "warn"),
-        ("结果不明、需要核对", "", ov["unknown_outcomes"], unknown_item, "warn"),
-        ("需要我处理", "", ov["my_human_actions"], human_item, ""),
-        ("交付物待验收", "", other_pending_dlvs, deliverable_item, ""),
-        ("Agent 已汇报待验收", "", agent_reviews_list, agent_review_item, ""),
-        ("同伴收到但没写进任务的消息", "补关联或新建任务", companion_pending_list, companion_pending_item, "warn"),
-        ("进行中但三天没动", "归位到待开工就行，不丢", doing_stale_list, doing_stale_item, "alert"),
-        ("承诺", "", ov["commitments_open"], commitment_item, ""),
-        ("即将催促 / 提醒", "", ov["upcoming_followups"], followup_item, ""),
+    # Boss-first priority zone: review/sign-off and owner decisions always appear ABOVE focus/next
+    top_attention = [
+        ("合规已过 · 待最终确认", "合规审核通过，可一键确认收货并结案", passed_ready_dlvs, deliverable_item, "ok", "sec-review-passed", ""),
+        ("交付物待验收", "含审核有条件通过与待拍板交付物，可直接拍板签收或打回返工", other_pending_dlvs, deliverable_item, "warn", "sec-review-pending", ""),
+        ("Agent 已汇报待验收", "已完成汇报，可验收完结或追加指令", agent_reviews_list, agent_review_item, "ok", "sec-review-agent", ""),
+        ("待审批", "批准、延后或拒绝", ov["my_approvals"], approval_item, "warn", "sec-action-apr", ""),
+        ("需要我处理", "待你答复的提问或人工决策", ov["my_human_actions"], human_item, "warn", "sec-action-hum", ""),
+    ]
+    # Secondary operational & hygiene alerts: below focus/next so they never bury owner review
+    secondary_attention = [
+        ("结果不明、需要核对", "已自动隐藏已结单与被新续跑覆盖的历史记录；无需逐条深究可直接一键清理",
+         ov["unknown_outcomes"], unknown_item, "warn", "sec-unknown",
+         dismiss_unknown_bulk_form(owner_csrf, len(ov["unknown_outcomes"]), back=back)),
+        ("同伴收到但没写进任务的消息", "补关联或新建任务", companion_pending_list, companion_pending_item, "warn", "sec-companion", ""),
+        ("进行中但三天没动", "归位到待开工就行，不丢", doing_stale_list, doing_stale_item, "alert", "sec-stale", ""),
+        ("承诺", "", ov["commitments_open"], commitment_item, "", "sec-commit", ""),
+        ("即将催促 / 提醒", "", ov["upcoming_followups"], followup_item, "", "sec-followup", ""),
         ("停滞与反复延期", "",
          stuck,
          lambda s: _row("warn", f"<a href='{_task_href(s['task_id'])}'>{e(s['title'])}</a>", f"延期 {len(s['delays'])} 次"),
-         "warn"),
+         "warn", "sec-stuck", ""),
         ("排期过载的日子", "",
          [d for d in load["days"] if d["overloaded"]],
          lambda d: _row("warn", f"{e(d['date'])}", f"工作量 {d['load']} 项"),
-         "warn"),
-        ("排期建议", "只动期望完成，官方 DDL 不碰", load.get("suggestions", []), suggestion_item, ""),
+         "warn", "sec-overload", ""),
+        ("排期建议", "只动期望完成，官方 DDL 不碰", load.get("suggestions", []), suggestion_item, "", "sec-suggest", ""),
     ]
-    full = [(t, h, items, r, sev) for t, h, items, r, sev in attention if items]
-    quiet = [t for t, _, items, _, _ in attention if not items]
+    all_attention = top_attention + secondary_attention
+    top_full = [row for row in top_attention if row[2]]
+    sec_full = [row for row in secondary_attention if row[2]]
+    quiet = [row[0] for row in all_attention if not row[2]]
 
-    def _render_section(title, hint, items, render, sev):
+    def _render_section(title, hint, items, render, sev, sec_id="", head_extra=""):
         hint_html = f"<span class=wd-hint>{e(hint)}</span>" if hint else ""
         count_cls = f" {sev}" if sev else ""
-        return (f"<section class=wd-section><div class=wd-sec-head>"
+        id_attr = f" id='{e(sec_id)}'" if sec_id else ""
+        if sec_id == "sec-unknown" and len(items) > 3:
+            body_html = (
+                "".join(render(it) for it in items[:3])
+                + f"<details class=fold-list style='margin-top:8px'><summary>展开其余 {len(items) - 3} 条较早待核对记录</summary>"
+                + "".join(render(it) for it in items[3:])
+                + "</details>"
+            )
+        else:
+            body_html = "".join(render(it) for it in items)
+        return (f"<section class=wd-section{id_attr}><div class=wd-sec-head>"
                 f"<span class='wd-n{count_cls}'>{len(items):02d}</span>"
-                f"<h3>{e(title)}</h3>{hint_html}</div>"
-                + "".join(render(it) for it in items) + "</section>")
+                f"<h3>{e(title)}</h3>{hint_html}{head_extra}</div>"
+                f"{body_html}</section>")
 
-    alerts = "".join(_render_section(t, h, items, r, sev) for t, h, items, r, sev in full)
+    review_sections = [r for r in top_full if r[5].startswith("sec-review-")]
+    action_sections = [r for r in top_full if r[5].startswith("sec-action-")]
+    review_wrap = (
+        f"<div id=sec-review>{''.join(_render_section(*r) for r in review_sections)}</div>"
+        if review_sections else "<div id=sec-review></div>"
+    )
+    action_wrap = (
+        f"<div id=sec-action>{''.join(_render_section(*r) for r in action_sections)}</div>"
+        if action_sections else "<div id=sec-action></div>"
+    )
+    secondary_alerts = "".join(_render_section(*r) for r in sec_full)
     calm = f"<p class=wd-quiet>今天没有：{e('、'.join(quiet))}。</p>" if quiet else ""
 
     def _recent_note(ev) -> str:
@@ -1577,7 +1636,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
                     f"<span class='wd-n{' zero' if not recent_n else ''}'>{recent_n:02d}</span>"
                     f"<h3>最近三天的变化</h3></div>{changes_body}</section>")
 
-    return f"{mob_quick}{summary_html}{focus_html}{next_html}{alerts}{calm}{changes_html}"
+    return f"{mob_quick}{summary_html}{review_wrap}{action_wrap}<div id=sec-focus>{focus_html}</div>{next_html}{secondary_alerts}{calm}{changes_html}"
 
 
 # The companion-* prefixes are fixed source ids written by the companion assistant's gateway; the label uses

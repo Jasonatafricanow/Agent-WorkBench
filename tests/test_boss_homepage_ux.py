@@ -1,0 +1,184 @@
+"""Tests for boss-first WorkBench Web UI homepage layout, clickable stats, and unknown_outcomes hygiene."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from workdesk import ActorContext, SqliteTaskService, init_database
+from workdesk.dashboard import render_dashboard
+from workdesk.http_api import WorkbenchApp
+
+
+NOW = "2026-12-15T12:00:00Z"
+
+
+class BossHomepageUxTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "wb.sqlite"
+        init_database(self.db)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany(
+                "INSERT INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
+                [("owner", "Owner", "human", NOW), ("agy", "Antigravity (agy)", "agent", NOW)],
+            )
+            c.execute(
+                "INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('ws','W','owner','Asia/Shanghai',?)",
+                (NOW,),
+            )
+            c.executemany(
+                "INSERT INTO memberships(workspace_id,principal_id,role) VALUES('ws',?,?)",
+                [("owner", "owner"), ("agy", "editor")],
+            )
+        self.svc = SqliteTaskService(self.db, clock=lambda: NOW)
+        self.actor = ActorContext("ws", "owner", "owner", "cli")
+
+    def test_boss_review_section_is_above_focus_and_unknown_and_stats_are_clickable(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-cond','ws','owner','上线 MCP 徽章与上架','DOING',1,1,?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-next','ws','owner','整理下周计划','READY',2,1,?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
+                   VALUES('dlv-cond','ws','t-cond','4 个 MCP 仓库上架 (v1)','https://registry.example/mcp','SUBMITTED',1,'code','conditional',?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,status,created_at,updated_at)
+                   VALUES('wake-u1','ws','t-cond','workbench.assignment','ev-u1','responsibility_changed','s','unknown',?,?)""",
+                (NOW, NOW),
+            )
+
+        html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        # 1. Top stat cards are clickable anchors
+        self.assertIn("href='#sec-review'", html)
+        self.assertIn("href='#sec-action'", html)
+        self.assertIn("href='#sec-unknown'", html)
+        # 2. Conditional deliverable appears BEFORE focus/next and BEFORE unknown_outcomes
+        pos_review = html.index("交付物待验收")
+        pos_next = html.index("接下来")
+        pos_unknown = html.index("结果不明、需要核对")
+        self.assertLess(pos_review, pos_next)
+        self.assertLess(pos_next, pos_unknown)
+        # 3. Clean boss-first action button and tucked secondary controls
+        self.assertIn("拍板签收并结案", html)
+        self.assertIn("打回返工", html)
+        self.assertIn("更多操作", html)
+        self.assertIn("任务：上线 MCP 徽章与上架", html)
+        # 4. Zero emoji in review badges/buttons
+        for em in ("✅", "🔍", "🟡", "❌", "🔄"):
+            self.assertNotIn(em, html)
+
+    def test_unknown_outcomes_filters_done_standing_superseded_and_shows_rich_context(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            # Active business task with real unknown wake + delivery
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-live','ws','owner','修复溪月超时回路','DOING',1,1,?,?)""",
+                (NOW, NOW),
+            )
+            # Already DONE task (should be auto-filtered out)
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-done','ws','owner','旧已完成任务','DONE',2,1,?,?)""",
+                (NOW, NOW),
+            )
+            # Standing device progress card (should be auto-filtered out)
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-stand','ws','owner','Antigravity (agy) · ThinkPad 开发进度','READY',2,1,?,?)""",
+                (NOW, NOW),
+            )
+            # Active task whose older unknown wake was superseded by a newer completed wake
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t-super','ws','owner','已续跑成功任务','DOING',2,1,?,?)""",
+                (NOW, NOW),
+            )
+            # Insert unknown events
+            c.executemany(
+                """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,status,attempts,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("w-live", "ws", "t-live", "workbench.review", "e1", "responsibility_changed", "s", "unknown", 2, NOW, "2026-12-15T11:50:00Z"),
+                    ("w-done", "ws", "t-done", "workbench.assignment", "e2", "responsibility_changed", "s", "unknown", 1, NOW, "2026-12-15T11:40:00Z"),
+                    ("w-stand", "ws", "t-stand", "workbench.assignment", "e3", "responsibility_changed", "s", "unknown", 1, NOW, "2026-12-15T11:30:00Z"),
+                    ("w-old", "ws", "t-super", "workbench.assignment", "e4", "responsibility_changed", "s", "unknown", 1, NOW, "2026-12-15T10:00:00Z"),
+                    ("w-new", "ws", "t-super", "workbench.assignment", "e5", "responsibility_changed", "s", "completed", 1, NOW, "2026-12-15T11:00:00Z"),
+                ],
+            )
+            c.execute(
+                """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,status,dedupe_key,created_at,updated_at)
+                   VALUES('d-live','ws','t-live','owner','telegram',?,'unknown','dk-live',?,?)""",
+                (json.dumps({"text": "[WorkBench]\n合规有条件通过：溪月超时整改"}, ensure_ascii=False), NOW, "2026-12-15T11:55:00Z"),
+            )
+            c.execute(
+                """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,status,dedupe_key,created_at,updated_at)
+                   VALUES('d-done','ws','t-done','owner','telegram',?,'unknown','dk-done',?,?)""",
+                (json.dumps({"text": "旧任务消息"}, ensure_ascii=False), NOW, "2026-12-15T11:20:00Z"),
+            )
+
+        ov = self.svc.overview(actor=self.actor, limit=50)
+        ids = [u["id"] for u in ov["unknown_outcomes"]]
+        self.assertEqual(ids, ["d-live", "w-live"])
+
+        html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        sec_start = html.index("id='sec-unknown'")
+        sec_end = html.index("</section>", sec_start)
+        unk_html = html[sec_start:sec_end]
+        self.assertIn("修复溪月超时回路", unk_html)
+        self.assertIn("独立审核", unk_html)
+        self.assertIn("尝试 2 次后超时/中断", unk_html)
+        self.assertIn("合规有条件通过：溪月超时整改", unk_html)
+        self.assertIn("一键清理全部（2 条）", unk_html)
+        self.assertIn("忽略（无需补发）", unk_html)
+        self.assertNotIn("旧已完成任务", unk_html)
+        self.assertNotIn("ThinkPad 开发进度", unk_html)
+        self.assertNotIn("已续跑成功任务", unk_html)
+
+    def test_dismiss_unknown_bulk_clears_all_unknown_rows(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
+                   VALUES('t1','ws','owner','任务一','DOING',2,1,?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,status,created_at,updated_at)
+                   VALUES('w1','ws','t1','workbench.assignment','e1','responsibility_changed','s','unknown',?,?)""",
+                (NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,status,dedupe_key,created_at,updated_at)
+                   VALUES('d1','ws','t1','owner','telegram','{"text":"hello"}','unknown','dk-1',?,?)""",
+                (NOW, NOW),
+            )
+        app = WorkbenchApp(
+            self.db,
+            host_token="h" * 24,
+            dashboard_token="d" * 24,
+            dashboard_workspace="ws",
+            dashboard_principal="owner",
+            owner_token="o" * 24,
+            clock=lambda: NOW,
+        )
+        msg = app.owner_form({"action": "dismiss_unknown_bulk", "nonce": "n1"})
+        self.assertIn("2 条", msg)
+        ov = self.svc.overview(actor=self.actor, limit=50)
+        self.assertEqual(ov["unknown_outcomes"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
