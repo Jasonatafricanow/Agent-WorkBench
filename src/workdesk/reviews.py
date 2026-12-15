@@ -236,13 +236,13 @@ def format_review_notice(
 ) -> str:
     verdict = review["verdict"]
     if verdict == "failed" and escalated:
-        head = f"🚨 合规返工已达上限（{rework_count}/{max_rework_rounds} 次 · 待老板拍板）"
+        head = f"[返工已达上限] {rework_count}/{max_rework_rounds} 次 · 待老板拍板"
     else:
         head = {
-            "passed": "✅ 合规已过 · 待老板最终确认",
-            "conditional": "🟡 合规有条件通过（附风险清单 · 待老板拍板）",
-            "failed": "❌ 审核未通过（已自动退回返工）",
-        }.get(verdict, "🔍 审核完成")
+            "passed": "[合规已过] 待老板最终确认",
+            "conditional": "[有条件通过] 附风险清单 · 待老板拍板",
+            "failed": "[审核未通过] 已自动退回返工",
+        }.get(verdict, "[审核完成]")
     c = review.get("counts") or {}
     model = f" · {review['reviewer_model']}" if review.get("reviewer_model") else ""
     lines = [
@@ -255,7 +255,7 @@ def format_review_notice(
     if artifact_ref:
         lines.append(f"产物：{artifact_ref[:200]}")
     lines.append(
-        f"核验：✅ {c.get('pass', 0)} / ⚠️ {c.get('warn', 0)} / ❌ {c.get('fail', 0)} / ❓ {c.get('unknown', 0)}"
+        f"核验：通过 {c.get('pass', 0)} / 警示 {c.get('warn', 0)} / 失败 {c.get('fail', 0)} / 待核 {c.get('unknown', 0)}"
     )
     lines.append(f"结论：{review['summary'][:240]}")
     issues = review.get("issues") or []

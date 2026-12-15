@@ -2412,11 +2412,11 @@ class _Batch:
              question[:200], _dumps(req_payload), _opt_utc(op.get("due_at"), "due_at"), urgency, self.now, self.now))
         who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
-        msg = f"💬 {who_name} 需要你答复\n任务：{task['title']}\n问题：{question}"
+        msg = f"[待答复] {who_name} 需要你答复\n任务：{task['title']}\n问题：{question}"
         if details:
             msg += f"\n详情：{details}"
         if assignee == self.owner_id:
-            msg += "\n↩️ 点下方「✍️ 回复这条」或直接「回复」本条消息即可（回复后自动唤醒继续）。"
+            msg += "\n操作：点下方「回复这条」或直接「回复」本条消息即可（回复后自动唤醒继续）。"
         self.announce(task["id"], assignee, urgency, question[:200], req_id, text=msg,
                       attachments=attachments, assignment_id=job["id"])
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
@@ -2527,7 +2527,7 @@ class _Batch:
         who_name = who_row["display_name"] if who_row else self.actor.principal_id
         self._enqueue_owner_notice(
             task["id"],
-            f"🔐 待审批（批准/拒绝后自动唤醒 {who_name}）\n任务：{task['title']}\n申请：{summary}{ops_text}",
+            f"[待审批] 批准/拒绝后自动唤醒 {who_name}\n任务：{task['title']}\n申请：{summary}{ops_text}",
             dedupe_key=f"approval:{approval_id}", kind="approval_request",
             extra={"approval_id": approval_id, "assignment_id": job["id"]})
         self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?", (next_action, self.ws, task["id"]))
