@@ -377,9 +377,14 @@ def server(agent):
 
     @mcp.tool()
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
+                           boss_summary: str = "", verify_hint: str = "",
                            deliverable_id: str = "", submit_id: str = "", attachments: list | None = None,
                            kind: str = "", executor_model: str = "") -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
+        boss_summary (STRONGLY RECOMMENDED): <=50-char plain-Chinese owner summary of what changed and works
+        (NO code identifiers, function names, file paths, git hashes, or internal jargon; e.g. '给溪月接上了生图功能，支持文生图和按底图画自拍。').
+        verify_hint (STRONGLY RECOMMENDED): <=50-char concrete action telling the owner how to verify in 10 seconds
+        (e.g. '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。').
         kind: code | deploy | device | general (omit when revising an existing deliverable_id to preserve its original kind;
         new deliverables default to general on the server; code/deploy auto-triggers independent reviewer verification).
         executor_model: the model that produced this work (e.g. 'claude-opus-5-5-high', 'gemini-4-carbon-medium'),
@@ -403,6 +408,10 @@ def server(agent):
             "artifact_ref": artifact_ref,
             "summary": summary,
         }
+        if boss_summary.strip():
+            payload["boss_summary"] = boss_summary.strip()[:160]
+        if verify_hint.strip():
+            payload["verify_hint"] = verify_hint.strip()[:160]
         if clean_kind:
             payload["kind"] = clean_kind
         if executor_model.strip():

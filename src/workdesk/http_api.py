@@ -1372,6 +1372,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "submit_deliverable":
                             op = {"op": "executor_submit_deliverable", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
+                                                          "boss_summary", "verify_hint",
                                                           "deliverable_id", "kind", "executor_model") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))

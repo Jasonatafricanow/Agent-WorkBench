@@ -478,6 +478,7 @@ class SqliteTaskService:
                     """SELECT d.id,d.task_id,t.title AS task_title,t.goal AS task_goal,t.done_summary AS task_done_summary,
                               d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
                               d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
+                              d.boss_summary,d.verify_hint,
                               t.step_kind
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
@@ -2768,6 +2769,8 @@ class _Batch:
         title = _strip_version_suffix(_text(op.get("title"), "title", required=True))[:200]
         artifact_ref = _text(op.get("artifact_ref"), "artifact_ref", required=True)[:400]
         summary = _text(op.get("summary"), "summary")
+        boss_summary = _text(op.get("boss_summary"), "boss_summary")[:160]
+        verify_hint = _text(op.get("verify_hint"), "verify_hint")[:160]
         kind = str(op.get("kind") or "general").strip().lower()
         if kind not in DELIVERABLE_KINDS:
             raise InvalidOperation(f"kind must be one of {', '.join(DELIVERABLE_KINDS)}", field="kind")
@@ -2787,23 +2790,29 @@ class _Batch:
                 kind = existing["kind"] or "general"
             if executor_model is None and "executor_model" not in op:
                 executor_model = existing["executor_model"]
+            if not boss_summary and "boss_summary" not in op:
+                boss_summary = existing["boss_summary"] or ""
+            if not verify_hint and "verify_hint" not in op:
+                verify_hint = existing["verify_hint"] or ""
             self.c.execute(
                 """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
-                     kind=?, executor_model=?, review_status='none', review_executor_id=NULL,
+                     kind=?, executor_model=?, boss_summary=?, verify_hint=?,
+                     review_status='none', review_executor_id=NULL,
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
-                (title, artifact_ref, revision, kind, executor_model, job["id"], self.now, self.now, self.ws, did))
+                (title, artifact_ref, revision, kind, executor_model, boss_summary, verify_hint,
+                 job["id"], self.now, self.now, self.ws, did))
             self._supersede_deliverable_reviews(deliverable_id=did, reset_status=False)
         else:
             did = self.s._new_id("dlv")
             revision = 1
             self.c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
-                     kind,executor_model,review_status,review_executor_id,
+                     kind,executor_model,boss_summary,verify_hint,review_status,review_executor_id,
                      submit_receipt_ref,submitted_at,created_at,updated_at)
-                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,'none',NULL,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,'none',NULL,?,?,?,?)""",
                 (did, self.ws, task["id"], title, artifact_ref, kind, executor_model,
-                 job["id"], self.now, self.now, self.now))
+                 boss_summary, verify_hint, job["id"], self.now, self.now, self.now))
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
                     "revision": revision, "status": "SUBMITTED", "kind": kind}
