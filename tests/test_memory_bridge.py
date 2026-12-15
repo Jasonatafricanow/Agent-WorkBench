@@ -459,6 +459,50 @@ class MemoryBridgeTests(unittest.TestCase):
             self.assertEqual(b_leg._token, "legacy-tok-8880")
             self.assertEqual(b_leg._timeout, 8.0)
 
+    def test_truespan_search_sorts_by_z_score_and_enforces_limit(self):
+        """TrueSpan v4.1 search ranks summaries by z_score desc and caps summaries/spans/items to limit."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8882",
+            mrmem_token="tok",
+            api_mode="truespan_v41",
+        )
+
+        def fake_post(path, payload, **kwargs):
+            return 200, {
+                "engine_mode": "truespan_v41",
+                "mode": "v4.1_interactive",
+                "summaries": [
+                    {"global_id": "N1", "z_score": 2.5, "text": "低分块", "spans": ["M1.1"]},
+                    {"global_id": "N2", "z_score": 6.7, "text": "最高分块", "spans": ["M2.1", "M2.2"]},
+                    {"global_id": "N3", "z_score": 4.9, "text": "次高分块", "spans": ["M3.1"]},
+                    {"global_id": "N4", "z_score": 3.1, "text": "第四块", "spans": ["M4.1"]},
+                ],
+                "spans": [
+                    {"span_id": "M1.1", "full_text": "低分原文"},
+                    {"span_id": "M2.1", "full_text": "最高分原文A"},
+                    {"span_id": "M2.2", "full_text": "最高分原文B" + ("x" * 700)},
+                    {"span_id": "M3.1", "full_text": "次高分原文"},
+                    {"span_id": "M4.1", "full_text": "第四原文"},
+                ],
+                "conflict_pairs": [],
+                "data": [{"id": f"span:M{i}.1", "text": "dup"} for i in range(1, 50)],
+            }
+
+        bridge._post = fake_post
+        actor = ActorContext("work", "agy", "editor", "test")
+        sr = bridge.search(actor, query="测试排序与截断", limit=2)
+
+        self.assertEqual([s["global_id"] for s in sr["summaries"]], ["N2", "N3"])
+        self.assertEqual([it["id"] for it in sr["items"]], ["sb:N2", "sb:N3"])
+        self.assertEqual([sp["span_id"] for sp in sr["spans"]], ["M2.1", "M2.2", "M3.1"])
+        self.assertLessEqual(len(sr["spans"][1]["full_text"]), 585)
+        self.assertEqual(sr["total_matched_summaries"], 4)
+        self.assertEqual(sr["total_matched_spans"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
