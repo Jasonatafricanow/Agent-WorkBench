@@ -29,7 +29,7 @@ def server(agent):
         mcp = MCPServer("workbench-dev", instructions=(
             "This WorkBench identity belongs to " + AGENTS.get(agent, agent) + ". "
             "Use my_assignments to check tasks assigned, handed off, or resumed for you (including latest_checkpoint and resume_context from human approvals/answers/rework), "
-            "and accept_assignment to bind your session. Report like a team member handing in work, not a running log: call "
+            "and accept_assignment to bind your session. In interactive sessions, if a READY task previously assigned to you (or pool:dev, or an offline/failed executor) is no longer in my_assignments because its previous run failed (unknown), call resume_my_task(task_id, reason) to atomically claim a fresh leased assignment and receive its full context without needing audit_read. Report like a team member handing in work, not a running log: call "
             "report_progress once per hand-in — when you finish an assigned task (final=True), or right before you hand it over or pause it "
             "(ask_human, request_approval, handoff_task, delegate_task). Before handing in, distill the whole run into a clear, readable summary "
             "in the user's language (never dump raw logs or unbroken walls of text): "
@@ -185,6 +185,49 @@ def server(agent):
             return http_call(config, agent, "submit_triage", payload)
 
         return mcp
+
+    is_headless = bool(
+        os.environ.get("WORKBENCH_HEADLESS")
+        or os.environ.get("WORKBENCH_ASSIGNMENT_ID")
+    )
+
+    if not is_headless:
+        @mcp.tool()
+        def resume_my_task(task_id: str, reason: str = "", session_id: str = "",
+                           lease_seconds: int = 7200, resume_id: str = "") -> dict:
+            """Interactive-only scoped takeover for a READY task with no active pending/leased wake event
+            (e.g. after a headless run failed with status='unknown'). Atomically leases a fresh assignment directly
+            without passing through 'pending' (so headless wake_runner never races you) and returns the task's
+            details, latest_checkpoint, and resume_context without requiring audit_read.
+
+            Guardrails:
+            - Disabled in headless wake_runner runs.
+            - Allowed for tasks owned by this executor or pool:dev; cross-device takeover of another named executor
+              is allowed ONLY when that executor is offline or its last run failed (unknown), requires a clear reason,
+              and notifies the owner.
+            - After ADR-0007 loop_halted, allowed at most ONCE with a clear reason (notifies the owner; never resets
+              loop circuit-breaker counters)."""
+            clean_tid = (task_id or "").strip()
+            if not clean_tid:
+                raise ValueError("task_id is required")
+            session = native_session(session_id)
+            config = settings()
+            key = (resume_id or "").strip() or digest(
+                "resume-task", agent, clean_tid, reason.strip(), session or datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+            )[:32]
+            payload = {
+                "idempotency_key": "rsm-" + key,
+                "task_id": clean_tid,
+                "reason": (reason or "").strip(),
+                "lease_seconds": int(lease_seconds),
+            }
+            res = http_call(config, agent, "resume_task", payload)
+            aid = res.get("assignment_id")
+            if session and aid:
+                with database(state_dir() / "outbox.sqlite") as db:
+                    db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, aid))
+            res["session_bound"] = bool(session and aid)
+            return res
 
     @mcp.tool()
     def list_agents() -> list[dict]:

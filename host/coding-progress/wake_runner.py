@@ -1526,6 +1526,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
         prompt = build_prompt(agent, job, config)
         cmd, cwd, _ = build_command(agent, exe, prompt, config, job, agent_cfg, timeout_override=soft_s)
         env = os.environ.copy()
+        env["WORKBENCH_HEADLESS"] = "1"
         env["WORKBENCH_ASSIGNMENT_ID"] = assignment_id
         env["WORKBENCH_TASK_ID"] = job["task_id"]
         env.setdefault("MCP_TIMEOUT", "60000")

@@ -857,6 +857,31 @@ class WakeRunnerTests(unittest.TestCase):
                 self.assertIn("laptop-claude", prompt)
                 self.assertIn("git log", prompt)
 
+    def test_resume_my_task_mcp_hidden_in_headless_and_reviewer(self):
+        import bridge
+        self.assertIn("resume_task", bridge.ALLOWED_ACTIONS)
+        self.assertIn('"resume_task"', bridge.REMOTE_EXECUTOR)
+        try:
+            import agent_mcp
+        except ImportError:
+            self.skipTest("mcp SDK not installed in this environment")
+        cfg = {"principals": {"agy": "dev-agy", "reviewer": "reviewer"}, "assignments": {"agy": "w0"}}
+        def _tool_names(mcp_obj):
+            if hasattr(mcp_obj, "_tool_manager") and hasattr(mcp_obj._tool_manager, "_tools"):
+                return set(mcp_obj._tool_manager._tools.keys())
+            if hasattr(mcp_obj, "list_tools"):
+                import asyncio
+                return {t.name for t in asyncio.run(mcp_obj.list_tools())}
+            raise AssertionError("unable to introspect MCP tools")
+        with mock.patch.object(agent_mcp, "settings", return_value=cfg):
+            with mock.patch.dict(agent_mcp.os.environ, {}, clear=True):
+                self.assertIn("resume_my_task", _tool_names(agent_mcp.server("agy")))
+                self.assertNotIn("resume_my_task", _tool_names(agent_mcp.server("reviewer")))
+            with mock.patch.dict(agent_mcp.os.environ, {"WORKBENCH_HEADLESS": "1"}, clear=True):
+                self.assertNotIn("resume_my_task", _tool_names(agent_mcp.server("agy")))
+            with mock.patch.dict(agent_mcp.os.environ, {"WORKBENCH_ASSIGNMENT_ID": "wake-1"}, clear=True):
+                self.assertNotIn("resume_my_task", _tool_names(agent_mcp.server("agy")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1499,6 +1499,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/submit_deliverable", "/v1/executor/submit_review", "/v1/executor/submit_triage",
                 "/v1/executor/memory_search", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
+                "/v1/executor/resume_task",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
@@ -1604,6 +1605,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             op = {"op": "executor_submit_triage", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "summary", "recommendations",
                                                           "reviewer_model") if k in body}}
+                        elif action == "resume_task":
+                            op = {"op": "executor_resume", "evidence_type": "verified_tool",
+                                  **{k: body[k] for k in ("task_id", "reason", "lease_seconds") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
                     return self._send(200, {"ok": True, "result": result})

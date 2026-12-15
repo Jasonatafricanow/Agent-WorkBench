@@ -755,11 +755,11 @@ def _active_run_counts(conn, workspace: str) -> dict[str, int]:
 
 
 def _previous_task_executor(conn, workspace_id: str, task_id: str) -> str | None:
-    """Return the last concrete (non-pool) executor that accepted or checkpointed `task_id`."""
+    """Return the last concrete (non-pool) executor that accepted, resumed, or checkpointed `task_id`."""
     row = conn.execute(
         """SELECT json_extract(after_json, '$.executor_id') AS eid
            FROM task_events
-           WHERE workspace_id=? AND task_id=? AND kind='executor_accepted'
+           WHERE workspace_id=? AND task_id=? AND kind IN ('executor_accepted', 'executor_resumed')
              AND COALESCE(json_extract(after_json, '$.review'), 0)=0
            ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
         (workspace_id, task_id),
@@ -1058,6 +1058,96 @@ def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: 
     return False
 
 
+def build_dev_resume_payload(conn, workspace_id: str, task_id: str) -> tuple[dict | None, dict | None]:
+    """Return (latest_checkpoint, resume_context) for a single authorized development task."""
+    chk = conn.execute(
+        """SELECT id, author_id, verified_at, repo_ref, completed_steps_json, unverified_json,
+                  next_action, blockers_json, created_at
+           FROM work_checkpoints WHERE workspace_id=? AND task_id=?
+           ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if chk:
+        latest_checkpoint = {
+            "id": chk["id"],
+            "author_id": chk["author_id"],
+            "verified_at": chk["verified_at"],
+            "repo_ref": chk["repo_ref"],
+            "completed_steps": json.loads(chk["completed_steps_json"] or "[]"),
+            "unverified": json.loads(chk["unverified_json"] or "[]"),
+            "next_action": chk["next_action"],
+            "blockers": json.loads(chk["blockers_json"] or "[]"),
+            "created_at": chk["created_at"],
+        }
+    else:
+        latest_checkpoint = None
+
+    resume_ctx: dict = {}
+    apr = conn.execute(
+        """SELECT id, request_summary, status, decided_at
+           FROM approval_requests WHERE workspace_id=? AND task_id=? AND status IN ('approved','denied','expired')
+           ORDER BY decided_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if apr:
+        resume_ctx["latest_approval"] = dict(apr)
+    hum = conn.execute(
+        """SELECT id, title, request_kind, status, response_json, responded_at, assignee_principal_id
+           FROM human_action_requests WHERE workspace_id=? AND task_id=? AND status IN ('completed','declined')
+           ORDER BY responded_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if hum:
+        resp_obj = {}
+        try:
+            resp_obj = json.loads(hum["response_json"] or "{}")
+        except ValueError:
+            pass
+        resume_ctx["latest_human_response"] = {
+            "id": hum["id"],
+            "title": hum["title"],
+            "request_kind": hum["request_kind"],
+            "status": hum["status"],
+            "response": resp_obj,
+            "responded_at": hum["responded_at"],
+            "responder_id": hum["assignee_principal_id"],
+        }
+    dlvs = [dict(d) for d in conn.execute(
+        """SELECT id, title, artifact_ref, status, revision, updated_at
+           FROM deliverables WHERE workspace_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 10""",
+        (workspace_id, task_id),
+    )]
+    if dlvs:
+        resume_ctx["deliverables"] = dlvs
+    rework_ev = conn.execute(
+        """SELECT kind, actor_id, reason, occurred_at FROM task_events
+           WHERE workspace_id=? AND task_id=?
+             AND kind IN ('deliverable_rejected','deliverable_review_required','rework_requested')
+             AND COALESCE(json_extract(before_json, '$.status'), '') != 'DRAFT'
+           ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
+        (workspace_id, task_id),
+    ).fetchone()
+    if rework_ev:
+        resume_ctx["latest_rework"] = dict(rework_ev)
+    delegated = []
+    for d in conn.execute(
+            """SELECT d.related_task_id, d.status AS dep_status, d.holder_name, c.title, c.state, c.done_summary
+               FROM dependencies d JOIN tasks c ON c.workspace_id=d.workspace_id AND c.id=d.related_task_id
+               WHERE d.workspace_id=? AND d.task_id=? AND d.kind='prerequisite_task'
+               ORDER BY d.created_at DESC LIMIT 5""", (workspace_id, task_id)):
+        child = {"task_id": d["related_task_id"], "title": d["title"], "state": d["state"],
+                 "executor": d["holder_name"], "waiting": d["dep_status"] == "open",
+                 "result": (d["done_summary"] or "").strip()[-1500:]}
+        child["deliverables"] = [dict(x) for x in conn.execute(
+            """SELECT id, title, artifact_ref, status, revision FROM deliverables
+               WHERE workspace_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 5""",
+            (workspace_id, d["related_task_id"]))]
+        delegated.append(child)
+    if delegated:
+        resume_ctx["delegated_results"] = delegated
+    return latest_checkpoint, (resume_ctx or None)
+
+
 def inbox(database, actor, *, now: str | None = None):
     ref = now or utc_now()
     with read_snapshot(database) as conn:
@@ -1110,87 +1200,9 @@ def inbox(database, actor, *, now: str | None = None):
             if is_fallback and assigned_exec:
                 item["fallback_from"] = assigned_exec
             tid = item["task_id"]
-            chk = conn.execute(
-                """SELECT id, author_id, verified_at, repo_ref, completed_steps_json, unverified_json,
-                          next_action, blockers_json, created_at
-                   FROM work_checkpoints WHERE workspace_id=? AND task_id=?
-                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
-                (actor.workspace_id, tid)).fetchone()
-            if chk:
-                item["latest_checkpoint"] = {
-                    "id": chk["id"],
-                    "author_id": chk["author_id"],
-                    "verified_at": chk["verified_at"],
-                    "repo_ref": chk["repo_ref"],
-                    "completed_steps": json.loads(chk["completed_steps_json"] or "[]"),
-                    "unverified": json.loads(chk["unverified_json"] or "[]"),
-                    "next_action": chk["next_action"],
-                    "blockers": json.loads(chk["blockers_json"] or "[]"),
-                    "created_at": chk["created_at"],
-                }
-            else:
-                item["latest_checkpoint"] = None
-
-            resume_ctx: dict = {}
-            apr = conn.execute(
-                """SELECT id, request_summary, status, decided_at
-                   FROM approval_requests WHERE workspace_id=? AND task_id=? AND status IN ('approved','denied','expired')
-                   ORDER BY decided_at DESC, rowid DESC LIMIT 1""",
-                (actor.workspace_id, tid)).fetchone()
-            if apr:
-                resume_ctx["latest_approval"] = dict(apr)
-            hum = conn.execute(
-                """SELECT id, title, request_kind, status, response_json, responded_at, assignee_principal_id
-                   FROM human_action_requests WHERE workspace_id=? AND task_id=? AND status IN ('completed','declined')
-                   ORDER BY responded_at DESC, rowid DESC LIMIT 1""",
-                (actor.workspace_id, tid)).fetchone()
-            if hum:
-                resp_obj = {}
-                try:
-                    resp_obj = json.loads(hum["response_json"] or "{}")
-                except ValueError:
-                    pass
-                resume_ctx["latest_human_response"] = {
-                    "id": hum["id"],
-                    "title": hum["title"],
-                    "request_kind": hum["request_kind"],
-                    "status": hum["status"],
-                    "response": resp_obj,
-                    "responded_at": hum["responded_at"],
-                    "responder_id": hum["assignee_principal_id"],
-                }
-            dlvs = [dict(d) for d in conn.execute(
-                """SELECT id, title, artifact_ref, status, revision, updated_at
-                   FROM deliverables WHERE workspace_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 10""",
-                (actor.workspace_id, tid))]
-            if dlvs:
-                resume_ctx["deliverables"] = dlvs
-            rework_ev = conn.execute(
-                """SELECT kind, actor_id, reason, occurred_at FROM task_events
-                   WHERE workspace_id=? AND task_id=?
-                     AND kind IN ('deliverable_rejected','deliverable_review_required','rework_requested')
-                     AND COALESCE(json_extract(before_json, '$.status'), '') != 'DRAFT'
-                   ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
-                (actor.workspace_id, tid)).fetchone()
-            if rework_ev:
-                resume_ctx["latest_rework"] = dict(rework_ev)
-            delegated = []
-            for d in conn.execute(
-                    """SELECT d.related_task_id, d.status AS dep_status, d.holder_name, c.title, c.state, c.done_summary
-                       FROM dependencies d JOIN tasks c ON c.workspace_id=d.workspace_id AND c.id=d.related_task_id
-                       WHERE d.workspace_id=? AND d.task_id=? AND d.kind='prerequisite_task'
-                       ORDER BY d.created_at DESC LIMIT 5""", (actor.workspace_id, tid)):
-                child = {"task_id": d["related_task_id"], "title": d["title"], "state": d["state"],
-                         "executor": d["holder_name"], "waiting": d["dep_status"] == "open",
-                         "result": (d["done_summary"] or "").strip()[-1500:]}
-                child["deliverables"] = [dict(x) for x in conn.execute(
-                    """SELECT id, title, artifact_ref, status, revision FROM deliverables
-                       WHERE workspace_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 5""",
-                    (actor.workspace_id, d["related_task_id"]))]
-                delegated.append(child)
-            if delegated:
-                resume_ctx["delegated_results"] = delegated
-            item["resume_context"] = resume_ctx or None
+            item["latest_checkpoint"], item["resume_context"] = build_dev_resume_payload(
+                conn, actor.workspace_id, tid
+            )
             out.append(item)
 
         # Independent deliverable review assignments (direct, pool:review, or online standby fallback).

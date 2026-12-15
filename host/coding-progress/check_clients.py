@@ -12,6 +12,7 @@ EXPECTED_TOOLS = {
     "my_assignments",
     "list_agents",
     "accept_assignment",
+    "resume_my_task",
     "report_progress",
     "save_checkpoint",
     "handoff_task",
