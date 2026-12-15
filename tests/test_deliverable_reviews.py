@@ -113,13 +113,15 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(rev["counts"], {"pass": 2, "warn": 1, "fail": 0, "unknown": 0})
         self.assertEqual(self.call("reviewer", "inbox")["assignments"], [])
 
-        # Owner web console shows the structured confirmation summary card (XSS-escaped).
+        # Owner web homepage shows concise boss brief; full technical review details live on task page.
         home_html = self.fixture.get("/", self.fixture.owner_auth)
         self.assertIn("Agent 有条件通过", home_html)
-        self.assertIn("gemini-4-carbon-medium", home_html)
-        self.assertIn("通过 2 / 警示 1 / 失败 0 / 待核 0", home_html)
         self.assertIn("文案可微调", home_html)
         self.assertNotIn("<script>alert(1)</script>", home_html)
+        task_html = self.fixture.get(f"/task/{job['task_id']}", self.fixture.owner_auth)
+        self.assertIn("gemini-4-carbon-medium", task_html)
+        self.assertIn("通过 2 / 警示 1 / 失败 0 / 待核 0", task_html)
+        self.assertNotIn("<script>alert(1)</script>", task_html)
 
         # DONE gate still requires owner acceptance even after reviewer passed/conditional.
         ver, = self.q("SELECT version FROM tasks WHERE id=?", job["task_id"])[0]
@@ -247,8 +249,8 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(self.q("SELECT state, done_summary FROM tasks WHERE id=?", job["task_id"]),
                          [("DOING", before_summary)])
         self.assertEqual(self.q("SELECT review_status FROM deliverables WHERE id=?", did), [("none",)])
-        home_html = self.fixture.get("/", self.fixture.owner_auth)
-        self.assertIn("请 Agent 审核", home_html)
+        task_html = self.fixture.get(f"/task/{job['task_id']}", self.fixture.owner_auth)
+        self.assertIn("请 Agent 审核", task_html)
         # Reconciling the unknown review wake with 'rewake' re-dispatches review (NOT rework_task to agent).
         st_rw, loc_rw = self.fixture.post_form(self.fixture.form(
             action="reconcile_wake", nonce="rw1", event_id=rj["assignment_id"], status="rewake", reason="重审"))
@@ -540,6 +542,6 @@ class DeliverableReviewFlowTests(Base):
 
         int_html = self.fixture.get(f"/task/{tid_int}", self.fixture.owner_auth)
         fin_html = self.fixture.get(f"/task/{tid_fin}", self.fixture.owner_auth)
-        self.assertIn("⚙️ 内部子步骤", int_html)
-        self.assertIn("📦 最终交付任务", fin_html)
+        self.assertIn("内部子步骤", int_html)
+        self.assertIn("最终交付任务", fin_html)
         self.assertIn("内部子步骤（合规通过后自动解锁下游）", int_html)
