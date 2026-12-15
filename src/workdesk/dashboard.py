@@ -152,10 +152,15 @@ a.wd-stat{display:block;color:inherit;text-decoration:none;cursor:pointer;transi
 a.wd-stat:hover{border-color:var(--pb-accent);background:var(--pb-hover)}
 .dlv-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 details.dlv-more{display:inline-block;margin:0}
+details.dlv-more[open]{display:block;width:100%}
 details.dlv-more>summary{cursor:pointer;font-size:12px;color:var(--muted);padding:4px 6px;border:1px solid var(--line);border-radius:var(--pb-r);list-style:none}
 details.dlv-more>summary::-webkit-details-marker{display:none}
 details.dlv-more[open]>summary{color:var(--ink);border-color:var(--pb-accent)}
-.dlv-more-body{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;padding:6px 8px;background:var(--pb-surface-alt);border:1px solid var(--line);border-radius:var(--pb-r)}
+.dlv-more-body{display:flex;flex-direction:column;gap:8px;width:100%;margin-top:6px;padding:8px 10px;background:var(--pb-surface-alt);border:1px solid var(--line);border-radius:var(--pb-r);box-sizing:border-box}
+.dlv-more-body .inline-act{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:var(--pb-r);margin:0}
+.brief-field{display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:8px;align-items:center;font-size:12.5px}
+.brief-field span{color:var(--pb-muted);font-weight:600;white-space:nowrap}
+.brief-field input{width:100%;box-sizing:border-box}
 .muted-btn{font-size:12px;color:var(--muted)}
 a.detail-link{display:inline-flex;align-items:center;font-size:12.5px;padding:4px 10px;border:1px solid var(--line);border-radius:var(--pb-r);color:var(--muted);text-decoration:none;white-space:nowrap}
 a.detail-link:hover{color:var(--pb-accent);border-color:var(--pb-accent)}
@@ -168,6 +173,7 @@ a.detail-link:hover{color:var(--pb-accent);border-color:var(--pb-accent)}
 .boss-brief .bb-ok .bb-k{color:var(--pb-ok)}
 .bulk-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px;padding:8px 11px;background:var(--pb-surface-alt);border:1px solid var(--pb-line);border-radius:var(--pb-r);font-size:12.5px}
 .bulk-bar label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--pb-ink)}
+.bulk-bar button.primary,.triage-card button.primary{background:var(--accent);color:var(--pb-accent-ink);border-color:var(--accent);font-weight:600;cursor:pointer}
 .triage-card{margin:0 0 12px;padding:10px 12px;background:var(--pb-panel);border:1px solid var(--pb-accent);border-left:3px solid var(--pb-accent);border-radius:var(--pb-r);font-size:13px}
 .triage-card .tr-item{display:flex;align-items:flex-start;gap:7px;padding:5px 0;border-top:1px solid var(--pb-line)}
 .triage-card .tr-item:first-of-type{border-top:0;margin-top:6px}
@@ -384,6 +390,8 @@ KIND_LABELS = {
     "deliverable_review_escalated": "审核超限升级",
     "auto_continue_scheduled": "自动续棒", "loop_halted": "自 Loop 熔断", "loop_fallback_switched": "切换备选执行器",
     "step_verified": "子步骤合规通过", "dependency_auto_unlocked": "依赖自动解锁",
+    "deliverable_brief_updated": "更新简报", "deliverable_superseded": "已覆盖归档",
+    "executor_unavailable_fallback": "自动切流", "executor_run_failed": "执行异常",
 }
 
 STEP_KIND_BADGES = {
@@ -466,14 +474,14 @@ def _render_boss_deliverable_brief(d: dict, display_title: str) -> str:
         live_url = _extract_live_url(d.get("artifact_ref") or "")
         url_part = f" · <a href='{escape(live_url)}' target=_blank rel=noopener>打开线上链接</a>" if live_url else ""
         if st == "in_review":
-            msg, cls = "自动审核核验中，审核完成后自动生成简报。", "bb-res"
+            msg, cls = "自动审核核验中，审核完成后自动生成简报", "bb-res"
         elif st == "passed":
-            msg, cls = f"自动审核已通过{rw_txt}，可直接确认收货并结案，或点看详情核对。", "bb-ok"
+            msg, cls = f"自动审核已通过{rw_txt}，可直接确认收货并结案，或点看详情核对", "bb-ok"
         elif st == "failed":
-            msg, cls = "自动审核未通过，建议打回返工或点看详情查看具体问题。", "bb-warn"
+            msg, cls = "自动审核未通过，建议打回返工或点看详情查看具体问题", "bb-warn"
         else:
-            msg, cls = "暂未生成简报，可点下方“看详情”查看完整交付记录或编辑简报。", "bb-res"
-        rows.append(f"<div class='bb-line {cls}'><span class=bb-k>简报状态</span><span class=bb-v>{escape(msg)}{url_part}</span></div>")
+            msg, cls = "暂未生成简报，可点下方“看详情”查看完整交付记录或编辑简报", "bb-res"
+        rows.append(f"<div class='bb-line {cls}'><span class=bb-k>简报状态</span><span class=bb-v>{escape(msg)}{url_part}。</span></div>")
     return f"<div class=boss-brief>{''.join(rows)}</div>"
 
 
@@ -492,10 +500,10 @@ def _brief_edit_form(owner_csrf: str, d: dict, back: str) -> str:
         f"<input type=hidden name=back value='{e(back)}'>"
         f"<input type=hidden name=action value=update_deliverable_brief>"
         f"<input type=hidden name=deliverable_id value='{e(d['id'])}'>"
-        f"<input name=boss_why value='{e(brief['why'])}' placeholder='为什么做（一句话背景）' maxlength=160>"
-        f"<input name=boss_what value='{e(brief['what'])}' placeholder='做了什么（一句话实际改动）' maxlength=240>"
-        f"<input name=boss_blocker value='{e(brief['blocker'])}' placeholder='卡在什么点（没卡留空，留空首页自动隐藏）' maxlength=200>"
-        f"<input name=boss_verify value='{e(brief['verify'])}' placeholder='完成了什么 · 怎么验收（10秒亲自实测动作）' maxlength=240>"
+        f"<label class=brief-field><span>为什么做</span><input name=boss_why value='{e(brief['why'])}' placeholder='一句话背景' maxlength=160></label>"
+        f"<label class=brief-field><span>做了什么</span><input name=boss_what value='{e(brief['what'])}' placeholder='一句话实际改动' maxlength=240></label>"
+        f"<label class=brief-field><span>卡在什么点</span><input name=boss_blocker value='{e(brief['blocker'])}' placeholder='没卡留空，留空首页自动隐藏' maxlength=200></label>"
+        f"<label class=brief-field><span>完成与验收</span><input name=boss_verify value='{e(brief['verify'])}' placeholder='10秒亲自实测动作' maxlength=240></label>"
         "<div><button type=submit>保存简报</button></div></form></details>"
     )
 
@@ -1671,7 +1679,14 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         tgt_titles = {cid: title for cid, title, _ in merge_candidates}
         if ov.get("deliverables_pending"):
             triage_btn = (
-                "<span class='wd-chip do'>AI 体检 Agent 排查中，稍候刷新</span>"
+                ("<span class='wd-chip do'>AI 体检 Agent 排查中，稍候刷新</span>"
+                 f"<form method=post action='{e(url_for('/owner/ops'))}' class=inline-act>"
+                 f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"
+                 f"<input type=hidden name=nonce value='{_uuid.uuid4().hex[:12]}'>"
+                 f"<input type=hidden name=back value='{e(back)}'>"
+                 "<input type=hidden name=action value=dismiss_triage>"
+                 f"<input type=hidden name=report_id value='{e(tr['id'])}'>"
+                 "<button type=submit>取消体检</button></form>")
                 if (tr and tr.get("status") == "pending") else
                 (f"<form method=post action='{e(url_for('/owner/ops'))}' class=inline-act>"
                  f"<input type=hidden name=csrf value='{e(owner_csrf)}'>"

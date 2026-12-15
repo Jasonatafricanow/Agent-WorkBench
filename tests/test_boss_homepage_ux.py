@@ -630,6 +630,17 @@ class BossHomepageUxTest(unittest.TestCase):
         self.assertIn("一键执行已选清理", html_ready)
         self.assertIn("已被 v1.6.9 覆盖", html_ready)
 
+        # Guard: unchecking ALL boxes must refuse to execute and leave every deliverable untouched!
+        from workdesk.errors import InvalidOperation
+        with self.assertRaises(InvalidOperation):
+            app.owner_form({
+                "action": "apply_triage_batch",
+                "nonce": "app0",
+                "report_id": rep_id,
+                "__multi__": {},
+            })
+        self.assertEqual(len(self.svc.overview(actor=self.actor, limit=50)["deliverables_pending"]), 3)
+
         msg_apply = app.owner_form({
             "action": "apply_triage_batch",
             "nonce": "app1",

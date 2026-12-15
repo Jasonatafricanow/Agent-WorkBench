@@ -659,6 +659,9 @@ class WorkbenchApp:
             if not raw_sel:
                 single = (form.get("triage_item") or "").strip()
                 raw_sel = [single] if single else []
+            sel_set = {x.strip() for x in raw_sel if x and x.strip()}
+            if not sel_set:
+                raise InvalidOperation("请先勾选至少一条体检建议（若都不执行请点“忽略本次体检报告”）", field="triage_item")
             with closing(connect(self.db)) as conn:
                 rep = conn.execute(
                     "SELECT recommendations_json FROM deliverable_triage_reports WHERE workspace_id=? AND id=?",
@@ -667,11 +670,10 @@ class WorkbenchApp:
             if rep is None:
                 raise NotFound("体检报告不存在")
             recs = json.loads(rep["recommendations_json"] or "[]")
-            sel_set = set(raw_sel)
             applied_n = 0
             for idx, rec in enumerate(recs, 1):
                 did = rec.get("deliverable_id") or ""
-                if sel_set and did not in sel_set:
+                if did not in sel_set:
                     continue
                 act = rec.get("action") or "keep"
                 if act == "keep":
