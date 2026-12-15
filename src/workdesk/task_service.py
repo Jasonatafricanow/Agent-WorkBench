@@ -1968,11 +1968,14 @@ class _Batch:
                     stop_reason = m_reason.group(1).strip()[:160] if m_reason else None
                 raw_err = op.get("error_summary")
                 if isinstance(raw_err, str) and raw_err.strip():
-                    error_summary = raw_err.strip().replace("\n", " ")[:260]
+                    error_summary = raw_err.strip().replace("\n", " ")
                 else:
                     m_sum = re.search(r"输出摘要：([^\n]+)", text)
-                    error_summary = (m_sum.group(1).strip() if m_sum else text.strip().replace("\n", " "))[:260]
+                    error_summary = (m_sum.group(1).strip() if m_sum else text.strip().replace("\n", " "))
+                # Strip markdown file:// links so Telegram notices never display half-truncated local paths.
+                error_summary = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"\1", error_summary)[:260]
 
+                is_manual_wrap_up = bool(stop_reason and stop_reason.startswith("coordinator_wrap_up:"))
                 event_id = self.event(
                     job["task_id"],
                     "executor_run_failed",
@@ -1989,11 +1992,12 @@ class _Batch:
                     },
                 )
                 is_abnormal_error = (exit_code is not None and exit_code != 0) or bool(stop_reason)
-                header = (
-                    "🚨 Agent 自动执行异常退出（未结单需核对）"
-                    if is_abnormal_error
-                    else "⚠️ Agent 自动执行未结单需核对"
-                )
+                if is_manual_wrap_up:
+                    header = "[已按指令收尾] 任务已保存断点并暂停"
+                elif is_abnormal_error:
+                    header = "[执行异常] Agent 自动执行异常退出（未结单需核对）"
+                else:
+                    header = "[未结单] Agent 自动执行未结单需核对"
                 alert_lines = [
                     header,
                     f"任务：{task_title}（{job['task_id']}）",
@@ -2002,8 +2006,8 @@ class _Batch:
                 if exit_code is not None or stop_reason:
                     code_part = str(exit_code) if exit_code is not None else "unknown"
                     reason_part = f" · {stop_reason}" if stop_reason else ""
-                    alert_lines.append(f"退出码：{code_part}{reason_part}")
-                alert_lines.append(f"报错摘要：{error_summary}")
+                    alert_lines.append(f"原因：{code_part}{reason_part}" if is_manual_wrap_up else f"退出码：{code_part}{reason_part}")
+                alert_lines.append(f"收尾说明：{error_summary}" if is_manual_wrap_up else f"报错摘要：{error_summary}")
                 self._enqueue_owner_notice(
                     job["task_id"],
                     "\n".join(alert_lines),
