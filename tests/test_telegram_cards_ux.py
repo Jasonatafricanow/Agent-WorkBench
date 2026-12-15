@@ -72,10 +72,12 @@ class TelegramCardsUxTest(Base):
         self.assertEqual(m_gen["inline_keyboard"][0][1]["callback_data"], "wb:t:task-6")
 
         self.assertIsNone(build_telegram_reply_markup({"kind": "mr_proactive", "task_id": "task-7"}))
-        # Owner decision: zero emoji in Telegram button labels
+        # Owner decision: zero emoji in Telegram button labels, and every WorkBench card includes a fold button
         import re
         emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
         for m in (m_pass, m_cond, m_esc, m_hum, m_apr, m_gen):
+            all_cbs = [btn["callback_data"] for row in m["inline_keyboard"] for btn in row]
+            self.assertIn("wb:fold", all_cbs, f"missing wb:fold button in {m!r}")
             for row in m["inline_keyboard"]:
                 for btn in row:
                     self.assertIsNone(emoji_re.search(btn["text"]), f"unexpected emoji in {btn['text']!r}")

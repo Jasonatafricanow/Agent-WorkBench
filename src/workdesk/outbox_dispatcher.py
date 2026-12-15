@@ -108,6 +108,7 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
         or verdict in ("passed", "conditional")
         or escalated
     )
+    fold_btn = {"text": "折叠", "callback_data": "wb:fold"}
     if did and len(did) <= 55 and owner_decision:
         if payload.get("one_click_accept") or verdict == "passed":
             accept_btn = {"text": "确认收货并结案", "callback_data": f"accept:{did}"}
@@ -122,14 +123,18 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
         if tid_ok:
             rows.append([
                 {"text": "写批示", "callback_data": f"wb:tn:{tid}"},
-                {"text": "任务详情", "callback_data": f"wb:t:{tid}"},
+                {"text": "详情", "callback_data": f"wb:t:{tid}"},
+                fold_btn,
             ])
+        else:
+            rows.append([fold_btn])
         return {"inline_keyboard": rows}
     hid = str(payload.get("human_action_id") or payload.get("human_request_id") or "").strip()
     if hid and len(hid) <= 55:
         row1 = [{"text": "回复这条", "callback_data": f"wb:hr:{hid}"}]
         if tid_ok:
-            row1.append({"text": "任务详情", "callback_data": f"wb:t:{tid}"})
+            row1.append({"text": "详情", "callback_data": f"wb:t:{tid}"})
+        row1.append(fold_btn)
         return {"inline_keyboard": [row1]}
     aid = str(payload.get("approval_id") or "").strip()
     if aid and len(aid) <= 52:
@@ -137,15 +142,19 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
             {"text": "批准", "callback_data": f"wb:apr:1:{aid}"},
             {"text": "拒绝", "callback_data": f"wb:apr:0:{aid}"},
         ]]
+        row2 = []
         if tid_ok:
-            rows.append([{"text": "任务详情", "callback_data": f"wb:t:{tid}"}])
+            row2.append({"text": "详情", "callback_data": f"wb:t:{tid}"})
+        row2.append(fold_btn)
+        rows.append(row2)
         return {"inline_keyboard": rows}
     if tid_ok:
         return {"inline_keyboard": [[
             {"text": "写批示", "callback_data": f"wb:tn:{tid}"},
-            {"text": "任务详情", "callback_data": f"wb:t:{tid}"},
+            {"text": "详情", "callback_data": f"wb:t:{tid}"},
+            fold_btn,
         ]]}
-    return None
+    return {"inline_keyboard": [[fold_btn]]}
 
 
 def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "",
