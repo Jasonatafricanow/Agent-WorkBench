@@ -434,39 +434,51 @@ def _clip_clause(text: str, limit: int) -> str:
     if len(s) <= limit:
         return s
     cut = s[:limit]
-    for sep in ("。", "；", "，", " "):
+    for sep in ("。", "；", "，"):
         idx = cut.rfind(sep)
-        if idx >= max(10, limit // 2):
-            return cut[:idx].rstrip("，；。 ") + "…"
+        if idx >= max(16, int(limit * 0.6)):
+            return cut[: idx + (1 if sep == "。" else 0)].rstrip("，； ") + ("" if sep == "。" else "…")
     return cut.rstrip("，；。 ") + "…"
 
 
-def _extract_boss_done_line(done_summary: str, dlv_title: str, task_title: str) -> str:
+def _extract_boss_done_line(done_summary: str, dlv_title: str, task_title: str, *, limit: int = 96) -> str:
     blocks = _split_progress_blocks(done_summary or "")
-    candidate = ""
-    if blocks:
-        newest = blocks[0]
-        for ln in newest.splitlines():
-            clean_ln = ln.strip().lstrip("-•· ")
-            m = re.match(r"^(?:做了什么|本次完成|完成内容|已完成|【完成】|结果)[：:]\s*(.+)$", clean_ln)
-            if m:
-                candidate = m.group(1)
+    best_done = ""
+    best_did = ""
+    fallback_line = ""
+    for raw_block in blocks:
+        clean_block = _strip_source_stamp(raw_block)
+        if not clean_block:
+            continue
+        hi = views.parse_handin(clean_block)
+        if hi:
+            if not best_done and (hi.get("done") or "").strip():
+                best_done = hi["done"].strip()
                 break
-        if not candidate:
-            for ln in newest.splitlines():
+            if not best_did and (hi.get("did") or "").strip():
+                best_did = hi["did"].strip()
+        if not fallback_line:
+            for ln in clean_block.splitlines():
                 clean_ln = ln.strip().lstrip("-•· ")
-                if not clean_ln or clean_ln.startswith(("来源时间", "交付物", "产物", "commit", "git:", "http")):
+                m = re.match(r"^(?:结果|做了什么|本次完成|完成内容|已完成|【完成】)[：:]\s*(.+)$", clean_ln)
+                if m:
+                    best_done = m.group(1)
+                    break
+                if not clean_ln or clean_ln.startswith(("来源时间", "交付物", "产物", "commit", "git:", "http", "1)", "1.")):
                     continue
                 if re.match(r"^【[^】]+】$", clean_ln):
                     continue
-                candidate = clean_ln
+                fallback_line = clean_ln
                 break
+        if best_done:
+            break
+    candidate = best_done or best_did or fallback_line
     cleaned = _strip_jargon_for_boss(candidate)
     if not cleaned:
         dlv_clean = _strip_jargon_for_boss(dlv_title)
         task_clean = _strip_jargon_for_boss(task_title)
         cleaned = dlv_clean if (dlv_clean and dlv_clean != task_clean) else "已完成本项改动并提交结果"
-    return _clip_clause(cleaned, 52)
+    return _clip_clause(cleaned, limit)
 
 
 def _extract_boss_why_line(task_goal: str, display_title: str) -> str:
@@ -476,11 +488,11 @@ def _extract_boss_why_line(task_goal: str, display_title: str) -> str:
     title_clean = _strip_jargon_for_boss(display_title)
     if why == title_clean or (len(title_clean) >= 8 and why.startswith(title_clean[:10])):
         return ""
-    return _clip_clause(why, 40)
+    return _clip_clause(why, 34)
 
 
 def _extract_boss_outcome_line(d: dict) -> tuple[str, str]:
-    """Return (plain_chinese_outcome, css_cls) strictly concise for boss scanning."""
+    """Return (plain_chinese_review_status, css_cls) strictly concise for boss scanning."""
     st = (d.get("review_status") or "none").strip()
     rev = d.get("latest_review") or {}
     issues = rev.get("issues") or []
@@ -490,38 +502,57 @@ def _extract_boss_outcome_line(d: dict) -> tuple[str, str]:
     if st == "passed":
         return (f"自动审核通过{rw_txt}，可直接确认结案。", "bb-ok")
     if st == "in_review":
-        return ("已提交，自动审核正在核验中。", "bb-res")
+        return ("自动审核核验中，稍后出结论。", "bb-res")
     if st == "conditional":
         first_issue = _strip_jargon_for_boss(issues[0].get("title", "")) if issues else ""
         low_blob = f"{first_issue} {rev.get('summary', '')}".lower()
         if any(k in low_blob for k in ("超时", "timeout", "冷启动")):
-            return ("已交付，但自动审核超时未复测，需你确认。", "bb-warn")
+            return ("自动审核超时未复测，需你直接拍板。", "bb-warn")
         if first_issue:
-            return (f"已交付，审核提示：{_clip_clause(first_issue, 30)}。", "bb-warn")
-        return ("已交付，审核有条件通过，待你最终拍板。", "bb-warn")
+            return (f"审核提示：{_clip_clause(first_issue, 28)}。", "bb-warn")
+        return ("审核有条件通过，待你最终拍板。", "bb-warn")
     if st == "failed":
         first_issue = _strip_jargon_for_boss(issues[0].get("title", "")) if issues else ""
         if first_issue:
-            return (f"自动审核未通过：{_clip_clause(first_issue, 30)}。", "bb-warn")
-        return ("自动审核未通过，建议打回返工或点详情查看。", "bb-warn")
-    return ("已提交待确认，可点看详情核对。", "bb-res")
+            return (f"自动审核未通过：{_clip_clause(first_issue, 28)}。", "bb-warn")
+        return ("自动审核未通过，建议打回返工。", "bb-warn")
+    return ("尚未自动审核，可直接验收或看详情。", "bb-res")
+
+
+def _extract_boss_handin_fields(done_summary: str) -> dict[str, str]:
+    """Extract newest structured hand-in fields (why / done / did) via views.parse_handin."""
+    blocks = _split_progress_blocks(done_summary or "")
+    best: dict[str, str] = {}
+    for raw_block in blocks:
+        clean_block = _strip_source_stamp(raw_block)
+        if not clean_block:
+            continue
+        hi = views.parse_handin(clean_block)
+        if hi:
+            for k in ("why", "done", "did"):
+                if not best.get(k) and (hi.get(k) or "").strip():
+                    best[k] = hi[k].strip()
+            if best.get("done"):
+                break
+    return best
 
 
 def _render_boss_deliverable_brief(d: dict, display_title: str) -> str:
     """Render a <=150-char jargon-free 3-line summary (为什么 / 做了啥 / 结果) for the homepage."""
-    why = _extract_boss_why_line(d.get("task_goal") or "", display_title)
-    did = _extract_boss_done_line(d.get("task_done_summary") or "", d.get("title") or "", d.get("task_title") or "")
+    hi = _extract_boss_handin_fields(d.get("task_done_summary") or "")
+    why = _extract_boss_why_line(hi.get("why") or d.get("task_goal") or "", display_title)
     res_txt, res_cls = _extract_boss_outcome_line(d)
-    # Enforce strict <=150-char total plain text across all lines
-    budget = 132
+    # Allocate remaining budget primarily to the actual human outcome summary (up to 135 chars total)
+    budget = 135
+    rem_for_summary = max(45, budget - len(why) - len(res_txt))
+    did = _extract_boss_done_line(
+        d.get("task_done_summary") or "", d.get("title") or "", d.get("task_title") or "",
+        limit=rem_for_summary,
+    )
     if len(why) + len(did) + len(res_txt) > budget:
-        rem = max(20, budget - len(res_txt))
         if why:
-            why_cap = min(len(why), max(18, rem // 3))
-            why = _clip_clause(why, why_cap)
-            did = _clip_clause(did, max(20, rem - len(why)))
-        else:
-            did = _clip_clause(did, rem)
+            why = _clip_clause(why, min(len(why), 28))
+        did = _clip_clause(did, max(35, budget - len(why) - len(res_txt)))
     rows: list[str] = []
     if why:
         rows.append(f"<div class='bb-line'><span class=bb-k>为什么</span><span class=bb-v>{escape(why)}</span></div>")

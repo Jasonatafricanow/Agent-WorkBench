@@ -196,6 +196,29 @@ class BossHomepageUxTest(unittest.TestCase):
         ov = self.svc.overview(actor=self.actor, limit=50)
         self.assertEqual(ov["unknown_outcomes"], [])
 
+    def test_boss_brief_prefers_parse_handin_done_over_step_lines(self):
+        handin_block = (
+            "做了什么：1) 调研现状：实测 google-ai-ultra OAuth 不支持 gemini-nano-banana-3。\n"
+            "结果：已为溪月解锁并上线轻量生图工具，支持纯文生图与读取人像参考图生成一致自拍，已实测跑通。"
+        )
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(
+                """INSERT INTO tasks(id,workspace_id,requester_id,title,done_summary,state,priority,version,created_at,updated_at)
+                   VALUES('t-nb','ws','owner','为溪月解锁轻量生图工具',?,'DOING',1,1,?,?)""",
+                (handin_block, NOW, NOW),
+            )
+            c.execute(
+                """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
+                   VALUES('dlv-nb','ws','t-nb','生图工具部署','/srv/example/xiyue-home/pi/service/nano-banana-image.mjs','SUBMITTED',1,'code','none',?,?)""",
+                (NOW, NOW),
+            )
+        html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
+        sec_start = html.index("id='sec-review-pending'")
+        sec_end = html.index("</section>", sec_start)
+        rev_html = html[sec_start:sec_end]
+        self.assertIn("已为溪月解锁并上线轻量生图工具", rev_html)
+        self.assertNotIn("1) 调研现状", rev_html)
+
 
 if __name__ == "__main__":
     unittest.main()
