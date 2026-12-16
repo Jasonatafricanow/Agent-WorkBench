@@ -12,17 +12,22 @@ Bind to localhost / a private network (Tailscale); this is not an Internet API.
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import html
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
+import uuid
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .approvals import ApprovalService
 from .contracts import ActorContext
@@ -36,7 +41,7 @@ from .outboxes import DeliveryOutbox, MemoryPointerQueue
 from .panel_base import base_path, url_for
 from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
-from .storage import utc_now
+from .storage import connect, utc_now
 from .task_service import SqliteTaskService
 
 
@@ -1375,13 +1380,107 @@ class WorkbenchApp:
 
 
 
+    def executor_send_owner_file(
+        self,
+        executor: Any,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        caption: str = "",
+        kind: str = "document",
+        task_id: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        """Accept a binary file (<= 50 MB) from an authenticated dev executor and enqueue Telegram delivery to the owner."""
+        if not raw_bytes:
+            raise InvalidOperation("file content cannot be empty", field="file")
+        if len(raw_bytes) > MAX_OWNER_FILE_BYTES:
+            raise InvalidOperation(f"file exceeds 50 MB Telegram limit ({len(raw_bytes)} bytes)", field="file")
+        safe_name = _safe_upload_filename(filename)
+        clean_kind = "photo" if str(kind or "").strip().lower() == "photo" else "document"
+        clean_caption = str(caption or "").strip()[:900]
+        clean_tid = str(task_id or "").strip() or None
+        ws = executor.workspace_id
+        now = self.clock()
+        sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+
+        with closing(connect(self.db)) as conn:
+            since_1h = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent_n = int(conn.execute(
+                """SELECT COUNT(*) FROM delivery_outbox
+                   WHERE workspace_id=? AND dedupe_key LIKE ? AND created_at>=?""",
+                (ws, f"owner-file:{executor.principal_id}:%", since_1h),
+            ).fetchone()[0])
+            if recent_n >= 20:
+                raise InvalidOperation("file delivery rate limit reached (max 20/hour per executor)")
+            owner_row = conn.execute(
+                "SELECT owner_id AS id FROM workspaces WHERE id=? LIMIT 1",
+                (ws,),
+            ).fetchone()
+            if owner_row is None or not owner_row["id"]:
+                owner_row = conn.execute(
+                    "SELECT principal_id AS id FROM memberships WHERE workspace_id=? AND role='owner' LIMIT 1",
+                    (ws,),
+                ).fetchone()
+            if owner_row is None or not owner_row["id"]:
+                owner_row = conn.execute(
+                    "SELECT principal_id AS id FROM external_identities WHERE provider='telegram' ORDER BY rowid ASC LIMIT 1",
+                ).fetchone()
+            if owner_row is None:
+                raise NotFound("owner principal not found for workspace")
+            owner_id = str(owner_row["id"])
+
+        dedupe_suffix = (idempotency_key or "").strip()[:80] or f"{sha_hex[:16]}:{uuid.uuid4().hex[:8]}"
+        dedupe_key = f"owner-file:{executor.principal_id}:{dedupe_suffix}"
+        outbox_dir = Path(self.db).resolve().parent / "outbox_files"
+        outbox_dir.mkdir(parents=True, exist_ok=True)
+        stored_name = f"{uuid.uuid4().hex[:12]}_{safe_name}"
+        target_path = outbox_dir / stored_name
+        target_path.write_bytes(raw_bytes)
+        try:
+            os.chmod(target_path, 0o644)
+        except OSError:
+            pass
+
+        sender_label = getattr(executor, "display_name", None) or executor.principal_id
+        text = clean_caption or f"{safe_name}（来自 {sender_label}，{len(raw_bytes) / (1024 * 1024):.2f} MB）"
+        payload = {
+            "kind": "owner_file",
+            "text": text,
+            "sender_executor": executor.principal_id,
+            "filename": safe_name,
+            "size_bytes": len(raw_bytes),
+            "sha256": sha_hex,
+            "attachments": [{"kind": clean_kind, "name": safe_name, "disk_relpath": stored_name}],
+        }
+        queued = self.delivery.enqueue(
+            workspace_id=ws,
+            recipient_id=owner_id,
+            channel="telegram",
+            payload=payload,
+            dedupe_key=dedupe_key,
+            task_id=clean_tid,
+        )
+        if queued.get("duplicate"):
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "executor_id": executor.principal_id,
+            "delivery_id": queued["delivery_id"],
+            "status": queued["status"],
+            "duplicate": bool(queued.get("duplicate")),
+            "filename": safe_name,
+            "size_bytes": len(raw_bytes),
+            "sha256": sha_hex,
+            "queued": True,
+        }
+
     def mobile_architecture(self) -> dict[str, Any]:
         """Real-time loop architecture, multi-device executor health, Auto-Reviewer stats, and live blockers."""
-        from contextlib import closing
-        from datetime import datetime, timedelta, timezone
         from .executors import roster_details
         from .insights import doing_stagnation
-        from .storage import connect
 
         now = self.clock()
         ws = self.owner_actor.workspace_id
@@ -1677,6 +1776,21 @@ def _event_dict(event):
         return None
     return {k: getattr(event, k) for k in ("workspace_id", "event_id", "origin", "origin_event_id", "kind",
                                            "source_ref", "created_at", "task_id")}
+
+
+MAX_OWNER_FILE_BYTES = 50 * 1024 * 1024  # Telegram Bot API sendDocument hard limit (50 MB)
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
+
+
+def _safe_upload_filename(raw: str) -> str:
+    base = Path(str(raw or "").replace("\\", "/")).name.strip()
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        cleaned = "file.bin"
+    if len(cleaned) > 120:
+        stem, suf = os.path.splitext(cleaned)
+        cleaned = stem[: max(1, 120 - len(suf))] + suf
+    return cleaned
 
 
 def _sanitize_executor_attachments(raw: Any) -> list[dict]:
@@ -2034,6 +2148,46 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if not host_api:
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             auth = self.headers.get("Authorization")
+            if route == "/v1/executor/send_owner_file":
+                executor = executors.resolve(app.db, auth)
+                if executor is None:
+                    return self._send(401, {"code": "UNAUTHORIZED"})
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length <= 0:
+                        return self._send(400, {"code": "EMPTY_FILE", "message": "file body is empty"})
+                    if length > MAX_OWNER_FILE_BYTES:
+                        return self._send(413, {"code": "TOO_LARGE", "message": "file exceeds 50 MB limit"})
+                    chunks: list[bytes] = []
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 262_144))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    raw_bytes = b"".join(chunks)
+                    if len(raw_bytes) != length:
+                        return self._send(400, {"code": "INCOMPLETE_UPLOAD", "message": "truncated upload body"})
+                    filename = unquote(self.headers.get("X-File-Name") or "file.bin")
+                    caption = unquote(self.headers.get("X-Caption") or "")
+                    file_kind = (self.headers.get("X-File-Kind") or "document").strip()
+                    tid = (self.headers.get("X-Task-Id") or "").strip()
+                    ikey = (self.headers.get("X-Idempotency-Key") or "").strip()
+                    result = app.executor_send_owner_file(
+                        executor,
+                        filename=filename,
+                        raw_bytes=raw_bytes,
+                        caption=caption,
+                        kind=file_kind,
+                        task_id=tid,
+                        idempotency_key=ikey,
+                    )
+                    return self._send(200, {"ok": True, "result": result})
+                except WorkbenchError as exc:
+                    return self._send(exc.http_status, {"error": exc.to_dict()})
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"code": "BAD_REQUEST", "message": str(exc)[:200]})
             executor_route = route in (
                 "/v1/executor/inbox", "/v1/executor/claim", "/v1/executor/report",
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",

@@ -146,6 +146,119 @@ client.close()
 """
 
 
+REMOTE_FILE_UPLOAD = """import http.client,json,sys,urllib.parse
+meta=json.loads(sys.stdin.buffer.readline().decode("utf-8"))
+raw=sys.stdin.buffer.read()
+hdrs={
+ "Authorization":"Bearer "+meta["token"],
+ "Content-Type":"application/octet-stream",
+ "Content-Length":str(len(raw)),
+ "X-File-Name":urllib.parse.quote(meta["filename"]),
+ "X-Caption":urllib.parse.quote(meta.get("caption","")),
+ "X-File-Kind":meta.get("kind","document"),
+ "X-Task-Id":meta.get("task_id",""),
+ "X-Idempotency-Key":meta.get("idempotency_key",""),
+}
+client=http.client.HTTPConnection("127.0.0.1",8790,timeout=120)
+client.request("POST","/v1/executor/send_owner_file",body=raw,headers=hdrs)
+response=client.getresponse()
+print(json.dumps([response.status,json.loads(response.read().decode("utf-8") or "{}")]))
+client.close()
+"""
+
+
+def upload_owner_file(config, agent, file_path, caption="", kind="document", task_id="", idempotency_key=""):
+    """Stream a local file (<= 50 MB) to WorkBench /v1/executor/send_owner_file for Telegram delivery to the owner."""
+    from urllib.parse import quote, urlsplit
+
+    expected = principals(config).get(client_name(agent))
+    if not expected:
+        raise ValueError("unknown executor")
+    p = Path(file_path).expanduser().resolve()
+    if not p.is_file():
+        raise ValueError(f"file not found: {file_path}")
+    size = p.stat().st_size
+    if size <= 0:
+        raise ValueError("file is empty")
+    if size > 50 * 1024 * 1024:
+        raise ValueError(f"file exceeds 50 MB Telegram limit ({size} bytes)")
+    raw = p.read_bytes()
+    token = credential(agent)
+    if "ssh" in config:
+        remote = config["ssh"]
+        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=8"]
+        if remote.get("identity_file"):
+            ssh += ["-i", remote["identity_file"]]
+        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_UPLOAD)]
+        header_line = json.dumps({
+            "token": token,
+            "filename": p.name,
+            "caption": str(caption or "")[:900],
+            "kind": kind or "document",
+            "task_id": str(task_id or ""),
+            "idempotency_key": str(idempotency_key or ""),
+        }, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            proc = subprocess.run(ssh, input=header_line + raw, capture_output=True, timeout=150,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            raise TransportError("ssh") from None
+        if proc.returncode:
+            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
+        try:
+            status, envelope = json.loads(proc.stdout)
+        except (ValueError, TypeError):
+            raise TransportError("response") from None
+    else:
+        url = config["url"].rstrip("/")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
+            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
+        hdrs = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(raw)),
+            "X-File-Name": quote(p.name),
+            "X-Caption": quote(str(caption or "")[:900]),
+            "X-File-Kind": str(kind or "document"),
+            "X-Task-Id": str(task_id or ""),
+            "X-Idempotency-Key": str(idempotency_key or ""),
+        }
+        req = Request(url + "/v1/executor/send_owner_file", data=raw, headers=hdrs)
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
+                status, envelope = resp.status, json.load(resp)
+        except HTTPError as exc:
+            detail = ""
+            try:
+                err_body = json.loads((exc.read(4096) or b"{}").decode("utf-8", "replace"))
+                if isinstance(err_body, dict):
+                    err_obj = err_body.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        detail = str(err_obj["message"])
+                    elif err_body.get("message"):
+                        detail = str(err_body["message"])
+            except Exception:
+                pass
+            raise TransportError(exc.code, detail) from None
+        except OSError:
+            raise TransportError("connection") from None
+    if status != 200:
+        detail = ""
+        if isinstance(envelope, dict):
+            err_obj = envelope.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                detail = str(err_obj["message"])
+            elif envelope.get("message"):
+                detail = str(envelope["message"])
+        raise TransportError(status, detail)
+    result = envelope["result"]
+    if result.get("executor_id") != expected:
+        raise TransportError("executor mismatch")
+    return result
+
+
 def http_call(config, agent, action, data):
     expected = principals(config).get(client_name(agent))
     if not expected or action not in ALLOWED_ACTIONS:
