@@ -1302,6 +1302,32 @@ class WorkbenchApp:
         if action == "dismiss_unknown_bulk":
             msg = self.owner_form({"action": "dismiss_unknown_bulk", "nonce": key})
             return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action in ("dismiss_blocker", "dismiss_all_blockers"):
+            wid = str(body.get("wake_id") or "").strip()
+            now_ts = utc_now()
+            cleared = 0
+            with closing(connect(self.db)) as conn:
+                if action == "dismiss_all_blockers":
+                    cur = conn.execute(
+                        "UPDATE wake_events SET status='canceled', updated_at=? WHERE workspace_id=? AND status IN ('failed','unknown')",
+                        (now_ts, ws),
+                    )
+                    cleared = int(cur.rowcount or 0)
+                elif wid:
+                    cur = conn.execute(
+                        "UPDATE wake_events SET status='canceled', updated_at=? WHERE workspace_id=? AND id=? AND status IN ('failed','unknown')",
+                        (now_ts, ws, wid),
+                    )
+                    cleared = int(cur.rowcount or 0)
+                elif tid:
+                    cur = conn.execute(
+                        "UPDATE wake_events SET status='canceled', updated_at=? WHERE workspace_id=? AND task_id=? AND status IN ('failed','unknown')",
+                        (now_ts, ws, tid),
+                    )
+                    cleared = int(cur.rowcount or 0)
+                conn.commit()
+            msg = f"已处理并忽略 {cleared} 条异常卡点" if cleared > 0 else "该卡点已处理"
+            return {"ok": True, "action": action, "message": msg, "cleared": cleared, "today": self.mobile_today()}
         if not tid:
             raise InvalidOperation("task_id is required", field="task_id")
         with closing(connect(self.db)) as conn:
@@ -1399,7 +1425,15 @@ class WorkbenchApp:
                              AND e.kind IN ('executor_run_failed','executor_unavailable_fallback','review_failed')
                            ORDER BY e.recorded_at DESC LIMIT 1) AS last_err_json
                    FROM wake_events w
+                   LEFT JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
                    WHERE w.workspace_id=? AND w.status IN ('failed','unknown') AND w.updated_at>=?
+                     AND COALESCE(t.state, 'READY') NOT IN ('DONE','CANCELED','ARCHIVED')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM wake_events w2
+                         WHERE w2.workspace_id=w.workspace_id AND w2.task_id=w.task_id
+                           AND w2.origin=w.origin AND w2.updated_at>w.updated_at
+                           AND w2.status IN ('done','pending','leased','canceled')
+                     )
                    ORDER BY w.updated_at DESC LIMIT 12""",
                 (ws, since_24h),
             )]
@@ -1490,8 +1524,11 @@ class WorkbenchApp:
                         why = reason_txt[:160]
                 except ValueError:
                     pass
+            if "coordinator_wrap_up" in why.lower():
+                continue
             where = "独立审单" if w.get("origin") in ("workbench.review", "workbench.triage") else "自动执行"
             blockers.append({
+                "wake_id": w.get("id") or "",
                 "kind": w.get("status") or "failed",
                 "where": where,
                 "task_id": tid,
