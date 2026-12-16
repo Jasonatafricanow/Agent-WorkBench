@@ -700,7 +700,7 @@ def probe_deskflow_status():
     bridge_script = Path.home() / "DeskBridge" / "deskbridge.ps1"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        tl = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4, creationflags=flags).stdout.lower()
+        tl = (subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, creationflags=flags).stdout or "").lower()
     except (OSError, subprocess.TimeoutExpired):
         return _DESKFLOW_CACHE["data"]
     core_up = "deskflow-core.exe" in tl
@@ -712,7 +712,7 @@ def probe_deskflow_status():
     listening = False
     peer_ip = ""
     try:
-        ns = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=4, creationflags=flags).stdout
+        ns = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, creationflags=flags).stdout or ""
         for line in ns.splitlines():
             parts = line.split()
             if len(parts) < 4 or parts[0] != "TCP":
@@ -730,7 +730,7 @@ def probe_deskflow_status():
     if _DESKFLOW_CACHE["version"] is None and exe.is_file():
         ver = ""
         try:
-            out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=3, creationflags=flags).stdout
+            out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, creationflags=flags).stdout or ""
             m = _re.search(r"v?\d+\.\d+\.\d+(?:\.\d+)?", out)
             if m:
                 ver = m.group(0)
