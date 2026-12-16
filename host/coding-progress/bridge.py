@@ -129,13 +129,13 @@ ALLOWED_ACTIONS = (
     "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
     "heartbeat", "ask_human", "request_approval", "submit_deliverable", "submit_review",
     "submit_triage", "memory_search", "memory_write", "task_query", "apply_approved_ops",
-    "resume_task", "promote_session_task",
+    "resume_task", "promote_session_task", "list_agent_files",
 )
 
 REMOTE_EXECUTOR = """import http.client,json,sys
 request=json.load(sys.stdin)
 action=request["action"]
-if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task","promote_session_task"):
+if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task","promote_session_task","list_agent_files"):
     sys.exit(2)
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
 client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),
@@ -149,22 +149,201 @@ client.close()
 REMOTE_FILE_UPLOAD = """import http.client,json,sys,urllib.parse
 meta=json.loads(sys.stdin.buffer.readline().decode("utf-8"))
 raw=sys.stdin.buffer.read()
+route=meta.get("route") or "/v1/executor/send_owner_file"
+if route not in ("/v1/executor/send_owner_file", "/v1/executor/send_agent_file"):
+    sys.exit(2)
 hdrs={
  "Authorization":"Bearer "+meta["token"],
  "Content-Type":"application/octet-stream",
  "Content-Length":str(len(raw)),
  "X-File-Name":urllib.parse.quote(meta["filename"]),
- "X-Caption":urllib.parse.quote(meta.get("caption","")),
- "X-File-Kind":meta.get("kind","document"),
  "X-Task-Id":meta.get("task_id",""),
- "X-Idempotency-Key":meta.get("idempotency_key",""),
 }
+if route == "/v1/executor/send_owner_file":
+    hdrs["X-Caption"]=urllib.parse.quote(meta.get("caption",""))
+    hdrs["X-File-Kind"]=meta.get("kind","document")
+    hdrs["X-Idempotency-Key"]=meta.get("idempotency_key","")
+else:
+    hdrs["X-To-Executor"]=meta.get("to_executor_id","")
+    hdrs["X-Note"]=urllib.parse.quote(meta.get("note",""))
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=120)
-client.request("POST","/v1/executor/send_owner_file",body=raw,headers=hdrs)
+client.request("POST",route,body=raw,headers=hdrs)
 response=client.getresponse()
 print(json.dumps([response.status,json.loads(response.read().decode("utf-8") or "{}")]))
 client.close()
 """
+
+REMOTE_FILE_DOWNLOAD = """import http.client,json,sys,urllib.parse
+meta=json.load(sys.stdin)
+client=http.client.HTTPConnection("127.0.0.1",8790,timeout=120)
+client.request("POST","/v1/executor/download_agent_file",body=json.dumps({"file_id":meta["file_id"]}).encode(),
+               headers={"Authorization":"Bearer "+meta["token"],"Content-Type":"application/json"})
+resp=client.getresponse()
+body=resp.read()
+hdr={
+ "status":resp.status,
+ "filename":urllib.parse.unquote(resp.getheader("X-File-Name") or ""),
+ "sha256":resp.getheader("X-File-Sha256") or "",
+ "from_executor_id":resp.getheader("X-From-Executor") or "",
+ "executor_id":resp.getheader("X-Executor-Id") or "",
+ "error":(body.decode("utf-8","replace")[:300] if resp.status!=200 else ""),
+}
+sys.stdout.buffer.write((json.dumps(hdr,ensure_ascii=False)+"\\n").encode("utf-8"))
+if resp.status==200:
+    sys.stdout.buffer.write(body)
+client.close()
+"""
+
+
+def upload_agent_file(config, agent, to_executor_id, file_path, note="", task_id=""):
+    """Stream a local file (<= 50 MB) to WorkBench /v1/executor/send_agent_file for another executor (zero clipboard touch)."""
+    from urllib.parse import quote, urlsplit
+
+    expected = principals(config).get(client_name(agent))
+    if not expected:
+        raise ValueError("unknown executor")
+    p = Path(file_path).expanduser().resolve()
+    if not p.is_file():
+        raise ValueError(f"file not found: {file_path}")
+    size = p.stat().st_size
+    if size <= 0:
+        raise ValueError("file is empty")
+    if size > 50 * 1024 * 1024:
+        raise ValueError(f"file exceeds 50 MB limit ({size} bytes)")
+    raw = p.read_bytes()
+    token = credential(agent)
+    if "ssh" in config:
+        remote = config["ssh"]
+        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=8"]
+        if remote.get("identity_file"):
+            ssh += ["-i", remote["identity_file"]]
+        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_UPLOAD)]
+        header_line = json.dumps({
+            "route": "/v1/executor/send_agent_file",
+            "token": token,
+            "to_executor_id": str(to_executor_id or "").strip(),
+            "filename": p.name,
+            "note": str(note or "")[:500],
+            "task_id": str(task_id or ""),
+        }, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            proc = subprocess.run(ssh, input=header_line + raw, capture_output=True, timeout=150,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            raise TransportError("ssh") from None
+        if proc.returncode:
+            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
+        try:
+            status, envelope = json.loads(proc.stdout)
+        except (ValueError, TypeError):
+            raise TransportError("response") from None
+    else:
+        url = config["url"].rstrip("/")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
+            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
+        hdrs = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(raw)),
+            "X-To-Executor": str(to_executor_id or "").strip(),
+            "X-File-Name": quote(p.name),
+            "X-Note": quote(str(note or "")[:500]),
+            "X-Task-Id": str(task_id or ""),
+        }
+        req = Request(url + "/v1/executor/send_agent_file", data=raw, headers=hdrs)
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
+                status, envelope = resp.status, json.load(resp)
+        except HTTPError as exc:
+            raise TransportError(exc.code, (exc.read(1024) or b"").decode("utf-8", "replace")[:200]) from None
+        except OSError:
+            raise TransportError("connection") from None
+    if status != 200:
+        detail = ""
+        if isinstance(envelope, dict):
+            err_obj = envelope.get("error")
+            detail = str((err_obj.get("message") if isinstance(err_obj, dict) else None) or envelope.get("message") or "")
+        raise TransportError(status, detail)
+    result = envelope["result"]
+    if result.get("executor_id") != expected:
+        raise TransportError("executor mismatch")
+    return result
+
+
+def download_agent_file(config, agent, file_id, dest_dir=None):
+    """Download a staged peer file from WorkBench to local inbox (or dest_dir) and verify SHA-256."""
+    from urllib.parse import unquote, urlsplit
+
+    expected = principals(config).get(client_name(agent))
+    if not expected:
+        raise ValueError("unknown executor")
+    token = credential(agent)
+    if "ssh" in config:
+        remote = config["ssh"]
+        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=8"]
+        if remote.get("identity_file"):
+            ssh += ["-i", remote["identity_file"]]
+        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_DOWNLOAD)]
+        try:
+            proc = subprocess.run(ssh, input=json.dumps({"token": token, "file_id": file_id}).encode("utf-8"),
+                                  capture_output=True, timeout=150,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            raise TransportError("ssh") from None
+        if proc.returncode or b"\n" not in proc.stdout:
+            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
+        hdr_raw, raw = proc.stdout.split(b"\n", 1)
+        hdr = json.loads(hdr_raw.decode("utf-8"))
+        if hdr.get("status") != 200:
+            raise TransportError(hdr.get("status", "error"), hdr.get("error", ""))
+        filename = hdr.get("filename") or f"{file_id}.bin"
+        expected_sha = hdr.get("sha256") or ""
+        from_exec = hdr.get("from_executor_id") or ""
+        if hdr.get("executor_id") != expected:
+            raise TransportError("executor mismatch")
+    else:
+        url = config["url"].rstrip("/")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
+            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
+        req = Request(url + "/v1/executor/download_agent_file",
+                      data=json.dumps({"file_id": file_id}).encode("utf-8"),
+                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
+                raw = resp.read()
+                filename = unquote(resp.headers.get("X-File-Name") or f"{file_id}.bin")
+                expected_sha = resp.headers.get("X-File-Sha256") or ""
+                from_exec = resp.headers.get("X-From-Executor") or ""
+                if resp.headers.get("X-Executor-Id") != expected:
+                    raise TransportError("executor mismatch")
+        except HTTPError as exc:
+            raise TransportError(exc.code, (exc.read(1024) or b"").decode("utf-8", "replace")[:200]) from None
+        except OSError:
+            raise TransportError("connection") from None
+
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha and actual_sha != expected_sha:
+        raise TransportError("checksum_mismatch", f"expected {expected_sha}, got {actual_sha}")
+    safe_base = Path(filename.replace("\\", "/")).name or f"{file_id}.bin"
+    out_dir = Path(dest_dir).expanduser().resolve() if dest_dir else (state_dir() / "inbox")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved = out_dir / safe_base
+    if saved.exists():
+        saved = out_dir / f"{saved.stem}_{file_id[-6:]}{saved.suffix}"
+    saved.write_bytes(raw)
+    return {
+        "file_id": file_id,
+        "from_executor_id": from_exec,
+        "filename": safe_base,
+        "saved_path": str(saved),
+        "size_bytes": len(raw),
+        "sha256": actual_sha,
+        "verified": True,
+    }
 
 
 def upload_owner_file(config, agent, file_path, caption="", kind="document", task_id="", idempotency_key=""):
@@ -505,6 +684,75 @@ def discover_models_catalog(config, agent=None):
     return models[:30]
 
 
+_DESKFLOW_CACHE = {"at": 0.0, "data": None, "version": None}
+
+
+def probe_deskflow_status():
+    """Fast read-only probe of local modded Deskflow (:24800) + DeskBridge on Windows (cached 30s)."""
+    import os
+    import re as _re
+    if os.name != "nt":
+        return None
+    now = time.time()
+    if _DESKFLOW_CACHE["data"] is not None and (now - _DESKFLOW_CACHE["at"]) < 30.0:
+        return _DESKFLOW_CACHE["data"]
+    exe = Path(r"C:\Program Files\Deskflow\deskflow-core.exe")
+    bridge_script = Path.home() / "DeskBridge" / "deskbridge.ps1"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        tl = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4, creationflags=flags).stdout.lower()
+    except (OSError, subprocess.TimeoutExpired):
+        return _DESKFLOW_CACHE["data"]
+    core_up = "deskflow-core.exe" in tl
+    daemon_up = "deskflow-daemon.exe" in tl
+    if not exe.is_file() and not core_up and not daemon_up:
+        _DESKFLOW_CACHE["at"] = now
+        _DESKFLOW_CACHE["data"] = None
+        return None
+    listening = False
+    peer_ip = ""
+    try:
+        ns = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=4, creationflags=flags).stdout
+        for line in ns.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[0] != "TCP":
+                continue
+            loc, rem, st = parts[1], parts[2], parts[3].upper()
+            if loc.endswith(":24800") and st == "LISTENING":
+                listening = True
+            if st == "ESTABLISHED":
+                if rem.endswith(":24800"):
+                    peer_ip = rem.rsplit(":", 1)[0]
+                elif loc.endswith(":24800"):
+                    peer_ip = rem.rsplit(":", 1)[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if _DESKFLOW_CACHE["version"] is None and exe.is_file():
+        ver = ""
+        try:
+            out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=3, creationflags=flags).stdout
+            m = _re.search(r"v?\d+\.\d+\.\d+(?:\.\d+)?", out)
+            if m:
+                ver = m.group(0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        _DESKFLOW_CACHE["version"] = ver
+    bridge_log = Path.home() / "AppData" / "Local" / "DeskBridge" / "bridge.log"
+    bridge_up = bool(bridge_script.is_file() and bridge_log.is_file() and (now - bridge_log.stat().st_mtime) < 12 * 3600)
+    data = {
+        "core_up": core_up,
+        "daemon_up": daemon_up,
+        "bridge_up": bridge_up,
+        "peer_connected": bool(peer_ip),
+        "role": "server" if listening else "client",
+        "peer_ip": peer_ip,
+        "version": _DESKFLOW_CACHE["version"] or "",
+    }
+    _DESKFLOW_CACHE["at"] = now
+    _DESKFLOW_CACHE["data"] = data
+    return data
+
+
 def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
                     active_assignment_id=None, active_task_id=None, run_telemetry=None,
                     renew_lease_seconds=None, ack_control_assignment_id=None, return_responses=False):
@@ -553,6 +801,7 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
             except sqlite3.Error:
                 pass
         models_cat = discover_models_catalog(config, agent=agent)
+        df_status = probe_deskflow_status()
         payload = {
             "status": st,
             "wake_enabled": wake_on,
@@ -567,6 +816,7 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
                 "full_access": bool(acfg.get("full_access", wr.get("full_access", False))) if agent != "reviewer" else False,
                 "timeout_seconds": int(acfg.get("timeout_seconds") or wr.get("timeout_seconds") or 900),
                 **({"recent_run": recent_run} if recent_run else {}),
+                **({"deskflow": df_status} if df_status else {}),
             },
         }
         if isinstance(run_telemetry, dict) and run_telemetry:

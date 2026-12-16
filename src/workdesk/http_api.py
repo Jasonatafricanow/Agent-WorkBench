@@ -1477,6 +1477,177 @@ class WorkbenchApp:
             "queued": True,
         }
 
+    def _agent_files_dir(self) -> Path:
+        d = Path(self.db).resolve().parent / "agent_files"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _sweep_stale_agent_files(self, files_dir: Path, max_age_seconds: int = 7 * 86400) -> None:
+        cutoff = time.time() - max_age_seconds
+        try:
+            for entry in files_dir.iterdir():
+                if entry.is_file():
+                    try:
+                        if entry.stat().st_mtime < cutoff:
+                            entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def executor_send_agent_file(
+        self,
+        executor: Any,
+        *,
+        to_executor_id: str,
+        filename: str,
+        raw_bytes: bytes,
+        note: str = "",
+        task_id: str = "",
+    ) -> dict[str, Any]:
+        """Stage a binary file (<= 50 MB) for another registered executor (ThinkPad <-> JSCSR) without touching clipboard."""
+        if not raw_bytes:
+            raise InvalidOperation("file content cannot be empty", field="file")
+        if len(raw_bytes) > MAX_OWNER_FILE_BYTES:
+            raise InvalidOperation(f"file exceeds 50 MB limit ({len(raw_bytes)} bytes)", field="file")
+        target_id = str(to_executor_id or "").strip()
+        if not target_id:
+            raise InvalidOperation("to_executor_id is required", field="to_executor_id")
+        ws = executor.workspace_id
+        with closing(connect(self.db)) as conn:
+            row = conn.execute(
+                """SELECT b.principal_id, p.display_name FROM executor_bindings b
+                   JOIN principals p ON p.id=b.principal_id
+                   WHERE b.workspace_id=? AND b.principal_id=? AND p.active=1 LIMIT 1""",
+                (ws, target_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"target executor not found: {target_id}")
+            target_name = str(row["display_name"] or target_id)
+
+        files_dir = self._agent_files_dir()
+        self._sweep_stale_agent_files(files_dir)
+
+        # Rate limit: max 30 agent files/hour per sender
+        since_1h = time.time() - 3600
+        recent_n = 0
+        for meta_p in files_dir.glob("*.json"):
+            try:
+                if meta_p.stat().st_mtime < since_1h:
+                    continue
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                if m.get("workspace_id") == ws and m.get("from_executor_id") == executor.principal_id:
+                    recent_n += 1
+            except (OSError, ValueError):
+                continue
+        if recent_n >= 30:
+            raise InvalidOperation("agent file transfer rate limit reached (max 30/hour)")
+
+        safe_name = _safe_upload_filename(filename)
+        file_id = f"af-{uuid.uuid4().hex[:16]}"
+        sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+        stored_name = f"{file_id}_{safe_name}"
+        (files_dir / stored_name).write_bytes(raw_bytes)
+        now = self.clock()
+        meta = {
+            "file_id": file_id,
+            "workspace_id": ws,
+            "from_executor_id": executor.principal_id,
+            "to_executor_id": target_id,
+            "to_display_name": target_name,
+            "filename": safe_name,
+            "stored_name": stored_name,
+            "size_bytes": len(raw_bytes),
+            "sha256": sha_hex,
+            "note": str(note or "").strip()[:500],
+            "task_id": str(task_id or "").strip(),
+            "created_at": now,
+            "downloaded_at": None,
+        }
+        (files_dir / f"{file_id}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return {
+            "executor_id": executor.principal_id,
+            "file_id": file_id,
+            "to_executor_id": target_id,
+            "to_display_name": target_name,
+            "filename": safe_name,
+            "size_bytes": len(raw_bytes),
+            "sha256": sha_hex,
+            "created_at": now,
+        }
+
+    def executor_list_agent_files(
+        self,
+        executor: Any,
+        *,
+        include_downloaded: bool = False,
+        direction: str = "inbox",
+    ) -> dict[str, Any]:
+        files_dir = self._agent_files_dir()
+        ws = executor.workspace_id
+        pid = executor.principal_id
+        want_sent = str(direction or "inbox").strip().lower() == "sent"
+        items: list[dict[str, Any]] = []
+        for meta_p in sorted(files_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if m.get("workspace_id") != ws:
+                continue
+            if want_sent:
+                if m.get("from_executor_id") != pid:
+                    continue
+            else:
+                if m.get("to_executor_id") != pid:
+                    continue
+                if not include_downloaded and m.get("downloaded_at"):
+                    continue
+            stored = m.get("stored_name") or ""
+            if not stored or not (files_dir / stored).is_file():
+                continue
+            items.append({
+                "file_id": m.get("file_id", ""),
+                "from_executor_id": m.get("from_executor_id", ""),
+                "to_executor_id": m.get("to_executor_id", ""),
+                "filename": m.get("filename", ""),
+                "size_bytes": int(m.get("size_bytes") or 0),
+                "sha256": m.get("sha256", ""),
+                "note": m.get("note", ""),
+                "task_id": m.get("task_id", ""),
+                "created_at": m.get("created_at", ""),
+                "downloaded_at": m.get("downloaded_at"),
+            })
+            if len(items) >= 50:
+                break
+        return {"executor_id": pid, "files": items}
+
+    def executor_download_agent_file(self, executor: Any, *, file_id: str) -> tuple[dict[str, Any], bytes]:
+        clean_id = str(file_id or "").strip()
+        if not re.fullmatch(r"af-[a-f0-9]{16}", clean_id):
+            raise InvalidOperation("invalid file_id", field="file_id")
+        files_dir = self._agent_files_dir()
+        meta_p = files_dir / f"{clean_id}.json"
+        if not meta_p.is_file():
+            raise NotFound("staged file not found or expired")
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if meta.get("workspace_id") != executor.workspace_id:
+            raise Forbidden("file belongs to another workspace")
+        if executor.principal_id not in (meta.get("to_executor_id"), meta.get("from_executor_id")):
+            raise Forbidden("file is addressed to another executor")
+        stored = str(meta.get("stored_name") or "")
+        data_p = (files_dir / stored).resolve()
+        if data_p.parent != files_dir.resolve() or not data_p.is_file():
+            raise NotFound("staged file payload missing")
+        raw = data_p.read_bytes()
+        if executor.principal_id == meta.get("to_executor_id") and not meta.get("downloaded_at"):
+            meta["downloaded_at"] = self.clock()
+            try:
+                meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+        return meta, raw
+
     def mobile_architecture(self) -> dict[str, Any]:
         """Real-time loop architecture, multi-device executor health, Auto-Reviewer stats, and live blockers."""
         from .executors import roster_details
@@ -1560,6 +1731,7 @@ class WorkbenchApp:
             return label or "其他节点"
 
         devices_map: dict[str, list[dict[str, Any]]] = {}
+        deskflow_by_device: dict[str, dict[str, Any]] = {}
         reviewer_agents: list[dict[str, Any]] = []
         for ag in roster:
             pid = ag.get("principal_id") or ""
@@ -1569,6 +1741,20 @@ class WorkbenchApp:
             is_rev = ("review" in pid.lower()) or ("reviewer" in dname.lower())
             active_tid = ag.get("active_task_id") or ""
             recent_run = ag.get("recent_run") or {}
+            df = ag.get("deskflow")
+            if isinstance(df, dict) and ag.get("online"):
+                prev = deskflow_by_device.get(grp)
+                if prev is None or (df.get("peer_connected") and not prev.get("peer_connected")):
+                    deskflow_by_device[grp] = {
+                        "device": grp,
+                        "core_up": bool(df.get("core_up")),
+                        "daemon_up": bool(df.get("daemon_up")),
+                        "bridge_up": bool(df.get("bridge_up")),
+                        "peer_connected": bool(df.get("peer_connected")),
+                        "role": str(df.get("role") or ""),
+                        "peer_ip": str(df.get("peer_ip") or ""),
+                        "version": str(df.get("version") or ""),
+                    }
             last_note = ""
             if isinstance(recent_run, dict):
                 err = str(recent_run.get("error") or recent_run.get("summary") or "").strip()
@@ -1696,10 +1882,51 @@ class WorkbenchApp:
             },
         ]
 
+        deskflow_nodes = [
+            deskflow_by_device[k]
+            for k in sorted(deskflow_by_device.keys(), key=lambda x: {"ThinkPad": 0, "JSCSR": 1}.get(x, 9))
+        ]
+        df_available = bool(deskflow_nodes)
+        df_linked = any(n["peer_connected"] for n in deskflow_nodes)
+        df_all_core = df_available and all(n["core_up"] for n in deskflow_nodes)
+        thinkpad_online = any(d["name"] == "ThinkPad" and d["online_count"] > 0 for d in devices_list)
+        jscsr_online = any(d["name"] == "JSCSR" and d["online_count"] > 0 for d in devices_list)
+        if not df_available:
+            df_status = "unknown"
+            df_summary = "等待双机上报 Deskflow 状态"
+        elif df_linked and df_all_core:
+            df_status = "ok"
+            ver_tag = next((n["version"] for n in deskflow_nodes if n["version"]), "")
+            df_summary = f"ThinkPad ⇄ JSCSR 已直连 (:24800)" + (f" · {ver_tag}" if ver_tag else "")
+        elif df_all_core:
+            df_status = "warn"
+            df_summary = "Deskflow 进程在线但双机未建立 :24800 连接"
+        else:
+            df_status = "error"
+            down_devs = [n["device"] for n in deskflow_nodes if not n["core_up"]]
+            df_summary = f"Deskflow 异常：{'/'.join(down_devs)} 核心未运行"
+        if df_available and thinkpad_online and jscsr_online and (not df_linked or not df_all_core):
+            blockers.append({
+                "wake_id": "",
+                "kind": "deskflow",
+                "where": "Deskflow 管路",
+                "task_id": "",
+                "title": "ThinkPad ⇄ JSCSR Deskflow 直连异常",
+                "reason": df_summary,
+                "at": now,
+            })
+
         return {
             "ok": True,
             "now": now,
             "devices": devices_list,
+            "deskflow": {
+                "available": df_available,
+                "linked": df_linked,
+                "status": df_status,
+                "summary": df_summary,
+                "nodes": deskflow_nodes,
+            },
             "loop_stages": loop_stages,
             "blockers": blockers[:10],
             "reviewer": {
@@ -2148,7 +2375,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if not host_api:
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             auth = self.headers.get("Authorization")
-            if route == "/v1/executor/send_owner_file":
+            if route in ("/v1/executor/send_owner_file", "/v1/executor/send_agent_file"):
                 executor = executors.resolve(app.db, auth)
                 if executor is None:
                     return self._send(401, {"code": "UNAUTHORIZED"})
@@ -2170,20 +2397,57 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     if len(raw_bytes) != length:
                         return self._send(400, {"code": "INCOMPLETE_UPLOAD", "message": "truncated upload body"})
                     filename = unquote(self.headers.get("X-File-Name") or "file.bin")
-                    caption = unquote(self.headers.get("X-Caption") or "")
-                    file_kind = (self.headers.get("X-File-Kind") or "document").strip()
                     tid = (self.headers.get("X-Task-Id") or "").strip()
-                    ikey = (self.headers.get("X-Idempotency-Key") or "").strip()
-                    result = app.executor_send_owner_file(
-                        executor,
-                        filename=filename,
-                        raw_bytes=raw_bytes,
-                        caption=caption,
-                        kind=file_kind,
-                        task_id=tid,
-                        idempotency_key=ikey,
-                    )
+                    if route == "/v1/executor/send_owner_file":
+                        caption = unquote(self.headers.get("X-Caption") or "")
+                        file_kind = (self.headers.get("X-File-Kind") or "document").strip()
+                        ikey = (self.headers.get("X-Idempotency-Key") or "").strip()
+                        result = app.executor_send_owner_file(
+                            executor,
+                            filename=filename,
+                            raw_bytes=raw_bytes,
+                            caption=caption,
+                            kind=file_kind,
+                            task_id=tid,
+                            idempotency_key=ikey,
+                        )
+                    else:
+                        to_exec = (self.headers.get("X-To-Executor") or "").strip()
+                        note = unquote(self.headers.get("X-Note") or "")
+                        result = app.executor_send_agent_file(
+                            executor,
+                            to_executor_id=to_exec,
+                            filename=filename,
+                            raw_bytes=raw_bytes,
+                            note=note,
+                            task_id=tid,
+                        )
                     return self._send(200, {"ok": True, "result": result})
+                except WorkbenchError as exc:
+                    return self._send(exc.http_status, {"error": exc.to_dict()})
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"code": "BAD_REQUEST", "message": str(exc)[:200]})
+            if route == "/v1/executor/download_agent_file":
+                executor = executors.resolve(app.db, auth)
+                if executor is None:
+                    return self._send(401, {"code": "UNAUTHORIZED"})
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 64_000:
+                        return self._send(413, {"code": "TOO_LARGE"})
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    meta, raw_bytes = app.executor_download_agent_file(executor, file_id=str(body.get("file_id") or ""))
+                    from urllib.parse import quote as _urlquote
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("X-File-Name", _urlquote(str(meta.get("filename") or "file.bin")))
+                    self.send_header("X-File-Sha256", str(meta.get("sha256") or ""))
+                    self.send_header("X-From-Executor", str(meta.get("from_executor_id") or ""))
+                    self.send_header("X-Executor-Id", executor.principal_id)
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                    return
                 except WorkbenchError as exc:
                     return self._send(exc.http_status, {"error": exc.to_dict()})
                 except (ValueError, TypeError) as exc:
@@ -2196,6 +2460,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/memory_search", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
+                "/v1/executor/list_agent_files",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
@@ -2235,6 +2500,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         from .audit_query import query as audit_query
                         result = audit_query(app.db, app.tasks, executor, body)
                         result["executor_id"] = executor.principal_id
+                    elif action == "list_agent_files":
+                        result = app.executor_list_agent_files(
+                            executor,
+                            include_downloaded=bool(body.get("include_downloaded")),
+                            direction=str(body.get("direction") or "inbox"),
+                        )
                     else:
                         key = body.get("idempotency_key")
                         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:

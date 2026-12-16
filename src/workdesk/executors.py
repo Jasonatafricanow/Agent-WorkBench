@@ -735,6 +735,7 @@ def roster_details(database, actor, *, now: str | None = None):
                 "repo_bindings": caps.get("repo_bindings") or hb.get("repos") or [],
                 "models_catalog": caps.get("models_catalog") or [],
                 "recent_run": caps.get("recent_run"),
+                "deskflow": caps.get("deskflow"),
             })
         return {"executor_id": actor.principal_id, "agents": agents}
 
