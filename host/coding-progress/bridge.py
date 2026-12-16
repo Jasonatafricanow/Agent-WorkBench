@@ -129,13 +129,13 @@ ALLOWED_ACTIONS = (
     "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
     "heartbeat", "ask_human", "request_approval", "submit_deliverable", "submit_review",
     "submit_triage", "memory_search", "memory_write", "task_query", "apply_approved_ops",
-    "resume_task",
+    "resume_task", "promote_session_task",
 )
 
 REMOTE_EXECUTOR = """import http.client,json,sys
 request=json.load(sys.stdin)
 action=request["action"]
-if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task"):
+if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task","promote_session_task"):
     sys.exit(2)
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
 client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),

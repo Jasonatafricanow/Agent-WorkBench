@@ -40,8 +40,8 @@ def server(agent):
             "Use save_checkpoint to persist cross-session resume context. If you need human input/decision or explicit approval for a risky action, "
             "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
             "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
-            "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework "
-            "(standing progress cards cannot submit deliverables or trigger Auto-Reviewer — never work around that with delegate_task; report directly to the owner to bind a real business task). "
+            "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
+            "Standing progress cards cannot submit deliverables or trigger Auto-Reviewer: if you worked interactively in a desktop/CLI session without a pre-created business task and the owner asks you to hand in, call promote_session_task(title, goal, child_task_ids=[...]) to promote this session into a standalone business task, bind local collector links, and immediately call submit_deliverable + report_progress(final=True) on the returned assignment_id. "
             "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
             "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
             "and work_memory_write at wrap-up to record key factual decisions/findings for future Runs. Only pass final=True on an explicitly assigned business task after verification. "
@@ -222,6 +222,52 @@ def server(agent):
                 "lease_seconds": int(lease_seconds),
             }
             res = http_call(config, agent, "resume_task", payload)
+            aid = res.get("assignment_id")
+            if session and aid:
+                with database(state_dir() / "outbox.sqlite") as db:
+                    db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, aid))
+            res["session_bound"] = bool(session and aid)
+            return res
+
+        @mcp.tool()
+        def promote_session_task(
+            title: str,
+            goal: str = "",
+            child_task_ids: list[str] | None = None,
+            session_id: str = "",
+            project_id: str = "",
+            priority: int = 2,
+            reason: str = "",
+            lease_seconds: int = 7200,
+        ) -> dict:
+            """Interactive-only: promote the current desktop/CLI session into a standalone WorkBench business task,
+            atomically bind local collector links so subsequent syncs route into this task instead of the standing card,
+            and optionally attach existing child/verification subtasks into this task's timeline.
+
+            Use this when the owner worked with you directly in a session without pre-creating a board task and asks
+            to hand in deliverables. Immediately use the returned `assignment_id` to call `submit_deliverable`
+            (with all 4 plain-Chinese boss brief fields) and `report_progress(final=True)`.
+            """
+            clean_title = (title or "").strip()
+            if len(clean_title) < 3:
+                raise ValueError("title must be at least 3 characters")
+            session = native_session(session_id)
+            config = settings()
+            key = digest(
+                "promote-session", agent, session or clean_title, clean_title,
+            )[:32]
+            payload = {
+                "idempotency_key": "prm-" + key,
+                "title": clean_title,
+                "goal": (goal or "").strip(),
+                "session_id": session,
+                "project_id": (project_id or "").strip(),
+                "child_task_ids": [str(x).strip() for x in (child_task_ids or []) if str(x).strip()],
+                "priority": int(priority),
+                "reason": (reason or "").strip(),
+                "lease_seconds": int(lease_seconds),
+            }
+            res = http_call(config, agent, "promote_session_task", payload)
             aid = res.get("assignment_id")
             if session and aid:
                 with database(state_dir() / "outbox.sqlite") as db:

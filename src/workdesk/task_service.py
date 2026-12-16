@@ -4082,6 +4082,206 @@ class _Batch:
             result.update(self._wait_on_delegate(parent_job, task_id, target, title, evidence))
         return result
 
+    def op_executor_promote_session(self, op: dict, evidence: str) -> dict:
+        """Promote an active interactive desktop session into a standalone WorkBench business task.
+
+        Eliminates the deadlock where an agent worked interactively in Desktop/CLI without a pre-created
+        board task and then had to ask the owner to manually create a task just to submit deliverables.
+        Guardrails:
+        - Executor channel only; title must not mimic a standing device progress card.
+        - Idempotent per (workspace_id, executor_id, session_id): repeated calls reuse the same task.
+        - Rate-limited (max 12 promoted tasks per executor per hour).
+        - Directly leases a fresh assignment (status='leased') so headless wake_runner never races it.
+        - Optionally links existing child/verification subtasks into the promoted task's dependency timeline.
+        """
+        from datetime import datetime, timedelta, timezone
+        from .executors import REPORT_WORK_CLASS
+
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        title = _text(op.get("title"), "title", required=True).strip()[:300]
+        if len(title) < 3:
+            raise InvalidOperation("title must be at least 3 characters", field="title")
+        if title.endswith(" 开发进度"):
+            raise InvalidOperation("promoted business task title must not end with ' 开发进度'", field="title")
+        goal = _text(op.get("goal"), "goal").strip()[:1200]
+        session_id = _text(op.get("session_id"), "session_id").strip()[:120]
+        reason = _text(op.get("reason"), "reason").strip()[:400]
+        project_id = _text(op.get("project_id"), "project_id").strip() or None
+        priority = int(op.get("priority", 2))
+        priority = max(0, min(4, priority))
+        lease_seconds = max(300, min(86400, int(op.get("lease_seconds", 7200))))
+        raw_children = op.get("child_task_ids") or []
+        if not isinstance(raw_children, list):
+            raise InvalidOperation("child_task_ids must be a list of task IDs", field="child_task_ids")
+        child_ids = [str(x).strip() for x in raw_children if str(x).strip()][:10]
+
+        now_dt = datetime.fromisoformat(self.now[:-1] + "+00:00") if self.now.endswith("Z") else datetime.fromisoformat(self.now)
+        lease_until = (now_dt + timedelta(seconds=lease_seconds)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        one_hour_ago = (now_dt - timedelta(hours=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        src_ref = f"session-promote:{self.actor.principal_id}:{session_id}" if session_id else f"session-promote:{self.actor.principal_id}:{self.s._new_id('sp')}"
+
+        # 1. Idempotent reuse if this session_id already promoted a non-cancelled task
+        reused = False
+        task_id = ""
+        if session_id:
+            prev = self.c.execute(
+                """SELECT t.id FROM task_events e
+                   JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
+                   WHERE e.workspace_id=? AND e.actor_id=? AND e.kind IN ('created','session_promoted') AND e.source_ref=?
+                     AND t.state <> 'CANCELLED'
+                   ORDER BY e.recorded_at DESC LIMIT 1""",
+                (self.ws, self.actor.principal_id, src_ref),
+            ).fetchone()
+            if prev is not None:
+                task_id = prev["id"]
+                reused = True
+
+        if not reused:
+            # Rate limit per executor per hour
+            recent_n = self.c.execute(
+                """SELECT COUNT(DISTINCT task_id) FROM task_events
+                   WHERE workspace_id=? AND actor_id=? AND kind IN ('created','session_promoted')
+                     AND source_ref LIKE ? AND recorded_at>=?""",
+                (self.ws, self.actor.principal_id, f"session-promote:{self.actor.principal_id}:%", one_hour_ago),
+            ).fetchone()[0]
+            if int(recent_n or 0) >= 12:
+                raise InvalidOperation("会话自动升格建单已达每小时上限（12单），请稍后再试或复用已有业务单")
+
+            owner_id = self.s._workspace(self.c, self.ws)["owner_id"]
+            full_goal = f"[由 {self.actor.principal_id} 交互会话升格建单]\n{goal}".strip() if goal else f"[由 {self.actor.principal_id} 交互会话升格建单]"
+            create_res = self.op_create_task({
+                "title": title,
+                "goal": full_goal,
+                "next_action": reason or "完成交付物整理并提交审单",
+                "state": "DOING",
+                "priority": priority,
+                "step_kind": "deliverable",
+                "project_id": project_id,
+                "assignee_id": owner_id,
+                "reason": reason or f"由交互会话 {session_id[:12] if session_id else ''} 自动升格为正式业务单",
+                "source_ref": src_ref,
+            }, evidence)
+            task_id = create_res["task_id"]
+
+            profile = self.c.execute(
+                "SELECT * FROM delegation_profiles WHERE workspace_id=? AND work_class=? AND status='active'",
+                (self.ws, REPORT_WORK_CLASS),
+            ).fetchone()
+            if profile is None:
+                profile = self.c.execute(
+                    "SELECT * FROM delegation_profiles WHERE workspace_id=? AND status='active' ORDER BY rowid LIMIT 1",
+                    (self.ws,),
+                ).fetchone()
+            if profile is None:
+                raise InvalidOperation("no active delegation profile for session promotion")
+            self.c.execute(
+                """INSERT INTO task_responsibilities(workspace_id,task_id,current_executor_id,profile_id,work_class,
+                     autonomy_level,effective_allowed_actions_json,effective_reversible_actions_json,
+                     effective_review_actions_json,effective_approval_conditions_json,profile_version,
+                     updated_by_principal_id,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (self.ws, task_id, self.actor.principal_id, profile["id"], profile["work_class"], "agent_supervised",
+                 profile["allowed_actions_json"], profile["reversible_actions_json"],
+                 profile["review_actions_json"], profile["mandatory_approval_conditions_json"],
+                 profile["version"], self.actor.principal_id, self.now),
+            )
+            self.c.execute(
+                """INSERT INTO responsibility_events(id,workspace_id,task_id,event_type,from_actor_id,to_actor_id,
+                     to_autonomy_level,profile_id,profile_version,actor_id,reason,occurred_at,recorded_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (self.s._new_id("resp"), self.ws, task_id, "delegated", self.actor.principal_id, self.actor.principal_id,
+                 "agent_supervised", profile["id"], profile["version"], self.actor.principal_id,
+                 reason or "交互会话升格并自认领", self.now, self.now),
+            )
+
+        # 2. Ensure an active leased assignment exists for this executor (never passes through pending)
+        existing_wake = self.c.execute(
+            """SELECT id FROM wake_events
+               WHERE workspace_id=? AND task_id=? AND status='leased'
+                 AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')
+               ORDER BY updated_at DESC LIMIT 1""",
+            (self.ws, task_id),
+        ).fetchone()
+        if existing_wake is not None:
+            wake_id = existing_wake["id"]
+            self.c.execute(
+                "UPDATE wake_events SET lease_until=?, updated_at=? WHERE workspace_id=? AND id=?",
+                (lease_until, self.now, self.ws, wake_id),
+            )
+        else:
+            rrow = self.c.execute(
+                "SELECT version FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                (self.ws, task_id),
+            ).fetchone()
+            resp_ver = int(rrow["version"]) if rrow else 1
+            wake_id = self.s._new_id("wake")
+            ev_id = self.event(
+                task_id, "session_promoted",
+                {"reason": reason or "交互会话升格为正式业务单并签发认领", "source_ref": src_ref},
+                evidence,
+                after={"executor_id": self.actor.principal_id, "session_id": session_id, "reused": reused},
+            )
+            self.c.execute(
+                """INSERT INTO wake_events(id,workspace_id,task_id,origin,origin_event_id,kind,source_ref,
+                     status,host_run_ref,lease_until,created_at,updated_at)
+                   VALUES(?,?,?,'workbench.assignment',?,'responsibility_changed',?,'leased',?,?,?,?)""",
+                (wake_id, self.ws, task_id, ev_id, src_ref,
+                 f"executor:{self.actor.principal_id}:{resp_ver}",
+                 lease_until, self.now, self.now),
+            )
+
+        # 3. Link child / verification subtasks cleanly into this task's timeline & dependencies
+        linked_children: list[dict[str, str]] = []
+        for cid in child_ids:
+            if cid == task_id or self._is_standing_card(cid):
+                continue
+            crow = self.c.execute(
+                "SELECT id, title, state FROM tasks WHERE workspace_id=? AND id=?",
+                (self.ws, cid),
+            ).fetchone()
+            if crow is None:
+                continue
+            already_dep = self.c.execute(
+                """SELECT id FROM dependencies
+                   WHERE workspace_id=? AND task_id=? AND related_task_id=?""",
+                (self.ws, task_id, cid),
+            ).fetchone()
+            if already_dep is None:
+                dep_id = self.s._new_id("dep")
+                dep_status = "resolved" if crow["state"] == "DONE" else "open"
+                self.c.execute(
+                    """INSERT INTO dependencies(id,workspace_id,task_id,kind,awaited_outcome,
+                         responsible_principal_id,related_task_id,status,resolved_source_ref,created_at,resolved_at)
+                       VALUES(?,?,?,'prerequisite_task',?,?,?,?,?,?,?)""",
+                    (dep_id, self.ws, task_id, f"关联子单：{crow['title']}",
+                     self.actor.principal_id, cid, dep_status,
+                     src_ref if dep_status == "resolved" else None,
+                     self.now, self.now if dep_status == "resolved" else None),
+                )
+                self.event(
+                    task_id, "subtask_linked",
+                    {"reason": f"将子单/实测单《{crow['title']}》纳入本单时间线", "source_ref": src_ref},
+                    evidence,
+                    after={"child_task_id": cid, "child_title": crow["title"], "child_state": crow["state"], "dependency_id": dep_id},
+                )
+                self.event(
+                    cid, "linked_to_parent",
+                    {"reason": f"作为子单纳入主线任务《{title}》({task_id})", "source_ref": src_ref},
+                    evidence,
+                    after={"parent_task_id": task_id, "parent_title": title},
+                )
+            linked_children.append({"task_id": cid, "title": crow["title"], "state": crow["state"]})
+
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "assignment_id": wake_id,
+            "reused": reused,
+            "linked_children": linked_children,
+            "executor_id": self.actor.principal_id,
+        }
+
     def op_request_deliverable_triage(self, op: dict, evidence: str) -> dict:
         """Owner triggers a lightweight read-only Agent to audit pending deliverables for obsolete/mergeable items."""
         from .executors import POOL_REVIEW

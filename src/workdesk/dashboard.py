@@ -393,6 +393,7 @@ KIND_LABELS = {
     "deliverable_brief_updated": "更新简报", "deliverable_superseded": "已覆盖归档",
     "executor_unavailable_fallback": "自动切流", "executor_run_failed": "执行异常",
     "executor_resumed": "交互接手",
+    "session_promoted": "会话升格建单", "subtask_linked": "关联子单", "linked_to_parent": "归入主线任务",
 }
 
 STEP_KIND_BADGES = {
