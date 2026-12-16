@@ -95,7 +95,7 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
     """Attach targeted Telegram inline controls matching the exact WorkBench notice kind."""
     if not isinstance(payload, dict):
         return None
-    if payload.get("kind") == "mr_proactive":
+    if payload.get("kind") in ("mr_proactive", "owner_file"):
         return None
     tid = str(payload.get("task_id") or task_id or "").strip()
     tid_ok = bool(tid and len(tid) <= 55)
@@ -206,6 +206,53 @@ def _multipart(fields: dict[str, str], files: list[tuple[str, str, bytes, str]])
     return b"".join(out), f"multipart/form-data; boundary={boundary}"
 
 
+def _safe_outbox_file(relpath: str, outbox_files_dir: Path | None) -> Path | None:
+    if not relpath or outbox_files_dir is None:
+        return None
+    name = str(relpath).strip()
+    if not name or "/" in name or "\\" in name or ".." in name or name in (".", ".."):
+        return None
+    try:
+        root = outbox_files_dir.resolve()
+        target = (root / name).resolve()
+        if target.parent != root or not target.is_file():
+            return None
+        return target
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def cleanup_outbox_files(attachments: list[dict], outbox_files_dir: Path | None, *, max_age_seconds: int = 86400) -> int:
+    """Remove delivered/failed disk-backed attachment files and opportunistically sweep stale >24h files."""
+    if outbox_files_dir is None:
+        return 0
+    removed = 0
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        p = _safe_outbox_file(str(att.get("disk_relpath") or ""), outbox_files_dir)
+        if p is not None:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    try:
+        if outbox_files_dir.is_dir():
+            cutoff = time.time() - max_age_seconds
+            for entry in outbox_files_dir.iterdir():
+                if entry.is_file():
+                    try:
+                        if entry.stat().st_mtime < cutoff:
+                            entry.unlink(missing_ok=True)
+                            removed += 1
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return removed
+
+
 def tg_send_with_attachments(
     bot_token: str,
     chat_id: str,
@@ -215,6 +262,7 @@ def tg_send_with_attachments(
     proxy: str = "",
     reply_markup: dict | None = None,
     sent_ids: list[str] | None = None,
+    outbox_files_dir: Path | None = None,
 ) -> str:
     opener = _tg_opener(proxy)
     first_id = ""
@@ -231,7 +279,17 @@ def tg_send_with_attachments(
         filename = att.get("name") or ""
         data: bytes | None = None
         suffix = ""
-        if att.get("bytes_b64"):
+        if att.get("disk_relpath"):
+            resolved = _safe_outbox_file(str(att["disk_relpath"]), outbox_files_dir)
+            if resolved is not None:
+                try:
+                    data = resolved.read_bytes()
+                    if not filename:
+                        filename = resolved.name
+                    suffix = Path(filename).suffix.lower() or resolved.suffix.lower()
+                except OSError:
+                    data = None
+        if data is None and att.get("bytes_b64"):
             try:
                 data = base64.b64decode(att["bytes_b64"], validate=True)
                 if not filename:
@@ -271,7 +329,7 @@ def tg_send_with_attachments(
             headers={"Content-Type": content_type},
         )
         try:
-            with opener.open(req, timeout=30) as resp:
+            with opener.open(req, timeout=120 if len(data) > 512_000 else 30) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
                 if not result.get("ok"):
                     raise RuntimeError("telegram api returned ok=false")
@@ -303,8 +361,8 @@ def tg_send_with_attachments(
 
 
 def format_telegram_text(payload: dict, text: str) -> str:
-    """Format outbound Telegram text; Mind-Runtime proactive messages omit the [WorkBench] prefix."""
-    if isinstance(payload, dict) and payload.get("kind") == "mr_proactive":
+    """Format outbound Telegram text; Mind-Runtime proactive messages and direct owner files omit the [WorkBench] prefix."""
+    if isinstance(payload, dict) and payload.get("kind") in ("mr_proactive", "owner_file"):
         return text
     return f"[WorkBench]\n{text}"
 

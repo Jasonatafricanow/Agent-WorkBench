@@ -12,7 +12,7 @@ try:
 except ImportError:  # MCP Python SDK 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer
 
-from bridge import AGENTS, database, digest, http_call, principals, settings, state_dir
+from bridge import AGENTS, database, digest, http_call, principals, settings, state_dir, upload_owner_file
 
 
 def server(agent):
@@ -49,6 +49,7 @@ def server(agent):
             "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
             "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
+            "When the owner asks you to send a local build artifact (such as an APK, zip, PDF, or screenshot up to 50 MB) to their Telegram via Xiyue, call send_file_to_owner(file_path, caption) directly — it streams through WorkBench to Xiyue's Telegram delivery queue without needing SSH keys or hitting the 260 KB JSON attachment cap. "
             "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
             "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes; "
             "always explicitly record key human decisions/tradeoffs/hold conditions as 【主人决策】 in task progress/state so future sessions never forget."))
@@ -552,6 +553,27 @@ def server(agent):
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "submit_deliverable", payload)
+
+    @mcp.tool()
+    def send_file_to_owner(file_path: str, caption: str = "", kind: str = "document",
+                           task_id: str = "", send_id: str = "") -> dict:
+        """Send a local file (APK, zip, PDF, image, report — up to 50 MB) directly to the owner's Telegram via Xiyue.
+        Streams raw binary through WorkBench to NAS outbox delivery (no SSH key needed, no 260 KB base64 cap).
+        kind: 'document' (default, keeps original filename & quality) or 'photo'."""
+        config = settings()
+        p = Path(file_path).expanduser().resolve()
+        if not p.is_file():
+            raise ValueError(f"file not found: {file_path}")
+        key = send_id.strip() or digest("send-file", agent, p.name, str(p.stat().st_size), caption.strip())[:32]
+        return upload_owner_file(
+            config,
+            agent,
+            str(p),
+            caption=caption.strip(),
+            kind=(kind or "document").strip().lower(),
+            task_id=task_id.strip(),
+            idempotency_key=key,
+        )
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",
