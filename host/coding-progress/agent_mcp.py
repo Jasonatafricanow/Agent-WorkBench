@@ -12,7 +12,10 @@ try:
 except ImportError:  # MCP Python SDK 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer
 
-from bridge import AGENTS, database, digest, http_call, principals, settings, state_dir, upload_owner_file
+from bridge import (
+    AGENTS, database, digest, download_agent_file, http_call, principals,
+    settings, state_dir, upload_agent_file, upload_owner_file,
+)
 
 
 def server(agent):
@@ -50,6 +53,7 @@ def server(agent):
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
             "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
             "When the owner asks you to send a local build artifact (such as an APK, zip, PDF, or screenshot up to 50 MB) to their Telegram via Xiyue, call send_file_to_owner(file_path, caption) directly — it streams through WorkBench to Xiyue's Telegram delivery queue without needing SSH keys or hitting the 260 KB JSON attachment cap. "
+            "To transfer files (up to 50 MB, e.g. APKs, MSI installers, weights, build packages) between devices/agents (ThinkPad <-> JSCSR) WITHOUT touching the user's Windows clipboard (Deskflow/DeskBridge), call send_file_to_agent(to_executor_id, file_path, note) on the sender and list_inbox_files() + download_inbox_file(file_id) on the receiver. "
             "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
             "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes; "
             "always explicitly record key human decisions/tradeoffs/hold conditions as 【主人决策】 in task progress/state so future sessions never forget."))
@@ -574,6 +578,33 @@ def server(agent):
             task_id=task_id.strip(),
             idempotency_key=key,
         )
+
+    @mcp.tool()
+    def send_file_to_agent(to_executor_id: str, file_path: str, note: str = "", task_id: str = "") -> dict:
+        """Send a local file (up to 50 MB) to another registered WorkBench executor (e.g. ThinkPad <-> JSCSR) via NAS staging.
+        Never touches the user's Windows clipboard (Deskflow/DeskBridge stays exclusively for human Ctrl+C/V).
+        Get `to_executor_id` from list_agents; the receiving agent fetches it with list_inbox_files + download_inbox_file."""
+        return upload_agent_file(
+            settings(),
+            agent,
+            to_executor_id=to_executor_id.strip(),
+            file_path=file_path,
+            note=note.strip(),
+            task_id=task_id.strip(),
+        )
+
+    @mcp.tool()
+    def list_inbox_files(include_downloaded: bool = False, direction: str = "inbox") -> dict:
+        """List files staged for this executor by peer devices/agents (direction='inbox' or 'sent')."""
+        return http_call(settings(), agent, "list_agent_files", {
+            "include_downloaded": bool(include_downloaded),
+            "direction": (direction or "inbox").strip().lower(),
+        })
+
+    @mcp.tool()
+    def download_inbox_file(file_id: str, dest_dir: str = "") -> dict:
+        """Download a staged peer file by file_id into %LOCALAPPDATA%/AgentWorkBench/inbox (or dest_dir) with SHA-256 verification."""
+        return download_agent_file(settings(), agent, file_id.strip(), dest_dir=dest_dir.strip() or None)
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",
