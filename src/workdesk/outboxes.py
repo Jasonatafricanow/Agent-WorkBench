@@ -191,7 +191,8 @@ class DeliveryOutbox:
                delivered_at: str | None = None,
                fail_reason: str | None = None,
                retry_after_seconds: int | None = None,
-               max_retries: int = 5) -> None:
+               max_retries: int = 5,
+               consume_attempt: bool = True) -> None:
         # "simulated": a local CLI run printed it; nothing was delivered, so it can never serve as a receipt.
         # "retry": definite pre-delivery failure (e.g. proxy refused / HTTP 429/5xx); re-queue with backoff up to max_retries.
         if status not in ("sent", "failed", "unknown", "simulated", "cancelled", "retry"):
@@ -211,14 +212,22 @@ class DeliveryOutbox:
                 if row is None or row["status"] != "leased":
                     return
                 attempts = int(row["attempts"] or 0)
-                if attempts < max(1, int(max_retries)):
+                if not consume_attempt or attempts < max(1, int(max_retries)):
                     delay_s = max(5, min(3600, int(retry_after_seconds if retry_after_seconds is not None else 30)))
-                    conn.execute(
-                        """UPDATE delivery_outbox
-                           SET status='pending', lease_until=NULL, not_before=?, updated_at=?
-                           WHERE workspace_id=? AND id=? AND status='leased'""",
-                        (_plus(now, delay_s), now, workspace_id, delivery_id),
-                    )
+                    if not consume_attempt:
+                        conn.execute(
+                            """UPDATE delivery_outbox
+                               SET status='pending', attempts=MAX(0, attempts-1), lease_until=NULL, not_before=?, updated_at=?
+                               WHERE workspace_id=? AND id=? AND status='leased'""",
+                            (_plus(now, delay_s), now, workspace_id, delivery_id),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE delivery_outbox
+                               SET status='pending', lease_until=NULL, not_before=?, updated_at=?
+                               WHERE workspace_id=? AND id=? AND status='leased'""",
+                            (_plus(now, delay_s), now, workspace_id, delivery_id),
+                        )
                     return
                 status = "failed"
             effective_delivered_at = (delivered_at or now) if status == "sent" else None

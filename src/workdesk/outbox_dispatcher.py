@@ -581,18 +581,30 @@ def dispatch_once(
         else []
     )
     eff_statebar = statebar_bridge
-    if eff_statebar is None and (
-        os.environ.get("WORKBENCH_STATEBAR_URL", "").strip()
-        or os.environ.get("WORKBENCH_BUS_URL", "").strip()
-    ):
-        from .statebar_bridge import StatebarBridge
-        eff_statebar = StatebarBridge()
     dnd_state: dict[str, Any] | None = None
     if eff_statebar is not None and claimed:
         try:
             dnd_state = eff_statebar.read_dnd_state()
         except Exception:  # noqa: BLE001
             dnd_state = None
+    elif claimed:
+        # Query the WorkBench server first so pushed snapshots (/v1/statebar/push) are visible across containers/processes.
+        try:
+            dnd_resp = _wb_post(wb_url, wb_token, "/v1/statebar/dnd", {"workspace_id": workspace})
+            res_dnd = dnd_resp.get("result") if isinstance(dnd_resp, dict) else None
+            if isinstance(res_dnd, dict) and res_dnd.get("available"):
+                dnd_state = res_dnd
+        except Exception:  # noqa: BLE001
+            dnd_state = None
+        if dnd_state is None and (
+            os.environ.get("WORKBENCH_STATEBAR_URL", "").strip()
+            or os.environ.get("WORKBENCH_BUS_URL", "").strip()
+        ):
+            from .statebar_bridge import StatebarBridge
+            try:
+                dnd_state = StatebarBridge().read_dnd_state()
+            except Exception:  # noqa: BLE001
+                dnd_state = None
     sent, failed, deferred = 0, 0, 0
     for item in claimed:
         did = item["delivery_id"]
@@ -622,6 +634,7 @@ def dispatch_once(
                     "status": "retry",
                     "fail_reason": defer_reason,
                     "retry_after_seconds": 600,
+                    "consume_attempt": False,
                 })
                 deferred += 1
                 continue
