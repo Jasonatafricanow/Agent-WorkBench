@@ -80,8 +80,9 @@ Optional Compose profiles:
 |---|---|---|
 | **Published ports** | `mr-mem`, `mind-runtime`, `workbench` | `STACK_BIND_HOST` (`127.0.0.1`), `WORKBENCH_PORT` (`8790`), `WORKBENCH_LAN_PORT` (`8791`), `MRMEM_PORT` (`8880`), `MIND_RUNTIME_PORT` (`8881`) |
 | **Navigation & branding** | `workbench` (`deploy/Dockerfile`) | `WORKBENCH_HUB_TITLE`, `WORKBENCH_NAV_LINKS_JSON`, `WORKBENCH_ASSISTANT_NAME` |
-| **MR-Mem bridge** | `workbench` | `MRMEM_URL`, `MRMEM_TOKEN`, `WORKBENCH_MRMEM_API_MODE` (default `v2` for MR-Mem v0.2 `/add` + `/search`; set to `legacy` when targeting a legacy `mrmem-vector` `/upsert` endpoint) |
-| **Telegram outbox delivery** | `workbench-outbox` (`workdesk dispatch-outbox --interval-seconds 15`) | `WORKBENCH_BOT_TOKENS_JSON`, `TG_BOT_TOKEN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_PROXY` (flushes Mind-Runtime delivery callbacks even when no Telegram bot token is configured) |
+| **MR-Mem bridge** | `workbench` | `MRMEM_URL`, `MRMEM_TOKEN`, `WORKBENCH_MRMEM_API_MODE` (`v2` default for MR-Mem v0.2 `/add` + `/search`, `truespan_v41` for TrueSpan v4.1, or `legacy` for legacy `mrmem-vector`) |
+| **Telegram outbox delivery** | `workbench-outbox` (`workdesk dispatch-outbox --interval-seconds 15`) | `WORKBENCH_BOT_TOKENS_JSON`, `TG_BOT_TOKEN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_PROXY`, `WORKBENCH_TG_DEFAULT_COLLAPSE` (`1`, sends multi-line notices collapsed by default with on-demand expand; flushes Mind-Runtime callbacks even without a Telegram token) |
+| **Statebar bridge** | `workbench` / `workbench-outbox` | `WORKBENCH_STATEBAR_URL`, `WORKBENCH_STATEBAR_TOKEN`, `WORKBENCH_STATEBAR_SUBJECT` (`default-user`), `WORKBENCH_BUS_URL`, `WORKBENCH_BUS_TOKEN` (optional; human-only outbound probes + inbound DND throttling) |
 | **Proactive companion daemon** | `wb-mr-companion` (`Dockerfile.companion`) | `MR_AGENT_ID` (`assistant`), `MR_PULSE_INTERVAL_MS` (`60000`), `MR_COMPANION_LLM_BASE_URL`, `MR_COMPANION_LLM_API_KEY`, `MR_COMPANION_LLM_MODEL`, `MR_COMPANION_TEMPLATE_FALLBACK` (`0`); supports single-shot check `node host/mind-runtime-companion/daemon.mjs --once` |
 
 ## What it owns, and what it does not
