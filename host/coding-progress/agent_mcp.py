@@ -52,7 +52,7 @@ def server(agent):
             "tokens over a shell. To read other tasks use task_query (needs the owner's audit_read grant); to change anything outside your "
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
             "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
-            "When the owner asks you to send a local build artifact (such as an APK, zip, PDF, or screenshot up to 50 MB) to their Telegram via Xiyue, call send_file_to_owner(file_path, caption) directly — it streams through WorkBench to Xiyue's Telegram delivery queue without needing SSH keys or hitting the 260 KB JSON attachment cap. "
+            "When the owner asks you to send a local build artifact (such as an APK, zip, PDF, or screenshot up to 50 MB) to their Telegram via the companion bot, call send_file_to_owner(file_path, caption) directly — it streams through WorkBench to the companion bot's Telegram delivery queue without needing SSH keys or hitting the 260 KB JSON attachment cap. "
             "To transfer files (up to 50 MB, e.g. APKs, MSI installers, weights, build packages) between devices/agents (ThinkPad <-> JSCSR) WITHOUT touching the user's Windows clipboard (Deskflow/DeskBridge), call send_file_to_agent(to_executor_id, file_path, note) on the sender and list_inbox_files() + download_inbox_file(file_id) on the receiver. "
             "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
             "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes; "
@@ -113,24 +113,6 @@ def server(agent):
             "project_id": (project_id or "").strip(),
             "query": (query or "").strip(),
             "limit": int(limit),
-        })
-
-    @mcp.tool()
-    def merge_my_tasks(source_task_id: str, target_task_id: str, reason: str = "", merge_id: str = "") -> dict:
-        """Merge a self-owned, unaccepted duplicate/draft task (`source_task_id`) into an open target task
-        (`target_task_id`) in the same project. Coalesces matching-slot deliverables into a bumped revision and
-        supersedes stale pending reviews. Cross-owner, cross-project, or ACCEPTED-deliverable merges stay with
-        the owner / secretary triage."""
-        src = (source_task_id or "").strip()
-        tgt = (target_task_id or "").strip()
-        if not src or not tgt:
-            raise ValueError("source_task_id and target_task_id are required")
-        key = (merge_id or "").strip() or digest("merge-my", agent, src, tgt, reason.strip())[:32]
-        return http_call(settings(), agent, "merge_tasks", {
-            "idempotency_key": "mrg-" + key,
-            "source_task_id": src,
-            "target_task_id": tgt,
-            "reason": (reason or "").strip(),
         })
 
     @mcp.tool()
@@ -277,6 +259,24 @@ def server(agent):
             return http_call(config, agent, "submit_triage", payload)
 
         return mcp
+
+    @mcp.tool()
+    def merge_my_tasks(source_task_id: str, target_task_id: str, reason: str = "", merge_id: str = "") -> dict:
+        """Merge a self-owned, unaccepted duplicate/draft task (`source_task_id`) into an open target task
+        (`target_task_id`) in the same project. Coalesces matching-slot deliverables into a bumped revision and
+        supersedes stale pending reviews. Cross-owner, cross-project, or ACCEPTED-deliverable merges stay with
+        the owner / secretary triage."""
+        src = (source_task_id or "").strip()
+        tgt = (target_task_id or "").strip()
+        if not src or not tgt:
+            raise ValueError("source_task_id and target_task_id are required")
+        key = (merge_id or "").strip() or digest("merge-my", agent, src, tgt, reason.strip())[:32]
+        return http_call(settings(), agent, "merge_tasks", {
+            "idempotency_key": "mrg-" + key,
+            "source_task_id": src,
+            "target_task_id": tgt,
+            "reason": (reason or "").strip(),
+        })
 
     is_headless = bool(
         os.environ.get("WORKBENCH_HEADLESS")
@@ -730,7 +730,7 @@ def server(agent):
     @mcp.tool()
     def send_file_to_owner(file_path: str, caption: str = "", kind: str = "document",
                            task_id: str = "", send_id: str = "") -> dict:
-        """Send a local file (APK, zip, PDF, image, report — up to 50 MB) directly to the owner's Telegram via Xiyue.
+        """Send a local file (APK, zip, PDF, image, report — up to 50 MB) directly to the owner's Telegram via the companion bot.
         Streams raw binary through WorkBench to NAS outbox delivery (no SSH key needed, no 260 KB base64 cap).
         kind: 'document' (default, keeps original filename & quality) or 'photo'."""
         config = settings()

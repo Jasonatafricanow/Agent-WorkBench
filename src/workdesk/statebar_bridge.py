@@ -103,8 +103,8 @@ class StatebarBridge:
             bus_token if bus_token is not None else os.environ.get("WORKBENCH_BUS_TOKEN", "")
         ).strip()
         self._subject_id = (
-            subject_id if subject_id is not None else os.environ.get("WORKBENCH_STATEBAR_SUBJECT", "xiyue-user")
-        ).strip() or "xiyue-user"
+            subject_id if subject_id is not None else os.environ.get("WORKBENCH_STATEBAR_SUBJECT", "default-user")
+        ).strip() or "default-user"
         self._clock = clock
         self._timeout = float(timeout_seconds)
         self._cache_ttl = float(cache_ttl_seconds)

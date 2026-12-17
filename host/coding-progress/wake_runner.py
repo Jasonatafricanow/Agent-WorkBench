@@ -247,7 +247,7 @@ def build_review_prompt(agent, job):
         "   - `boss_why`：为什么做这件事（起因/痛点，一句人话）\n"
         "   - `boss_what`：实际做了什么改动（一句人话，严禁内部函数名/文件路径/git hash/dlv编号）\n"
         "   - `boss_blocker`：卡在什么点或遗留风险（没卡就留空字符串 `\"\"`，首页会自动隐藏！）\n"
-        "   - `boss_verify`：完成了什么 + 老板 10 秒内怎么亲自试一下就能验收（例：`已上线生图工具，给溪月发“画一张海边自拍试试”，出图正常即可点签收`）\n"
+        "   - `boss_verify`：完成了什么 + 老板 10 秒内怎么亲自试一下就能验收（例：`已上线生图工具，给助手 Bot 发“画一张海边自拍试试”，出图正常即可点签收`）\n"
         "   - `summary` 与 `issues` 严禁写“全程保持只读 / 触发 soft_timeout / 进入收尾回合”这类内部运行流水账。",
         f"5. 核验完毕后必须调用 `submit_review(assignment_id='{aid}', verdict='passed'|'conditional'|'failed', summary='...', boss_why='...', boss_what='...', boss_blocker='', boss_verify='...', checks=[{{'item':'...','result':'pass'|'warn'|'fail'|'unknown','evidence':'...'}}], issues=[{{'severity':'high'|'medium'|'low','title':'...','detail':'...'}}], report_ref='...', reviewer_model='{rec_model}')` 结束审核。",
     ])

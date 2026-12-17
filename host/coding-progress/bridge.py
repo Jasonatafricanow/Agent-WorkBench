@@ -129,17 +129,19 @@ ALLOWED_ACTIONS = (
     "inbox", "claim", "report", "roster", "handoff", "delegate", "checkpoint",
     "heartbeat", "ask_human", "request_approval", "submit_deliverable", "submit_review",
     "submit_triage", "memory_search", "memory_write", "task_query", "apply_approved_ops",
-    "resume_task", "promote_session_task", "list_agent_files",
+    "resume_task", "promote_session_task", "find_active_tasks", "merge_tasks",
+    "interactive_close", "pipeline_trace", "pipeline_explain",
+    "full_triage_packet", "submit_full_triage", "list_agent_files",
 )
 
-REMOTE_EXECUTOR = """import http.client,json,sys
+REMOTE_EXECUTOR = f"""import http.client,json,sys
 request=json.load(sys.stdin)
 action=request["action"]
-if action not in ("inbox","claim","report","roster","handoff","delegate","checkpoint","heartbeat","ask_human","request_approval","submit_deliverable","submit_review","submit_triage","memory_search","memory_write","task_query","apply_approved_ops","resume_task","promote_session_task","list_agent_files"):
+if action not in ({",".join(json.dumps(a) for a in ALLOWED_ACTIONS)}):
     sys.exit(2)
 client=http.client.HTTPConnection("127.0.0.1",8790,timeout=12)
 client.request("POST","/v1/executor/"+action,body=json.dumps(request["data"]).encode(),
-               headers={"Authorization":"Bearer "+request["token"],"Content-Type":"application/json"})
+               headers={{"Authorization":"Bearer "+request["token"],"Content-Type":"application/json"}})
 response=client.getresponse()
 print(json.dumps([response.status,json.load(response)]))
 client.close()
@@ -195,108 +197,169 @@ client.close()
 """
 
 
-def upload_agent_file(config, agent, to_executor_id, file_path, note="", task_id=""):
-    """Stream a local file (<= 50 MB) to WorkBench /v1/executor/send_agent_file for another executor (zero clipboard touch)."""
-    from urllib.parse import quote, urlsplit
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
+
+def _require_executor(config, agent):
     expected = principals(config).get(client_name(agent))
     if not expected:
         raise ValueError("unknown executor")
+    return expected
+
+
+def _validate_workbench_url(config):
+    from urllib.parse import urlsplit
+
+    url = config["url"].rstrip("/")
+    parsed = urlsplit(url)
+    is_loopback = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+    if (parsed.scheme != "https" and not is_loopback) or parsed.username or parsed.password:
+        raise ValueError("WorkBench requires loopback HTTP or HTTPS")
+    return url
+
+
+def _extract_error_detail(envelope):
+    if not isinstance(envelope, dict):
+        return ""
+    err_obj = envelope.get("error")
+    if isinstance(err_obj, dict) and err_obj.get("message"):
+        return str(err_obj["message"])
+    if envelope.get("message"):
+        return str(envelope["message"])
+    return ""
+
+
+def _read_http_error_detail(exc):
+    try:
+        raw = exc.read(4096) or b""
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return text[:200]
+    return _extract_error_detail(parsed) or text[:200]
+
+
+def _run_ssh_python(remote, script, payload, *, connect_timeout=8, timeout=150, include_stderr=True):
+    ssh = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"ConnectTimeout={connect_timeout}",
+    ]
+    if remote.get("identity_file"):
+        ssh += ["-i", remote["identity_file"]]
+    ssh += [remote["target"], "python3 -c " + shlex.quote(script)]
+    try:
+        proc = subprocess.run(
+            ssh,
+            input=payload,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise TransportError("ssh") from None
+    if proc.returncode:
+        detail = proc.stderr.decode("utf-8", "replace")[:200] if include_stderr else ""
+        raise TransportError("ssh", detail)
+    return proc.stdout
+
+
+def _http_post_json(config, route, body, headers, *, timeout=15):
+    req = Request(_validate_workbench_url(config) + route, data=body, headers=headers)
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=timeout) as resp:
+            return resp.status, json.load(resp)
+    except HTTPError as exc:
+        raise TransportError(exc.code, _read_http_error_detail(exc)) from None
+    except (OSError, ValueError, TypeError):
+        raise TransportError("connection") from None
+
+
+def _unwrap_envelope(status, envelope, expected, *, allow_missing_executor=False):
+    if status != 200:
+        raise TransportError(status, _extract_error_detail(envelope))
+    result = envelope["result"]
+    eid = result.get("executor_id")
+    if eid != expected and not (allow_missing_executor and eid is None):
+        raise TransportError("executor mismatch")
+    return result
+
+
+def _read_upload_file(file_path, *, limit_label="50 MB"):
     p = Path(file_path).expanduser().resolve()
     if not p.is_file():
         raise ValueError(f"file not found: {file_path}")
     size = p.stat().st_size
     if size <= 0:
         raise ValueError("file is empty")
-    if size > 50 * 1024 * 1024:
-        raise ValueError(f"file exceeds 50 MB limit ({size} bytes)")
-    raw = p.read_bytes()
+    if size > MAX_UPLOAD_BYTES:
+        raise ValueError(f"file exceeds {limit_label} limit ({size} bytes)")
+    return p.name, p.read_bytes()
+
+
+def _upload_file(config, agent, route, file_path, *, ssh_meta, http_headers, limit_label="50 MB"):
+    from urllib.parse import quote
+
+    expected = _require_executor(config, agent)
+    filename, raw = _read_upload_file(file_path, limit_label=limit_label)
     token = credential(agent)
     if "ssh" in config:
-        remote = config["ssh"]
-        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ConnectTimeout=8"]
-        if remote.get("identity_file"):
-            ssh += ["-i", remote["identity_file"]]
-        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_UPLOAD)]
-        header_line = json.dumps({
-            "route": "/v1/executor/send_agent_file",
-            "token": token,
-            "to_executor_id": str(to_executor_id or "").strip(),
-            "filename": p.name,
-            "note": str(note or "")[:500],
-            "task_id": str(task_id or ""),
-        }, ensure_ascii=False).encode("utf-8") + b"\n"
+        meta = {"route": route, "token": token, "filename": filename, **ssh_meta}
+        header_line = json.dumps(meta, ensure_ascii=False).encode("utf-8") + b"\n"
+        stdout = _run_ssh_python(config["ssh"], REMOTE_FILE_UPLOAD, header_line + raw, connect_timeout=8, timeout=150)
         try:
-            proc = subprocess.run(ssh, input=header_line + raw, capture_output=True, timeout=150,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            raise TransportError("ssh") from None
-        if proc.returncode:
-            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
-        try:
-            status, envelope = json.loads(proc.stdout)
+            status, envelope = json.loads(stdout)
         except (ValueError, TypeError):
             raise TransportError("response") from None
     else:
-        url = config["url"].rstrip("/")
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
-            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
         hdrs = {
             "Authorization": "Bearer " + token,
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(raw)),
-            "X-To-Executor": str(to_executor_id or "").strip(),
-            "X-File-Name": quote(p.name),
-            "X-Note": quote(str(note or "")[:500]),
-            "X-Task-Id": str(task_id or ""),
+            "X-File-Name": quote(filename),
+            **http_headers,
         }
-        req = Request(url + "/v1/executor/send_agent_file", data=raw, headers=hdrs)
-        try:
-            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
-                status, envelope = resp.status, json.load(resp)
-        except HTTPError as exc:
-            raise TransportError(exc.code, (exc.read(1024) or b"").decode("utf-8", "replace")[:200]) from None
-        except OSError:
-            raise TransportError("connection") from None
-    if status != 200:
-        detail = ""
-        if isinstance(envelope, dict):
-            err_obj = envelope.get("error")
-            detail = str((err_obj.get("message") if isinstance(err_obj, dict) else None) or envelope.get("message") or "")
-        raise TransportError(status, detail)
-    result = envelope["result"]
-    if result.get("executor_id") != expected:
-        raise TransportError("executor mismatch")
-    return result
+        status, envelope = _http_post_json(config, route, raw, hdrs, timeout=150)
+    return _unwrap_envelope(status, envelope, expected)
+
+
+def upload_agent_file(config, agent, to_executor_id, file_path, note="", task_id=""):
+    """Stream a local file (<= 50 MB) to WorkBench /v1/executor/send_agent_file for another executor (zero clipboard touch)."""
+    from urllib.parse import quote
+
+    target = str(to_executor_id or "").strip()
+    clean_note = str(note or "")[:500]
+    clean_tid = str(task_id or "")
+    return _upload_file(
+        config,
+        agent,
+        "/v1/executor/send_agent_file",
+        file_path,
+        ssh_meta={"to_executor_id": target, "note": clean_note, "task_id": clean_tid},
+        http_headers={"X-To-Executor": target, "X-Note": quote(clean_note), "X-Task-Id": clean_tid},
+    )
 
 
 def download_agent_file(config, agent, file_id, dest_dir=None):
     """Download a staged peer file from WorkBench to local inbox (or dest_dir) and verify SHA-256."""
-    from urllib.parse import unquote, urlsplit
+    from urllib.parse import unquote
 
-    expected = principals(config).get(client_name(agent))
-    if not expected:
-        raise ValueError("unknown executor")
+    expected = _require_executor(config, agent)
     token = credential(agent)
     if "ssh" in config:
-        remote = config["ssh"]
-        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ConnectTimeout=8"]
-        if remote.get("identity_file"):
-            ssh += ["-i", remote["identity_file"]]
-        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_DOWNLOAD)]
+        payload = json.dumps({"token": token, "file_id": file_id}).encode("utf-8")
+        stdout = _run_ssh_python(config["ssh"], REMOTE_FILE_DOWNLOAD, payload, connect_timeout=8, timeout=150)
+        if b"\n" not in stdout:
+            raise TransportError("ssh", "malformed download header")
+        hdr_raw, raw = stdout.split(b"\n", 1)
         try:
-            proc = subprocess.run(ssh, input=json.dumps({"token": token, "file_id": file_id}).encode("utf-8"),
-                                  capture_output=True, timeout=150,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            raise TransportError("ssh") from None
-        if proc.returncode or b"\n" not in proc.stdout:
-            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
-        hdr_raw, raw = proc.stdout.split(b"\n", 1)
-        hdr = json.loads(hdr_raw.decode("utf-8"))
+            hdr = json.loads(hdr_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, TypeError):
+            raise TransportError("response") from None
         if hdr.get("status") != 200:
             raise TransportError(hdr.get("status", "error"), hdr.get("error", ""))
         filename = hdr.get("filename") or f"{file_id}.bin"
@@ -305,13 +368,11 @@ def download_agent_file(config, agent, file_id, dest_dir=None):
         if hdr.get("executor_id") != expected:
             raise TransportError("executor mismatch")
     else:
-        url = config["url"].rstrip("/")
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
-            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
-        req = Request(url + "/v1/executor/download_agent_file",
-                      data=json.dumps({"file_id": file_id}).encode("utf-8"),
-                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        req = Request(
+            _validate_workbench_url(config) + "/v1/executor/download_agent_file",
+            data=json.dumps({"file_id": file_id}).encode("utf-8"),
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        )
         try:
             with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
                 raw = resp.read()
@@ -321,7 +382,7 @@ def download_agent_file(config, agent, file_id, dest_dir=None):
                 if resp.headers.get("X-Executor-Id") != expected:
                     raise TransportError("executor mismatch")
         except HTTPError as exc:
-            raise TransportError(exc.code, (exc.read(1024) or b"").decode("utf-8", "replace")[:200]) from None
+            raise TransportError(exc.code, _read_http_error_detail(exc)) from None
         except OSError:
             raise TransportError("connection") from None
 
@@ -348,94 +409,31 @@ def download_agent_file(config, agent, file_id, dest_dir=None):
 
 def upload_owner_file(config, agent, file_path, caption="", kind="document", task_id="", idempotency_key=""):
     """Stream a local file (<= 50 MB) to WorkBench /v1/executor/send_owner_file for Telegram delivery to the owner."""
-    from urllib.parse import quote, urlsplit
+    from urllib.parse import quote
 
-    expected = principals(config).get(client_name(agent))
-    if not expected:
-        raise ValueError("unknown executor")
-    p = Path(file_path).expanduser().resolve()
-    if not p.is_file():
-        raise ValueError(f"file not found: {file_path}")
-    size = p.stat().st_size
-    if size <= 0:
-        raise ValueError("file is empty")
-    if size > 50 * 1024 * 1024:
-        raise ValueError(f"file exceeds 50 MB Telegram limit ({size} bytes)")
-    raw = p.read_bytes()
-    token = credential(agent)
-    if "ssh" in config:
-        remote = config["ssh"]
-        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ConnectTimeout=8"]
-        if remote.get("identity_file"):
-            ssh += ["-i", remote["identity_file"]]
-        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_FILE_UPLOAD)]
-        header_line = json.dumps({
-            "token": token,
-            "filename": p.name,
-            "caption": str(caption or "")[:900],
-            "kind": kind or "document",
-            "task_id": str(task_id or ""),
-            "idempotency_key": str(idempotency_key or ""),
-        }, ensure_ascii=False).encode("utf-8") + b"\n"
-        try:
-            proc = subprocess.run(ssh, input=header_line + raw, capture_output=True, timeout=150,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            raise TransportError("ssh") from None
-        if proc.returncode:
-            raise TransportError("ssh", proc.stderr.decode("utf-8", "replace")[:200])
-        try:
-            status, envelope = json.loads(proc.stdout)
-        except (ValueError, TypeError):
-            raise TransportError("response") from None
-    else:
-        url = config["url"].rstrip("/")
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
-            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
-        hdrs = {
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(raw)),
-            "X-File-Name": quote(p.name),
-            "X-Caption": quote(str(caption or "")[:900]),
-            "X-File-Kind": str(kind or "document"),
-            "X-Task-Id": str(task_id or ""),
-            "X-Idempotency-Key": str(idempotency_key or ""),
-        }
-        req = Request(url + "/v1/executor/send_owner_file", data=raw, headers=hdrs)
-        try:
-            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
-                status, envelope = resp.status, json.load(resp)
-        except HTTPError as exc:
-            detail = ""
-            try:
-                err_body = json.loads((exc.read(4096) or b"{}").decode("utf-8", "replace"))
-                if isinstance(err_body, dict):
-                    err_obj = err_body.get("error")
-                    if isinstance(err_obj, dict) and err_obj.get("message"):
-                        detail = str(err_obj["message"])
-                    elif err_body.get("message"):
-                        detail = str(err_body["message"])
-            except Exception:
-                pass
-            raise TransportError(exc.code, detail) from None
-        except OSError:
-            raise TransportError("connection") from None
-    if status != 200:
-        detail = ""
-        if isinstance(envelope, dict):
-            err_obj = envelope.get("error")
-            if isinstance(err_obj, dict) and err_obj.get("message"):
-                detail = str(err_obj["message"])
-            elif envelope.get("message"):
-                detail = str(envelope["message"])
-        raise TransportError(status, detail)
-    result = envelope["result"]
-    if result.get("executor_id") != expected:
-        raise TransportError("executor mismatch")
-    return result
+    clean_caption = str(caption or "")[:900]
+    clean_kind = str(kind or "document")
+    clean_tid = str(task_id or "")
+    clean_key = str(idempotency_key or "")
+    return _upload_file(
+        config,
+        agent,
+        "/v1/executor/send_owner_file",
+        file_path,
+        ssh_meta={
+            "caption": clean_caption,
+            "kind": clean_kind,
+            "task_id": clean_tid,
+            "idempotency_key": clean_key,
+        },
+        http_headers={
+            "X-Caption": quote(clean_caption),
+            "X-File-Kind": clean_kind,
+            "X-Task-Id": clean_tid,
+            "X-Idempotency-Key": clean_key,
+        },
+        limit_label="50 MB Telegram",
+    )
 
 
 def http_call(config, agent, action, data):
@@ -443,66 +441,30 @@ def http_call(config, agent, action, data):
     if not expected or action not in ALLOWED_ACTIONS:
         raise ValueError("unknown executor or action")
     token = credential(agent)
-    body = json.dumps(data, ensure_ascii=False).encode()
     route = "/v1/executor/" + action
     if "ssh" in config:
-        remote = config["ssh"]
-        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ConnectTimeout=5"]
-        if remote.get("identity_file"):
-            ssh += ["-i", remote["identity_file"]]
-        ssh += [remote["target"], "python3 -c " + shlex.quote(REMOTE_EXECUTOR)]
         request = json.dumps({"action": action, "token": token, "data": data}).encode()
+        stdout = _run_ssh_python(
+            config["ssh"], REMOTE_EXECUTOR, request, connect_timeout=5, timeout=20, include_stderr=False
+        )
         try:
-            p = subprocess.run(ssh, input=request, capture_output=True, timeout=20,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            raise TransportError("ssh") from None
-        if p.returncode:
-            raise TransportError("ssh")
-        try:
-            status, envelope = json.loads(p.stdout)
+            status, envelope = json.loads(stdout)
         except (ValueError, TypeError):
             raise TransportError("response") from None
     else:
-        from urllib.parse import urlsplit
-        url = config["url"].rstrip("/")
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})) or parsed.username or parsed.password:
-            raise ValueError("WorkBench requires loopback HTTP or HTTPS")
-        req = Request(url + route, data=body, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        try:
-            with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=15) as resp:
-                status, envelope = resp.status, json.load(resp)
-        except HTTPError as exc:
-            detail = ""
-            try:
-                err_body = json.loads((exc.read(4096) or b"{}").decode("utf-8", "replace"))
-                if isinstance(err_body, dict):
-                    err_obj = err_body.get("error")
-                    if isinstance(err_obj, dict) and err_obj.get("message"):
-                        detail = str(err_obj["message"])
-                    elif err_body.get("message"):
-                        detail = str(err_body["message"])
-            except Exception:
-                pass
-            raise TransportError(exc.code, detail) from None
-        except OSError:
-            raise TransportError("connection") from None
-    if status != 200:
-        detail = ""
-        if isinstance(envelope, dict):
-            err_obj = envelope.get("error")
-            if isinstance(err_obj, dict) and err_obj.get("message"):
-                detail = str(err_obj["message"])
-            elif envelope.get("message"):
-                detail = str(envelope["message"])
-        raise TransportError(status, detail)
-    result = envelope["result"]
-    eid = result.get("executor_id")
-    if eid != expected and not (eid is None and action in ("memory_search", "memory_write")):
-        raise TransportError("executor mismatch")
-    return result
+        body = json.dumps(data, ensure_ascii=False).encode()
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        status, envelope = _http_post_json(config, route, body, headers, timeout=15)
+    return _unwrap_envelope(
+        status,
+        envelope,
+        expected,
+        allow_missing_executor=action in (
+            "memory_search", "memory_write", "find_active_tasks", "merge_tasks",
+            "interactive_close", "pipeline_trace", "pipeline_explain",
+            "full_triage_packet", "submit_full_triage",
+        ),
+    )
 
 
 def _standing_body_key(item) -> str:
@@ -699,8 +661,16 @@ def probe_deskflow_status():
     exe = Path(r"C:\Program Files\Deskflow\deskflow-core.exe")
     bridge_script = Path.home() / "DeskBridge" / "deskbridge.ps1"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    win_enc = "oem" if os.name == "nt" else "utf-8"
+
+    def _run_cmd(cmd, timeout):
+        return subprocess.run(
+            cmd, capture_output=True, text=True, encoding=win_enc, errors="replace",
+            timeout=timeout, creationflags=flags,
+        ).stdout or ""
+
     try:
-        tl = (subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, creationflags=flags).stdout or "").lower()
+        tl = _run_cmd(["tasklist", "/FO", "CSV", "/NH"], 4).lower()
     except (OSError, subprocess.TimeoutExpired):
         return _DESKFLOW_CACHE["data"]
     core_up = "deskflow-core.exe" in tl
@@ -712,7 +682,7 @@ def probe_deskflow_status():
     listening = False
     peer_ip = ""
     try:
-        ns = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, creationflags=flags).stdout or ""
+        ns = _run_cmd(["netstat", "-ano", "-p", "tcp"], 4)
         for line in ns.splitlines():
             parts = line.split()
             if len(parts) < 4 or parts[0] != "TCP":
@@ -721,16 +691,14 @@ def probe_deskflow_status():
             if loc.endswith(":24800") and st == "LISTENING":
                 listening = True
             if st == "ESTABLISHED":
-                if rem.endswith(":24800"):
-                    peer_ip = rem.rsplit(":", 1)[0]
-                elif loc.endswith(":24800"):
+                if rem.endswith(":24800") or loc.endswith(":24800"):
                     peer_ip = rem.rsplit(":", 1)[0]
     except (OSError, subprocess.TimeoutExpired):
         pass
     if _DESKFLOW_CACHE["version"] is None and exe.is_file():
         ver = ""
         try:
-            out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, creationflags=flags).stdout or ""
+            out = _run_cmd([str(exe), "--version"], 3)
             m = _re.search(r"v?\d+\.\d+\.\d+(?:\.\d+)?", out)
             if m:
                 ver = m.group(0)

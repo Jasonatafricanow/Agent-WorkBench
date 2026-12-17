@@ -52,9 +52,11 @@ def connect(database: str | Path) -> sqlite3.Connection:
 
 
 def _migration_files() -> list[tuple[int, Path]]:
+    res_dir = _DB_RESOURCES.joinpath("migrations")
+    target = Path(str(res_dir)) if res_dir.is_dir() else MIGRATIONS
     files = []
-    if MIGRATIONS.is_dir():
-        for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql")):
+    if target.is_dir():
+        for path in sorted(target.glob("[0-9][0-9][0-9][0-9]_*.sql")):
             files.append((int(path.name[:4]), path))
     return files
 

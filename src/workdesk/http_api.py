@@ -2075,7 +2075,7 @@ class WorkbenchApp:
             {
                 "id": "intake",
                 "title": "1. 下单与排期",
-                "owner": "主人 / 溪月",
+                "owner": f"主人 / {os.environ.get('WORKBENCH_ASSISTANT_NAME') or '助手'}",
                 "count": int(inbox_ready_n),
                 "status": "ok",
                 "detail": f"待开始队列 {inbox_ready_n} 项",

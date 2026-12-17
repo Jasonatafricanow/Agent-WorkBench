@@ -547,7 +547,12 @@ class WakeRunnerTests(unittest.TestCase):
                          mock.patch.object(agent_mcp, "http_call", side_effect=lambda c, a, act, p: sent.append((a, act, p)) or {"ok": True}):
                         rev_mcp = agent_mcp.server("reviewer")
                         rev_tools = set(rev_mcp._tool_manager._tools.keys())
-                        self.assertEqual(rev_tools, {"my_assignments", "accept_assignment", "task_query", "work_memory_search", "submit_review"})
+                        self.assertEqual(rev_tools, {
+                            "my_assignments", "accept_assignment", "find_active_tasks",
+                            "task_query", "work_memory_search", "pipeline_trace",
+                            "pipeline_explain", "full_triage_packet", "submit_full_triage",
+                            "submit_review", "submit_triage",
+                        })
                         dev_mcp = agent_mcp.server("agy")
                         dev_tools = set(dev_mcp._tool_manager._tools.keys())
                         self.assertNotIn("submit_review", dev_tools)

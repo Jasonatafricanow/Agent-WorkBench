@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-329%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-463%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,9 +36,9 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v                                                      # 293 个核心 Python 离线单测
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 23 个本地唤醒执行器单测
-node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 个 Node Host 单测
+python -m unittest discover -s tests -v                                                      # 413 个核心 Python 离线单测
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 35 个本地唤醒执行器单测
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 15 个 Node Host 单测
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
 WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
@@ -90,11 +90,13 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 
 ## 当前状态
 
-**v0.2.1** 已完成产品化打包与端到端验证（共 **329** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
+`main` 分支已演进至 **Schema v28**（共 **463** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁；上一个打包发布的 Release 标签为 `v0.2.1`，下一版本将正式囊括以下 v22–v28 增量）：
 
-- **SQLite WAL 工作台与 HTTP API**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
-- **发件箱投递与主动伴随闭环**：独立纯 HTTP `workdesk dispatch-outbox` Telegram 投递与 Mind-Runtime 回调进程，以及 `Dockerfile.companion` 主动伴随脉冲守护进程（支持 `--once` 单次自检与 `MR_COMPANION_LLM_*`）。
-- **MR-Mem 记忆桥接**：带权限校验的 MR-Mem v0.2 `/add` + `/search` 桥接，具备持久化重试队列与幂等冲突保护（并支持 `WORKBENCH_MRMEM_API_MODE=legacy` 兼容旧版向量服务）。
+- **SQLite WAL 工作台与 HTTP API（Schema v28）**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
+- **Mobile Hub 与 50 MB 文件直传**：`/api/mobile/hub` 结构化四句老板简报（`boss_why`/`boss_what`/`boss_blocker`/`boss_verify`）、批量体检、批量签收、合并/作废与 `/api/mobile/architecture`；基于磁盘落盘的 50 MB 原始二进制流式投递（`send_file_to_owner` 发 Telegram，`send_file_to_agent` / `list_inbox_files` / `download_inbox_file` 跨设备 SHA-256 校验互传）。
+- **防碎片化交单与 MR-Mem 人机分工**：`find_active_tasks`、`promote_session_task(attach_task_id=...)`、`merge_my_tasks`（同槽位交付物版本号递增合并）、仅限交互态的 `record_interactive_completion`（现场确认直记时间线，老板可一键撤销重开），以及人机记忆分流（`agent_notes` 自动写入 MR-Mem `work:*`，认领/接续/升单时自动预热 `memory_hints`）。
+- **自动审核、Telegram 默认折叠与逻辑管线查询**：风险分级审核（`light`/`deep`）、证据门禁、仅阻断项打回返工、`p0_pinned` / `batch_bucket` 双桶验收、Telegram 通知默认折叠（`wb:u:<delivery_id>` 按需展开，重启不失效）、两层角色隔离的 `pipeline_trace`/`pipeline_explain`（`engineering` vs `full`），以及秘书/差事专员全域 AI 体检（`personal_triage_read`）。
+- **Statebar 双向桥接与伴随守护闭环**：仅真实人类交互动作上报 `probe_kind="workbench_human"`（后台无人值守硬拦截），`workdesk dispatch-outbox` 在 `sleeping`/`meeting`/`driving` 时顺延常规通知并放行 P0 穿透，以及 `Dockerfile.companion` 主动伴随脉冲守护进程。
 - **七仓 Docker Compose 整栈编排**：`deploy/compose.stack.yaml` + `deploy/stack.env.example` 已在真 Docker Compose 环境完成全栈验证。
 
 逐项历史状态见 [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md)。

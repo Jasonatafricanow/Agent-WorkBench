@@ -410,7 +410,7 @@ def build_collapsed_telegram_text(payload: dict, text: str) -> str:
     head = _clean_summary_line(lines[0], 72)
     task_line = next((ln for ln in lines[1:] if ln.startswith(("任务：", "任务:"))), "")
     takeaway = ""
-    for prefix in ("卡点：", "卡在：", "结论：", "问题：", "做了什么：", "待你验证：", "说明：", "原因："):
+    for prefix in ("卡点：", "卡在：", "结论：", "问题：", "做了什么：", "待你验证：", "说明：", "原因：", "退出码：", "报错摘要："):
         hit = next((ln for ln in lines[1:] if ln.startswith(prefix)), "")
         if hit:
             takeaway = _clean_summary_line(hit, 96)

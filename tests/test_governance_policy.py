@@ -111,7 +111,9 @@ class GovernancePolicyUnitTests(unittest.TestCase):
                     "--agent", "assistant", "--agent-name", "Assistant",
                 ])
             self.assertEqual(rc, 0)
-            self.assertEqual(schema_version(db), 21)
+            from workdesk.storage import _migration_files
+            latest = max(v for v, _ in _migration_files())
+            self.assertEqual(schema_version(db), latest)
 
             pol = get_workspace_policy(db, "home")
             self.assertEqual(pol.governance_mode, "solo")
