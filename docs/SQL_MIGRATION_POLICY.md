@@ -1,10 +1,14 @@
 # SQL authority and migrations
 
-Current `db/schema.sql` is an initial bootstrap schema, not a production
-migration history. Before persistent deployment add numbered, immutable
-migrations, a schema version table, backup validation and a reversible rollout
-process for each destructive migration. `CREATE TABLE IF NOT EXISTS` does
-not upgrade a deployed table.
+`db/schema.sql` is the initial bootstrap schema (`v1`), upgraded automatically by
+numbered, immutable SQL migrations tracked in `schema_migrations` (currently
+**Schema v28**, `0002`–`0028`, executed by `workdesk --db <path> migrate` or on
+server startup). `CREATE TABLE IF NOT EXISTS` does not upgrade a deployed table.
+
+**Dual-sync invariant:** Runtime wheel installs load migrations from
+`src/workdesk/_resources/db/migrations/`, while `db/migrations/` is the repository
+mirror. Every new or updated SQL migration **must be mirrored identically** in both
+directories (enforced by CI test `test_matrix7_packaged_sql_resources_match_repo_db_sha256`).
 
 Every mutation must atomically write current task state + append-only event +
 idempotency receipt + outbox record. Multiple agents may attempt updates:

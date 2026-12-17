@@ -1,4 +1,4 @@
-# 三仓协作协议矩阵 · v0.1（供审查，不是已接通的网络 API）
+# 跨仓协作协议矩阵（v0.3.0 / Schema v28）
 
 ## 1. 统一命名
 
@@ -20,7 +20,9 @@
 | Telegram/外部→WorkBench | 已认证消息来源、update_id、workspace、时间 | inbox ID / dedupe | 无 ACL 拒绝；重复 update 不建第二个任务 |
 | WorkBench→Host | 稳定 WakeEvent + source_ref + event_id | opaque run_ref/session_ref/必要的 deferred_ref | 超时 unknown，按 event_id 查询 Host；禁止盲目重启 |
 | Host→WorkBench | 固定的 ActorContext 下 read/overview/apply | Task 版本、事件和命令 receipt | 版本冲突重新读；权限不足 fail-closed |
-| WorkBench→MR-Mem | 授权/源版本校验通过的候选语义 + SourceRef | canonical memory ID/admission receipt | 编译延迟可重试；不阻塞 SQL |
+| WorkBench→MR-Mem | 授权/源版本校验通过的候选语义 + SourceRef（支持 `v2` / `truespan_v41` / `legacy`，`work:*` 与 `personal:*` 分域隔离） | canonical memory ID/admission receipt | 编译延迟可重试；不阻塞 SQL |
+| WorkBench→Statebar / 总线 | `POST /v1/signals`（仅真实人类交互动作上报 `probe_kind="workbench_human"`，后台无人值守硬拦截） | `{"ok": true}` | 失败静默降级，不阻塞业务写事务 |
+| Statebar / 总线→WorkBench | `GET /v1/snapshot` 或 `POST /v1/statebar/push`（驱动 `dispatch-outbox` 免打扰节流与 `scope="full"` 管线查询） | 实时快照 / 缓存回执 | `sleeping`/`meeting`/`driving` 顺延常规通知 10 分钟，P0/审批穿透；不可达时 fail-open |
 | MR→Host | 认知上下文、倾向、WakeSignal | Host 选择采纳/忽略的操作反馈 | 不提升为工具执行权限 |
 | Host→WorkBench | Run 状态与来源引用 | WorkBench 中的引用记录 | Run completed 不自动 task DONE |
 | WorkBench 看板→Facetide | `GET /api/summary/v1`（服务 token） | `facetide.summary.v1` | 只读、仅 owner；Facetide 停机显示缓存，不影响其他视图 |
