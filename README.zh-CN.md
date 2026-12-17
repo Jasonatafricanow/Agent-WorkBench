@@ -80,8 +80,9 @@ docker compose --env-file deploy/stack.env -f deploy/compose.stack.yaml up -d --
 |---|---|---|
 | **默认端口** | `mr-mem`、`mind-runtime`、`workbench` | `STACK_BIND_HOST`（默认 `127.0.0.1`）、`WORKBENCH_PORT`（`8790`）、`WORKBENCH_LAN_PORT`（`8791`）、`MRMEM_PORT`（`8880`）、`MIND_RUNTIME_PORT`（`8881`） |
 | **导航与品牌** | `workbench`（`deploy/Dockerfile`） | `WORKBENCH_HUB_TITLE`、`WORKBENCH_NAV_LINKS_JSON`、`WORKBENCH_ASSISTANT_NAME` |
-| **MR-Mem 兼容模式** | `workbench` | `MRMEM_URL`、`MRMEM_TOKEN`、`WORKBENCH_MRMEM_API_MODE`（默认 `v2`，走 MR-Mem v0.2 `/add` + `/search`；对接旧版 `mrmem-vector` `/upsert` 时可设为 `legacy`） |
-| **Telegram 投递** | `workbench-outbox`（`workdesk dispatch-outbox --interval-seconds 15`） | `WORKBENCH_BOT_TOKENS_JSON`、`TG_BOT_TOKEN`、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_PROXY`（未配置 Telegram Bot Token 时仍会常驻冲刷 Mind-Runtime 回调） |
+| **MR-Mem 兼容模式** | `workbench` | `MRMEM_URL`、`MRMEM_TOKEN`、`WORKBENCH_MRMEM_API_MODE`（默认 `v2` 走 MR-Mem v0.2 `/add` + `/search`，`truespan_v41` 走 TrueSpan v4.1，对接旧版 `mrmem-vector` 时设为 `legacy`） |
+| **Telegram 投递** | `workbench-outbox`（`workdesk dispatch-outbox --interval-seconds 15`） | `WORKBENCH_BOT_TOKENS_JSON`、`TG_BOT_TOKEN`、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_PROXY`、`WORKBENCH_TG_DEFAULT_COLLAPSE`（默认 `1`，多行通知默认折叠并支持按需展开；未配置 Bot Token 时仍会常驻冲刷 Mind-Runtime 回调） |
+| **Statebar 桥接** | `workbench` / `workbench-outbox` | `WORKBENCH_STATEBAR_URL`、`WORKBENCH_STATEBAR_TOKEN`、`WORKBENCH_STATEBAR_SUBJECT`（默认 `default-user`）、`WORKBENCH_BUS_URL`、`WORKBENCH_BUS_TOKEN`（可选；仅人类交互上报 + 入站免打扰节流） |
 | **Companion 守护进程** | `wb-mr-companion`（`Dockerfile.companion`） | `MR_AGENT_ID`（`assistant`）、`MR_PULSE_INTERVAL_MS`（`60000`）、`MR_COMPANION_LLM_BASE_URL`、`MR_COMPANION_LLM_API_KEY`、`MR_COMPANION_LLM_MODEL`、`MR_COMPANION_TEMPLATE_FALLBACK`（`0`）；支持 `node host/mind-runtime-companion/daemon.mjs --once` 单次自检 |
 
 ## 管什么，不管什么

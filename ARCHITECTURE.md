@@ -5,7 +5,7 @@ other, the contracts the Agent Host relies on, and the mistakes already made onc
 split this way is in [docs/PROJECT_BLUEPRINT.md](docs/PROJECT_BLUEPRINT.md) (Chinese); cross-repo
 ownership is in [docs/CROSS_REPO_INTERFACE_MATRIX.md](docs/CROSS_REPO_INTERFACE_MATRIX.md).
 
-Checked against `main` on 2026-12-05. The module table in the older
+Checked against `main` on 2026-12-17 (`v0.3.0`, Schema v28). The module table in the older
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) uses planning names (identity, domain, agent-tools, …);
 the table below uses the real module files.
 
@@ -29,15 +29,19 @@ flowchart TB
 
 | Module | Owns |
 |---|---|
-| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations from [`db/`](db) |
-| [`task_service.py`](src/workdesk/task_service.py) | The one write path for tasks: a batch of operations in one transaction, with idempotency key, `expected_version`, evidence rules and requester isolation |
+| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations (dual-synced [`src/workdesk/_resources/db/`](src/workdesk/_resources/db) & [`db/`](db), currently **Schema v28**) |
+| [`task_service.py`](src/workdesk/task_service.py) | The one write path for tasks: a batch of operations in one transaction, with idempotency key, `expected_version`, evidence rules, attach/merge, interactive timeline close, and requester isolation |
 | [`delegation.py`](src/workdesk/delegation.py), [`promotion.py`](src/workdesk/promotion.py), [`profiles.py`](src/workdesk/profiles.py) | Progressive delegation levels and their ceilings ([ADR-0003](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)) |
 | [`dispatcher.py`](src/workdesk/dispatcher.py), [`runtime_bridge.py`](src/workdesk/runtime_bridge.py) | Wake-event inbox, one background lane per workspace, lease → settle / `unknown` |
 | [`approvals.py`](src/workdesk/approvals.py) | Approval bound to one exact tool call, consumed once |
-| [`outboxes.py`](src/workdesk/outboxes.py) | `delivery_outbox` (messages the Host sends) and `memory_outbox` (SourceRef pointers for MR-Mem) |
+| [`outboxes.py`](src/workdesk/outboxes.py), [`outbox_dispatcher.py`](src/workdesk/outbox_dispatcher.py) | `delivery_outbox` & `memory_outbox` plus standalone HTTP-only Telegram delivery worker (default-collapsed cards, 50 MB disk-backed files, Statebar DND deferral, Mind-Runtime callbacks) |
+| [`memory_bridge.py`](src/workdesk/memory_bridge.py) | Grant-checked MR-Mem bridge (`v2`, `truespan_v41`, `legacy`) with `work:*` / `personal:*` scope routing, `agent_notes` ingestion, and claim/resume/promote `memory_hints` pre-warm |
+| [`reviews.py`](src/workdesk/reviews.py) | Risk-tiered Auto-Reviewer (`light`/`deep`), evidence gate, blocking-only rework gating, `p0_pinned` vs `batch_bucket` acceptance buckets, and offline reviewer degradation |
+| [`pipeline_query.py`](src/workdesk/pipeline_query.py), [`full_triage.py`](src/workdesk/full_triage.py) | Two-tier role-isolated `trace` / `explain` (`engineering` vs `full`) and full-domain AI triage for owner/secretary and executors granted `personal_triage_read` |
+| [`statebar_bridge.py`](src/workdesk/statebar_bridge.py) | Bidirectional Statebar / external bus bridge: human-only outbound activity probe (`probe_kind="workbench_human"`, hard-blocked on headless runs) and inbound DND deferral (`sleeping`/`meeting`/`driving`) with P0 breakthrough |
 | [`identity.py`](src/workdesk/identity.py), [`user_context.py`](src/workdesk/user_context.py) | External identity → principal via server-side membership; memory grants |
-| [`http_api.py`](src/workdesk/http_api.py), [`dashboard.py`](src/workdesk/dashboard.py), [`views.py`](src/workdesk/views.py), [`owner_ui.py`](src/workdesk/owner_ui.py) | HTTP surface and read-only views |
-| [`host/pi-workbot/`](host/pi-workbot) | The Agent Host side (Node): Telegram gateway, tools, approval guard hook. Not part of the Python package |
+| [`http_api.py`](src/workdesk/http_api.py), [`dashboard.py`](src/workdesk/dashboard.py), [`views.py`](src/workdesk/views.py), [`owner_ui.py`](src/workdesk/owner_ui.py) | HTTP surface, five-view dashboard, and `/api/mobile/hub` + `/api/mobile/architecture` |
+| [`host/coding-progress/`](host/coding-progress), [`host/pi-workbot/`](host/pi-workbot) | Executor MCP bridge (`agent_mcp.py`, `bridge.py`, `wake_runner.py`) and companion/workbot Telegram gateway (Node). Not part of the Python package |
 
 ## 2. Interface contracts
 
@@ -53,7 +57,10 @@ calls a model and never sends a message itself.
 | Agent tools | `/v1/tools/list_tasks`, `get_task`, `change_tasks`, `whats_new` | The actor is resolved from `identity` (`provider`, `bot_id`, `external_user_id`) plus `workspace_id` through server-side membership. Roles or user IDs inside tool arguments are never trusted. `change_tasks` takes an `idempotency_key`; a retry with the same key returns the stored result. |
 | Wake lane | `/v1/wake/claim`, `/v1/wake/settle`, `/v1/wake/unknown` | The Host pulls; one leased background event per workspace; an expired lease becomes `unknown`, never a silent retry. |
 | Approvals | `/v1/approvals/request`, `decide`, `consume`, `/v1/tools/record_approval` | An approval matches one tool call and is consumed once. |
-| Delivery | `/v1/delivery/enqueue`, `claim`, `settle`, `report` | A claimed message is leased to exactly one worker. |
+| Delivery | `/v1/delivery/enqueue`, `claim`, `settle`, `report`, `item`, `callbacks/flush` | A claimed message is leased to exactly one worker; `/v1/delivery/item` returns persisted full/collapsed payloads for cross-restart Telegram card expansion. |
+| Pipeline & Triage | `/v1/pipeline/trace`, `explain`, `/v1/triage/full_packet`, `full_submit` | Two-tier role isolation: `engineering` (WorkBench + MR-Mem `work:*`) vs `full` (adds `personal:*` + Statebar; restricted to owner/secretary or `personal_triage_read`). |
+| Statebar push | `/v1/statebar/push` | Host/bus endpoint caching live Statebar snapshots for inbound DND throttling. |
+| Mobile & Executor | `/api/mobile/hub`, `architecture`, `/v1/executor/*` | Mobile structured boss briefs & bulk actions; executor channel (incl. 50 MB binary `send_owner_file` / `send_agent_file` / `download_agent_file`, `find_active_tasks`, `merge_tasks`, `interactive_close`). |
 | Memory | `/v1/memory/authorize`, `enqueue`, `claim`, `settle` | Only principals with an explicit grant may read or write work memory; the outbox carries SourceRef pointers, never raw text. |
 | Intake | `/v1/intake/inbound`, `edited`, `retracted`, `finish` | Deduplicated inbound messages; edits and retractions are recorded, not overwritten. |
 
@@ -84,8 +91,7 @@ dashboard uses HTTP Basic (viewer password read-only, owner token adds write for
   result plus a source reference.
 - A concurrency rule must be enforced by the database (constraint, conditional update), not by
   SQLite's write lock ([ADR-0004](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md)).
-- Not measured: write throughput under load. Not wired yet: live Telegram bot, MR-Mem consuming the
-  memory outbox, production deployment.
+- Not measured: write throughput under load (no benchmark suite). Single-node SQLite + WAL is the default production target (`deploy/compose.stack.yaml`).
 
 ## 中文说明
 
