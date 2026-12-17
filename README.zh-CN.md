@@ -90,7 +90,7 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 
 ## 当前状态
 
-`main` 分支已演进至 **Schema v28**（共 **463** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁；上一个打包发布的 Release 标签为 `v0.2.1`，下一版本将正式囊括以下 v22–v28 增量）：
+**v0.3.0** 已完成打包与端到端验证（**Schema v28**，共 **463** 项离线单测，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
 
 - **SQLite WAL 工作台与 HTTP API（Schema v28）**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
 - **Mobile Hub 与 50 MB 文件直传**：`/api/mobile/hub` 结构化四句老板简报（`boss_why`/`boss_what`/`boss_blocker`/`boss_verify`）、批量体检、批量签收、合并/作废与 `/api/mobile/architecture`；基于磁盘落盘的 50 MB 原始二进制流式投递（`send_file_to_owner` 发 Telegram，`send_file_to_agent` / `list_inbox_files` / `download_inbox_file` 跨设备 SHA-256 校验互传）。
