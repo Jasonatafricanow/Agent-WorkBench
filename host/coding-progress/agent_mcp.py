@@ -190,6 +190,30 @@ def server(agent):
             payload["target_task_id"] = target_task_id.strip()
         return http_call(settings(), agent, "pipeline_explain", payload)
 
+    @mcp.tool()
+    def full_triage_packet(stale_days: int = 2, limit: int = 25) -> dict:
+        """Fetch a full-domain triage packet combining WorkBench open tasks/deliverables + MR-Mem personal:* + Statebar.
+        Strictly restricted to owner/secretary or executors granted personal_triage_read (ordinary coding Agents get 403)."""
+        return http_call(settings(), agent, "full_triage_packet", {
+            "stale_days": int(stale_days),
+            "limit": int(limit),
+        })
+
+    @mcp.tool()
+    def submit_full_triage(summary: str, recommendations: list[dict], reviewer_model: str = "") -> dict:
+        """Submit a full-domain triage report (report_scope='full_domain') and enqueue one collapsed owner notice.
+        recommendations: list of {"action": "mark_executed_check_followup"|"merge_to_project"|"supersede"|"batch_accept"|"keep",
+        "task_id": "task-...", "deliverable_id": "(optional)", "target_task_id": "(optional)",
+        "followup_question": "(optional)", "reason": "一句大白话理由"}.
+        Strictly restricted to executors granted personal_triage_read (ordinary coding Agents get 403)."""
+        payload = {
+            "summary": summary,
+            "recommendations": recommendations or [],
+        }
+        if (reviewer_model or "").strip():
+            payload["reviewer_model"] = reviewer_model.strip()
+        return http_call(settings(), agent, "submit_full_triage", payload)
+
     if is_reviewer:
         @mcp.tool()
         def submit_review(assignment_id: str, verdict: str, summary: str,

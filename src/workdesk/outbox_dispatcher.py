@@ -573,12 +573,26 @@ def dispatch_once(
     mr_token: str | None = None,
     proxy: str = "",
     limit: int = 10,
+    statebar_bridge: Any | None = None,
 ) -> dict[str, Any]:
     claimed = (
         _wb_post(wb_url, wb_token, "/v1/delivery/claim", {"workspace_id": workspace, "limit": limit}).get("result") or []
         if bot_tokens
         else []
     )
+    eff_statebar = statebar_bridge
+    if eff_statebar is None and (
+        os.environ.get("WORKBENCH_STATEBAR_URL", "").strip()
+        or os.environ.get("WORKBENCH_BUS_URL", "").strip()
+    ):
+        from .statebar_bridge import StatebarBridge
+        eff_statebar = StatebarBridge()
+    dnd_state: dict[str, Any] | None = None
+    if eff_statebar is not None and claimed:
+        try:
+            dnd_state = eff_statebar.read_dnd_state()
+        except Exception:  # noqa: BLE001
+            dnd_state = None
     sent, failed, deferred = 0, 0, 0
     for item in claimed:
         did = item["delivery_id"]
@@ -598,6 +612,19 @@ def dispatch_once(
             })
             failed += 1
             continue
+        if dnd_state is not None:
+            from .statebar_bridge import should_defer_notice
+            defer, defer_reason = should_defer_notice(payload, dnd_state)
+            if defer:
+                _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
+                    "workspace_id": workspace,
+                    "delivery_id": did,
+                    "status": "retry",
+                    "fail_reason": defer_reason,
+                    "retry_after_seconds": 600,
+                })
+                deferred += 1
+                continue
         binding = item.get("recipient_binding")
         if not isinstance(binding, dict) or not binding.get("external_user_id"):
             _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
