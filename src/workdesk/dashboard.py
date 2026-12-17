@@ -393,7 +393,10 @@ KIND_LABELS = {
     "deliverable_brief_updated": "更新简报", "deliverable_superseded": "已覆盖归档",
     "executor_unavailable_fallback": "自动切流", "executor_run_failed": "执行异常",
     "executor_resumed": "交互接手",
-    "session_promoted": "会话升格建单", "subtask_linked": "关联子单", "linked_to_parent": "归入主线任务",
+    "session_promoted": "会话升格建单", "session_attached": "挂靠已有业务单",
+    "subtask_linked": "关联子单", "linked_to_parent": "归入主线任务",
+    "task_merged": "合流归档", "task_merged_in": "合入重复单",
+    "interactive_confirmed_close": "现场确认直记结单", "interactive_close_reopened": "撤销现场结单重开",
 }
 
 STEP_KIND_BADGES = {

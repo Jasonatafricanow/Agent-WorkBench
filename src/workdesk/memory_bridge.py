@@ -331,7 +331,14 @@ class MemoryBridge:
             raise Forbidden("memory access denied") from exc
         return user_id
 
-    def _post(self, path: str, payload: dict, *, extra_headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    def _post(
+        self,
+        path: str,
+        payload: dict,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, dict]:
         if not self._url or not self._token:
             return 503, {"error": "mrmem_not_configured"}
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -348,8 +355,9 @@ class MemoryBridge:
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        eff_timeout = float(timeout_seconds) if timeout_seconds is not None else self._timeout
         try:
-            with opener.open(req, timeout=self._timeout) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return resp.status, (json.loads(raw) if raw else {})
         except urllib.error.HTTPError as exc:
@@ -376,6 +384,7 @@ class MemoryBridge:
         preset: str = "v4.1_interactive",
         as_of: str | None = None,
         session_kind: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.read")
         clean = (query or "").strip()
@@ -396,6 +405,7 @@ class MemoryBridge:
                     "limit": limit,
                     "mode": mode,
                 },
+                timeout_seconds=timeout_seconds,
             )
         elif self._api_mode == "truespan_v41":
             ts_user_id = _resolve_truespan_scope_user_id(
@@ -408,7 +418,7 @@ class MemoryBridge:
             }
             if as_of:
                 req_body["as_of"] = as_of
-            status, data = self._post("/v1/memory/search", req_body)
+            status, data = self._post("/v1/memory/search", req_body, timeout_seconds=timeout_seconds)
         else:
             status, data = self._post(
                 "/search",
@@ -422,6 +432,7 @@ class MemoryBridge:
                     "X-MRMem-Search-Mode": "path_a",
                     "X-MRMem-Policy-Profile": "production_assistant",
                 },
+                timeout_seconds=timeout_seconds,
             )
         if status == 200:
             if self._api_mode == "truespan_v41":

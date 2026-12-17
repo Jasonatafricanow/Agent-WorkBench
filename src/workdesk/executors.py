@@ -80,6 +80,81 @@ REVIEW_DISPATCH_ROWS = """FROM wake_events w
     AND (w.status='pending' OR (w.status='leased' AND w.host_run_ref='review:'||b.principal_id||':v'||d.revision))"""
 
 
+def find_active_tasks(
+    database,
+    actor: ActorContext,
+    *,
+    project_id: str = "",
+    query: str = "",
+    limit: int = 15,
+) -> dict:
+    """Return active, non-standing business tasks so interactive Agents can attach/revise
+    existing tasks before creating duplicates (no audit_read required; workspace-scoped)."""
+    lim = max(1, min(30, int(limit or 15)))
+    clean_proj = (project_id or "").strip()
+    clean_q = (query or "").strip().lower()
+    tokens = [t for t in re.split(r"[\s/_,，。、：:()（）\-]+", clean_q) if len(t) >= 2][:8]
+    with read_snapshot(database) as conn:
+        rows = conn.execute(
+            """SELECT t.id, t.title, t.state, t.priority, t.project_id, t.updated_at,
+                      p.title AS project_name,
+                      r.current_executor_id,
+                      (SELECT COUNT(*) FROM deliverables d
+                       WHERE d.workspace_id=t.workspace_id AND d.task_id=t.id
+                         AND d.status NOT IN ('ACCEPTED','REJECTED')) AS open_deliverables
+               FROM tasks t
+               LEFT JOIN projects p ON p.workspace_id=t.workspace_id AND p.id=t.project_id
+               LEFT JOIN task_responsibilities r
+                 ON r.workspace_id=t.workspace_id AND r.task_id=t.id AND r.status='active'
+               WHERE t.workspace_id=? AND t.state NOT IN ('DONE','CANCELLED')
+                 AND t.title NOT LIKE '% 开发进度'
+               ORDER BY t.updated_at DESC LIMIT 200""",
+            (actor.workspace_id,),
+        ).fetchall()
+
+    scored: list[tuple[int, str, dict]] = []
+    for row in rows:
+        tid = row["id"]
+        title_low = (row["title"] or "").lower()
+        proj_low = (row["project_name"] or "").lower()
+        score = 0
+        if clean_proj and (row["project_id"] == clean_proj or proj_low == clean_proj.lower()):
+            score += 50
+        if row["current_executor_id"] == actor.principal_id:
+            score += 20
+        elif row["current_executor_id"] in (None, "", POOL_DEV):
+            score += 5
+        if clean_q:
+            if clean_q in title_low:
+                score += 60
+            elif tokens:
+                hits = sum(1 for tok in tokens if tok in title_low or tok in proj_low)
+                if hits == 0 and not clean_proj:
+                    continue
+                score += hits * 15
+        scored.append((
+            score,
+            row["updated_at"] or "",
+            {
+                "task_id": tid,
+                "title": row["title"],
+                "state": row["state"],
+                "priority": row["priority"],
+                "project_id": row["project_id"],
+                "project_name": row["project_name"] or "",
+                "current_executor_id": row["current_executor_id"] or "",
+                "open_deliverables": int(row["open_deliverables"] or 0),
+                "updated_at": row["updated_at"],
+                "match_score": score,
+            },
+        ))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return {
+        "executor_id": actor.principal_id,
+        "tasks": [item[2] for item in scored[:lim]],
+    }
+
+
 def register(database, workspace, principal, name, token):
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
         raise InvalidOperation("use a dedicated random executor token of at least 32 characters")

@@ -87,20 +87,51 @@ def server(agent):
 
     @mcp.tool()
     def accept_assignment(assignment_id: str, session_id: str = "") -> dict:
-        """Accept an assigned task. Bind this native session UUID to route subsequent automatic progress to the task."""
+        """Accept an assigned task. Bind this native session UUID to route subsequent automatic progress to the task.
+        Returns `latest_checkpoint` plus pre-warmed `memory_hints` from MR-Mem `work:*` (empty when offline)."""
         session = native_session(session_id)
         config = settings()
         jobs = http_call(config, agent, "inbox", {})["assignments"]
         job = next((j for j in jobs if j["assignment_id"] == assignment_id), None)
         if not job:
             raise ValueError("assignment is not in this client's inbox")
+        claim_res = {}
         if job["status"] == "pending":
-            http_call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id})
+            claim_res = http_call(config, agent, "claim", {"assignment_id": assignment_id, "idempotency_key": "claim-" + assignment_id}) or {}
         if session:
             with database(state_dir() / "outbox.sqlite") as db:
                 db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, assignment_id))
         return {"task_id": job["task_id"], "assignment_id": assignment_id, "session_bound": bool(session),
-                "latest_checkpoint": job.get("latest_checkpoint")}
+                "latest_checkpoint": job.get("latest_checkpoint"),
+                "memory_hints": claim_res.get("memory_hints") or []}
+
+    @mcp.tool()
+    def find_active_tasks(project_id: str = "", query: str = "", limit: int = 15) -> dict:
+        """Search open non-standing business tasks in this workspace BEFORE creating a new task.
+        Use this to find an existing project/topic task to attach onto via `promote_session_task(attach_task_id=...)`."""
+        return http_call(settings(), agent, "find_active_tasks", {
+            "project_id": (project_id or "").strip(),
+            "query": (query or "").strip(),
+            "limit": int(limit),
+        })
+
+    @mcp.tool()
+    def merge_my_tasks(source_task_id: str, target_task_id: str, reason: str = "", merge_id: str = "") -> dict:
+        """Merge a self-owned, unaccepted duplicate/draft task (`source_task_id`) into an open target task
+        (`target_task_id`) in the same project. Coalesces matching-slot deliverables into a bumped revision and
+        supersedes stale pending reviews. Cross-owner, cross-project, or ACCEPTED-deliverable merges stay with
+        the owner / secretary triage."""
+        src = (source_task_id or "").strip()
+        tgt = (target_task_id or "").strip()
+        if not src or not tgt:
+            raise ValueError("source_task_id and target_task_id are required")
+        key = (merge_id or "").strip() or digest("merge-my", agent, src, tgt, reason.strip())[:32]
+        return http_call(settings(), agent, "merge_tasks", {
+            "idempotency_key": "mrg-" + key,
+            "source_task_id": src,
+            "target_task_id": tgt,
+            "reason": (reason or "").strip(),
+        })
 
     @mcp.tool()
     def task_query(kind: str, task_id: str = "", states: list[str] | None = None, since: str = "",
@@ -236,8 +267,9 @@ def server(agent):
 
         @mcp.tool()
         def promote_session_task(
-            title: str,
+            title: str = "",
             goal: str = "",
+            attach_task_id: str = "",
             child_task_ids: list[str] | None = None,
             session_id: str = "",
             project_id: str = "",
@@ -245,26 +277,29 @@ def server(agent):
             reason: str = "",
             lease_seconds: int = 7200,
         ) -> dict:
-            """Interactive-only: promote the current desktop/CLI session into a standalone WorkBench business task,
-            atomically bind local collector links so subsequent syncs route into this task instead of the standing card,
-            and optionally attach existing child/verification subtasks into this task's timeline.
+            """Interactive-only: attach this session onto an existing open business task (`attach_task_id` —
+            call `find_active_tasks` first to avoid duplicates!) OR promote it into a standalone business task,
+            atomically bind local collector links, return pre-warmed `memory_hints`, and optionally attach
+            existing child/verification subtasks into this task's timeline.
 
             Use this when the owner worked with you directly in a session without pre-creating a board task and asks
             to hand in deliverables. Immediately use the returned `assignment_id` to call `submit_deliverable`
             (with all 4 plain-Chinese boss brief fields) and `report_progress(final=True)`.
             """
+            clean_attach = (attach_task_id or "").strip()
             clean_title = (title or "").strip()
-            if len(clean_title) < 3:
-                raise ValueError("title must be at least 3 characters")
+            if not clean_attach and len(clean_title) < 3:
+                raise ValueError("title must be at least 3 characters unless attach_task_id is provided")
             session = native_session(session_id)
             config = settings()
             key = digest(
-                "promote-session", agent, session or clean_title, clean_title,
+                "promote-session", agent, session or clean_attach or clean_title, clean_attach or clean_title,
             )[:32]
             payload = {
                 "idempotency_key": "prm-" + key,
                 "title": clean_title,
                 "goal": (goal or "").strip(),
+                "attach_task_id": clean_attach,
                 "session_id": session,
                 "project_id": (project_id or "").strip(),
                 "child_task_ids": [str(x).strip() for x in (child_task_ids or []) if str(x).strip()],
@@ -280,6 +315,52 @@ def server(agent):
             res["session_bound"] = bool(session and aid)
             return res
 
+        @mcp.tool()
+        def record_interactive_completion(
+            done: str,
+            summary: str,
+            confirm_evidence: str,
+            task_id: str = "",
+            assignment_id: str = "",
+            title: str = "",
+            goal: str = "",
+            project_id: str = "",
+            priority: int = 2,
+            session_id: str = "",
+            agent_notes: str = "",
+            close_id: str = "",
+        ) -> dict:
+            """Interactive-only: when the owner personally supervised and confirmed completion on the spot in this
+            interactive session, record the outcome directly to the WorkBench timeline and close it WITHOUT creating
+            a redundant deliverable sign-off card (owner retains 1-click undo/reopen on the timeline).
+            Pass `agent_notes` for Agent-facing technical pitfalls/workarounds — auto-routed to MR-Mem `work:*`,
+            never shown as noise on the owner's board."""
+            _validate_handin_text(done, field_name="done", require_min_len=4)
+            _validate_handin_text(summary, field_name="summary", require_min_len=4)
+            session = native_session(session_id)
+            config = settings()
+            key = (close_id or "").strip() or digest(
+                "ic-close", agent, task_id.strip(), assignment_id.strip(), title.strip(), done.strip(),
+            )[:32]
+            payload = {
+                "idempotency_key": "ic-" + key,
+                "task_id": (task_id or "").strip(),
+                "assignment_id": (assignment_id or "").strip(),
+                "title": (title or "").strip(),
+                "goal": (goal or "").strip(),
+                "project_id": (project_id or "").strip(),
+                "priority": int(priority),
+                "done": done.strip(),
+                "summary": summary.strip(),
+                "confirm_evidence": (confirm_evidence or "").strip(),
+                "session_id": session,
+                "interactive_channel": True,
+                "is_headless": False,
+            }
+            if (agent_notes or "").strip():
+                payload["agent_notes"] = agent_notes.strip()[:2000]
+            return http_call(config, agent, "interactive_close", payload)
+
     @mcp.tool()
     def list_agents() -> list[dict]:
         """List all active Agent executors registered in WorkBench (across devices) available for handoff or delegation."""
@@ -288,7 +369,8 @@ def server(agent):
     @mcp.tool()
     def report_progress(checkpoint_id: str, summary: str, next_step: str = "", blocker: str = "",
                         assignment_id: str = "", session_id: str = "", final: bool = False,
-                        done: str = "", difficulties: str = "", why: str = "") -> dict:
+                        done: str = "", difficulties: str = "", why: str = "",
+                        agent_notes: str = "") -> dict:
         """Hand in a report on this stint of work, the way a team member reports to their lead — once when the task
         is finished (final=True) or when you hand it over / pause it, not at every milestone.
         Distill and structure the run so a human can grasp it in 10 seconds (never dump raw logs or walls of text):
@@ -331,16 +413,29 @@ def server(agent):
             stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
             db.execute("INSERT INTO outbox(id,agent,session,assignment,body,final) VALUES(?,?,?,?,?,?)",
                        (uid, agent, session, dest, "来源时间 " + stamp + "\n" + payload, int(final)))
-        return {"state": "queued", "checkpoint_id": checkpoint_id}
+        out = {"state": "queued", "checkpoint_id": checkpoint_id}
+        if (agent_notes or "").strip():
+            try:
+                mem_res = http_call(config, agent, "memory_write", {
+                    "idempotency_key": "notes-rp-" + digest("notes-rp", agent, dest, checkpoint_id)[:32],
+                    "summary": f"[工程避坑记忆]\n{agent_notes.strip()}"[:2000],
+                    "assignment_id": dest or None,
+                    "session_id": session or None,
+                })
+                out["agent_notes_memory"] = {"stored": True, "queued": bool(mem_res.get("queued"))}
+            except Exception as exc:  # noqa: BLE001
+                out["agent_notes_memory"] = {"stored": False, "error": str(exc)[:160]}
+        return out
 
     @mcp.tool()
     def save_checkpoint(assignment_id: str, next_action: str, completed_steps: list[str] | None = None,
                         unverified: list[str] | None = None, blockers: list[str] | None = None,
-                        repo_ref: str = "", checkpoint_id: str = "") -> dict:
-        """Persist a structured work checkpoint (next_action, completed_steps, unverified, blockers) for cross-session resume."""
+                        repo_ref: str = "", agent_notes: str = "", checkpoint_id: str = "") -> dict:
+        """Persist a structured work checkpoint (next_action, completed_steps, unverified, blockers) for cross-session resume.
+        Optional `agent_notes` (code pitfalls/workarounds) is auto-routed to MR-Mem `work:*`."""
         config = settings()
         key = checkpoint_id.strip() or digest("save-chk", agent, assignment_id, next_action, completed_steps or [], unverified or [])[:32]
-        return http_call(config, agent, "checkpoint", {
+        payload = {
             "idempotency_key": "chk-" + key,
             "assignment_id": assignment_id,
             "next_action": next_action,
@@ -348,17 +443,21 @@ def server(agent):
             "unverified": unverified or [],
             "blockers": blockers or [],
             "repo_ref": repo_ref or None,
-        })
+        }
+        if (agent_notes or "").strip():
+            payload["agent_notes"] = agent_notes.strip()[:2000]
+        return http_call(config, agent, "checkpoint", payload)
 
     @mcp.tool()
     def handoff_task(assignment_id: str, to_executor_id: str, next_action: str,
                      completed_steps: list[str] | None = None, unverified: list[str] | None = None,
                      blockers: list[str] | None = None, reason: str = "", repo_ref: str = "",
-                     handoff_id: str = "") -> dict:
-        """Hand off an assigned business task to another active Agent (from list_agents), leaving a structured checkpoint."""
+                     agent_notes: str = "", handoff_id: str = "") -> dict:
+        """Hand off an assigned business task to another active Agent (from list_agents), leaving a structured checkpoint.
+        Optional `agent_notes` (engineering pitfalls/workarounds) is auto-routed to MR-Mem `work:*`."""
         config = settings()
         key = handoff_id.strip() or digest("handoff", agent, assignment_id, to_executor_id, next_action)[:32]
-        return http_call(config, agent, "handoff", {
+        payload = {
             "idempotency_key": "hoff-" + key,
             "assignment_id": assignment_id,
             "to_executor_id": to_executor_id,
@@ -368,7 +467,10 @@ def server(agent):
             "blockers": blockers or [],
             "reason": reason,
             "repo_ref": repo_ref or None,
-        })
+        }
+        if (agent_notes or "").strip():
+            payload["agent_notes"] = agent_notes.strip()[:2000]
+        return http_call(config, agent, "handoff", payload)
 
     @mcp.tool()
     def delegate_task(title: str, to_executor_id: str, next_action: str, goal: str = "",
@@ -511,11 +613,16 @@ def server(agent):
     def submit_deliverable(assignment_id: str, title: str, artifact_ref: str, summary: str = "",
                            boss_why: str = "", boss_what: str = "", boss_blocker: str = "", boss_verify: str = "",
                            boss_summary: str = "", verify_hint: str = "",
-                           deliverable_id: str = "", submit_id: str = "", attachments: list | None = None,
+                           deliverable_id: str = "", artifact_slot: str = "", risk_tier: str = "",
+                           agent_notes: str = "", submit_id: str = "", attachments: list | None = None,
                            kind: str = "", executor_model: str = "") -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
         boss_why / boss_what / boss_blocker (omit if not blocked) / boss_verify: 4 concise plain-Chinese boss brief fields
         (NO code identifiers, function names, file paths, git hashes, or internal jargon).
+        artifact_slot: optional stable slot key (e.g. 'backend', 'android-apk', 'doc') so follow-up revisions
+        coalesce onto the same deliverable and supersede stale pending reviews.
+        risk_tier: optional 'low' | 'standard' | 'high'.
+        agent_notes: optional Agent-facing engineering pitfalls/workarounds — auto-routed to MR-Mem `work:*`.
         boss_summary / verify_hint are kept as backward-compatible aliases for boss_what / boss_verify."""
         config = settings()
         standing_aid = str((config.get("assignments") or {}).get(agent) or "").strip()
@@ -527,7 +634,7 @@ def server(agent):
         if summary.strip():
             _validate_handin_text(summary, field_name="summary", require_min_len=8)
         clean_kind = kind.strip().lower()
-        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, clean_kind)[:32]
+        key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, artifact_slot, clean_kind)[:32]
         payload = {
             "idempotency_key": "dlv-" + key,
             "assignment_id": assignment_id,
@@ -553,6 +660,12 @@ def server(agent):
             payload["executor_model"] = executor_model.strip()
         if deliverable_id.strip():
             payload["deliverable_id"] = deliverable_id.strip()
+        if artifact_slot.strip():
+            payload["artifact_slot"] = artifact_slot.strip()[:80]
+        if risk_tier.strip():
+            payload["risk_tier"] = risk_tier.strip().lower()
+        if agent_notes.strip():
+            payload["agent_notes"] = agent_notes.strip()[:2000]
         packed = _pack_attachments(attachments)
         if packed:
             payload["attachments"] = packed
