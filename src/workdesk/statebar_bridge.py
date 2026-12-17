@@ -18,14 +18,16 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
-from .storage import utc_now
+from .storage import read_snapshot, utc_now, write_transaction
 
 DND_STATE_KEYS = frozenset({"sleeping", "meeting", "driving"})
 BREAKTHROUGH_KINDS = frozenset({
@@ -86,6 +88,7 @@ class StatebarBridge:
         bus_url: str | None = None,
         bus_token: str | None = None,
         subject_id: str | None = None,
+        database: str | Path | None = None,
         clock: Callable[[], str] = utc_now,
         timeout_seconds: float = 2.0,
         cache_ttl_seconds: float = 30.0,
@@ -105,6 +108,7 @@ class StatebarBridge:
         self._subject_id = (
             subject_id if subject_id is not None else os.environ.get("WORKBENCH_STATEBAR_SUBJECT", "default-user")
         ).strip() or "default-user"
+        self._db = str(database) if database is not None else None
         self._clock = clock
         self._timeout = float(timeout_seconds)
         self._cache_ttl = float(cache_ttl_seconds)
@@ -119,19 +123,71 @@ class StatebarBridge:
     def configured(self) -> bool:
         return bool(self._statebar_url or self._bus_url)
 
+    def _persist_pushed_snapshot(self, snapshot: dict[str, Any], ttl_seconds: float) -> None:
+        if not self._db:
+            return
+        now_epoch = time.time()
+        expires_at = now_epoch + ttl_seconds
+        payload_json = json.dumps(snapshot, ensure_ascii=False)
+        try:
+            with write_transaction(self._db) as conn:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS statebar_snapshot_cache (
+                         subject_id TEXT PRIMARY KEY,
+                         snapshot_json TEXT NOT NULL,
+                         pushed_at REAL NOT NULL,
+                         expires_at REAL NOT NULL
+                       )"""
+                )
+                conn.execute(
+                    """INSERT INTO statebar_snapshot_cache(subject_id, snapshot_json, pushed_at, expires_at)
+                       VALUES(?, ?, ?, ?)
+                       ON CONFLICT(subject_id) DO UPDATE SET
+                         snapshot_json=excluded.snapshot_json,
+                         pushed_at=excluded.pushed_at,
+                         expires_at=excluded.expires_at""",
+                    (self._subject_id, payload_json, now_epoch, expires_at),
+                )
+        except sqlite3.Error:
+            pass
+
+    def _load_persisted_pushed_snapshot(self) -> tuple[dict[str, Any], float] | None:
+        if not self._db:
+            return None
+        now_epoch = time.time()
+        try:
+            with read_snapshot(self._db) as conn:
+                row = conn.execute(
+                    """SELECT snapshot_json, expires_at
+                       FROM statebar_snapshot_cache
+                       WHERE subject_id=? AND expires_at>=?""",
+                    (self._subject_id, now_epoch),
+                ).fetchone()
+            if row is None:
+                return None
+            data = json.loads(row["snapshot_json"] or "{}")
+            remaining = max(0.0, float(row["expires_at"]) - now_epoch)
+            if isinstance(data, dict) and remaining > 0.0:
+                return data, remaining
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+        return None
+
     def set_pushed_snapshot(self, snapshot: dict[str, Any], *, ttl_seconds: float = 180.0) -> dict[str, Any]:
         """Accept a live Statebar snapshot pushed from HomeHub / external bus (`POST /v1/statebar/push`)."""
         if not isinstance(snapshot, dict):
             raise ValueError("snapshot must be an object")
+        clean_ttl = max(10.0, min(3600.0, float(ttl_seconds)))
         with self._lock:
             self._pushed_snapshot = dict(snapshot)
             self._pushed_at = time.monotonic()
-            self._pushed_ttl = max(10.0, min(3600.0, float(ttl_seconds)))
+            self._pushed_ttl = clean_ttl
+        self._persist_pushed_snapshot(snapshot, clean_ttl)
         dnd_keys = _extract_active_dnd_keys(snapshot)
         return {"ok": True, "dnd_active": bool(dnd_keys), "active_dnd_keys": dnd_keys}
 
     def fetch_snapshot(self, query: str = "", *, force_refresh: bool = False) -> dict[str, Any] | None:
-        """Read current Statebar snapshot (prefers fresh bus push cache, else queries Statebar REST)."""
+        """Read current Statebar snapshot (prefers fresh bus push cache, else SQLite cache, else Statebar REST)."""
         now_mono = time.monotonic()
         with self._lock:
             if (
@@ -148,6 +204,16 @@ class StatebarBridge:
                 and (now_mono - self._cached_at) <= self._cache_ttl
             ):
                 return dict(self._cached_snapshot)
+
+        if not force_refresh and not query:
+            persisted = self._load_persisted_pushed_snapshot()
+            if persisted is not None:
+                snap_data, remaining_ttl = persisted
+                with self._lock:
+                    self._pushed_snapshot = dict(snap_data)
+                    self._pushed_at = time.monotonic()
+                    self._pushed_ttl = remaining_ttl
+                return dict(snap_data)
 
         if not self._statebar_url:
             return None
@@ -191,7 +257,7 @@ class StatebarBridge:
         event_id: str,
         actor_kind: str = "human",
         is_headless: bool = False,
-        activity: str = "work",
+        activity: str | None = "work",
         focus_title: str = "",
         ttl_seconds: int = 1800,
         observed_at: str | None = None,
@@ -199,6 +265,7 @@ class StatebarBridge:
         """Emit genuine human interactive presence/work activity to external bus or Statebar `/v1/signals`.
 
         HARD INVARIANT: headless/background Agents are strictly blocked from emitting human signals.
+        Pass `activity=None` (or `""`) for awake-only presence signals (e.g. casual companion messages).
         """
         if is_headless or str(actor_kind or "").strip().lower() != "human":
             return {"emitted": False, "reason": "headless_or_non_human_blocked"}
@@ -213,29 +280,30 @@ class StatebarBridge:
             return {"emitted": False, "reason": "not_configured"}
 
         obs_ts = observed_at or self._clock()
-        clean_act = str(activity or "work").strip().lower()
-        if clean_act not in ("work", "coding", "meeting", "reading", "studying"):
-            clean_act = "work"
-        clean_ttl = max(300, min(7200, int(ttl_seconds or 1800)))
-        sig_meta: dict[str, Any] = {}
-        if str(focus_title or "").strip():
-            sig_meta["focus_title"] = str(focus_title).strip()[:80]
+        signals: list[dict[str, Any]] = [
+            {"category": "sleep", "key": "awake", "ttl_seconds": 3600},
+        ]
+        raw_act = "" if activity is None else str(activity).strip().lower()
+        if raw_act:
+            clean_act = raw_act if raw_act in ("work", "coding", "meeting", "reading", "studying") else "work"
+            clean_ttl = max(300, min(7200, int(ttl_seconds or 1800)))
+            sig_meta: dict[str, Any] = {}
+            if str(focus_title or "").strip():
+                sig_meta["focus_title"] = str(focus_title).strip()[:80]
+            signals.append({
+                "category": "activity",
+                "key": clean_act,
+                "status": "in_progress",
+                "ttl_seconds": clean_ttl,
+                **({"meta": sig_meta} if sig_meta else {}),
+            })
         payload = {
             "subject_id": self._subject_id,
             "event_id": str(event_id).strip()[:120],
             "probe_id": "workbench-server",
             "probe_kind": "workbench_human",
             "observed_at": obs_ts,
-            "signals": [
-                {"category": "sleep", "key": "awake", "ttl_seconds": 3600},
-                {
-                    "category": "activity",
-                    "key": clean_act,
-                    "status": "in_progress",
-                    "ttl_seconds": clean_ttl,
-                    **({"meta": sig_meta} if sig_meta else {}),
-                },
-            ],
+            "signals": signals,
         }
         headers = {"Content-Type": "application/json"}
         if target_token:

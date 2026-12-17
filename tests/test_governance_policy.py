@@ -60,6 +60,54 @@ class GovernancePolicyUnitTests(unittest.TestCase):
         self.assertEqual(solo.review_policy.review_budget.idle_timeout_s, 180)
         self.assertEqual(solo.review_policy.review_budget.total_timeout_s, 480)
 
+        # Solo mode enables recommended Phase 3 ReviewPolicy presets; team/org keep False
+        self.assertTrue(solo.review_policy.rework_only_on_blocking)
+        self.assertTrue(solo.review_policy.batch_low_risk_passed)
+        self.assertTrue(solo.review_policy.require_evidence_on_deep_pass)
+        for other in (team, org):
+            self.assertFalse(other.review_policy.rework_only_on_blocking)
+            self.assertFalse(other.review_policy.batch_low_risk_passed)
+            self.assertFalse(other.review_policy.require_evidence_on_deep_pass)
+
+        # Explicit overrides can still turn off individual solo preset flags
+        solo_custom = policy_for_mode("solo", review_policy={"rework_only_on_blocking": False})
+        self.assertFalse(solo_custom.review_policy.rework_only_on_blocking)
+        self.assertTrue(solo_custom.review_policy.batch_low_risk_passed)
+        self.assertTrue(solo_custom.review_policy.require_evidence_on_deep_pass)
+
+    def test_fallback_when_same_family_ordered_list_skips_cooling_down_families(self):
+        from workdesk.reviews import select_review_model
+
+        rp = ReviewPolicy.from_raw({
+            "fallback_when_same_family": [
+                "claude-opus-5-5-high",
+                "gemini-4-neon-medium",
+                "claude-opus-5-5-high",  # duplicate deduplicated
+            ]
+        })
+        self.assertEqual(rp.fallback_when_same_family, ("claude-opus-5-5-high", "gemini-4-neon-medium"))
+        self.assertEqual(rp.to_dict()["fallback_when_same_family"], ["claude-opus-5-5-high", "gemini-4-neon-medium"])
+        self.assertEqual(select_review_model("gemini-4-carbon-high", rp), "claude-opus-5-5-high")
+        self.assertEqual(
+            select_review_model("gemini-4-carbon-high", rp, cooling_down_families={"claude"}),
+            "gemini-4-neon-medium",
+        )
+        # All cooled -> deterministic fallback to first entry
+        self.assertEqual(
+            select_review_model("gemini-4-carbon-high", rp, cooling_down_families={"claude", "neon"}),
+            "claude-opus-5-5-high",
+        )
+        # Non-carbon producing model uses default_model
+        self.assertEqual(select_review_model("claude-opus-5-5-high", rp), rp.default_model)
+
+        # Invalid list values rejected
+        with self.assertRaises(InvalidOperation):
+            ReviewPolicy.from_raw({"fallback_when_same_family": []})
+        with self.assertRaises(InvalidOperation):
+            ReviewPolicy.from_raw({"fallback_when_same_family": ["  "]})
+        with self.assertRaises(InvalidOperation):
+            ReviewPolicy.from_raw({"fallback_when_same_family": [123]})
+
     def test_single_field_overrides_and_invariants(self):
         custom = policy_for_mode(
             "org",

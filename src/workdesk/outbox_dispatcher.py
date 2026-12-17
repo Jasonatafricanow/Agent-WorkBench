@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -547,6 +548,33 @@ def resolve_bot_token(tokens: dict[str, str], bot_id: str, *, is_proactive: bool
     return tokens.get("default") or tokens.get("companion")
 
 
+_DEFAULT_STATEBAR_LOCK = threading.Lock()
+_DEFAULT_STATEBAR_CACHE: tuple[tuple[str, str, str, str, str], Any] | None = None
+
+
+def _get_shared_statebar_bridge() -> Any | None:
+    """Return a process-wide reused StatebarBridge matching current env vars (preserves 30s local TTL cache)."""
+    sb_url = os.environ.get("WORKBENCH_STATEBAR_URL", "").strip()
+    bus_url = os.environ.get("WORKBENCH_BUS_URL", "").strip()
+    if not sb_url and not bus_url:
+        return None
+    key = (
+        sb_url,
+        os.environ.get("WORKBENCH_STATEBAR_TOKEN", "").strip(),
+        bus_url,
+        os.environ.get("WORKBENCH_BUS_TOKEN", "").strip(),
+        os.environ.get("WORKBENCH_STATEBAR_SUBJECT", "default-user").strip() or "default-user",
+    )
+    global _DEFAULT_STATEBAR_CACHE
+    with _DEFAULT_STATEBAR_LOCK:
+        if _DEFAULT_STATEBAR_CACHE is not None and _DEFAULT_STATEBAR_CACHE[0] == key:
+            return _DEFAULT_STATEBAR_CACHE[1]
+        from .statebar_bridge import StatebarBridge
+        bridge = StatebarBridge()
+        _DEFAULT_STATEBAR_CACHE = (key, bridge)
+        return bridge
+
+
 def _wb_post(wb_url: str, token: str, path: str, payload: dict) -> dict:
     req = urllib.request.Request(
         wb_url.rstrip("/") + path,
@@ -596,15 +624,13 @@ def dispatch_once(
                 dnd_state = res_dnd
         except Exception:  # noqa: BLE001
             dnd_state = None
-        if dnd_state is None and (
-            os.environ.get("WORKBENCH_STATEBAR_URL", "").strip()
-            or os.environ.get("WORKBENCH_BUS_URL", "").strip()
-        ):
-            from .statebar_bridge import StatebarBridge
-            try:
-                dnd_state = StatebarBridge().read_dnd_state()
-            except Exception:  # noqa: BLE001
-                dnd_state = None
+        if dnd_state is None:
+            shared_sb = _get_shared_statebar_bridge()
+            if shared_sb is not None:
+                try:
+                    dnd_state = shared_sb.read_dnd_state()
+                except Exception:  # noqa: BLE001
+                    dnd_state = None
     sent, failed, deferred = 0, 0, 0
     for item in claimed:
         did = item["delivery_id"]

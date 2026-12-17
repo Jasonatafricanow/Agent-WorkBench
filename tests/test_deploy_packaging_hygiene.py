@@ -154,6 +154,10 @@ class DeployPackagingHygieneTests(unittest.TestCase):
             outbox = parsed["services"]["workbench-outbox"]
             self.assertEqual(outbox["command"], ["dispatch-outbox", "--interval-seconds", "15"])
             self.assertNotIn("volumes", outbox)
+            for svc_name in ("workbench", "workbench-outbox"):
+                env = parsed["services"][svc_name]["environment"]
+                self.assertEqual(env.get("WORKBENCH_STATEBAR_URL"), "${WORKBENCH_STATEBAR_URL:-}")
+                self.assertEqual(env.get("WORKBENCH_STATEBAR_TOKEN"), "${WORKBENCH_STATEBAR_TOKEN:-}")
             self.assertEqual(parsed["services"]["facetide"]["profiles"], ["insights"])
             self.assertEqual(parsed["services"]["atlas"]["profiles"], ["insights"])
             self.assertEqual(parsed["services"]["nutrition-mcp"]["profiles"], ["health"])
@@ -167,6 +171,8 @@ class DeployPackagingHygieneTests(unittest.TestCase):
             self.assertEqual(found_svcs, expected_services)
             self.assertEqual(found_vols, expected_volumes)
             self.assertIn('command: ["dispatch-outbox", "--interval-seconds", "15"]', raw)
+            self.assertIn('WORKBENCH_STATEBAR_URL: ${WORKBENCH_STATEBAR_URL:-}', raw)
+            self.assertIn('WORKBENCH_STATEBAR_TOKEN: ${WORKBENCH_STATEBAR_TOKEN:-}', raw)
             self.assertIn('profiles: ["insights"]', raw)
             self.assertIn('profiles: ["health"]', raw)
 

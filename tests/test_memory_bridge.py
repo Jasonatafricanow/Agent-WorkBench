@@ -402,7 +402,7 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(seen[1][1]["user_id"], "personal:work")
         self.assertEqual(w_pers["compile_profile"], "companion")
 
-        # 3. Search passes preset & as_of and returns summaries + spans + conflict_pairs
+        # 3. Search passes preset & as_of; default response is compact (omits spans & duplicated summary text)
         sr = bridge.search(
             actor,
             query="双轨适配",
@@ -414,13 +414,24 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(seen[2][1]["preset"], "v4.1_benchmark")
         self.assertEqual(seen[2][1]["as_of"], "2026-12-12T20:00:00Z")
         self.assertEqual(sr["conflict_pairs"], [["N1", "N2"]])
-        self.assertEqual(len(sr["spans"]), 1)
+        self.assertEqual(sr["spans"], [])
+        self.assertEqual(sr["total_matched_spans"], 1)
+        # Opt-in include_spans=True returns raw spans
+        sr_full = bridge.search(
+            actor,
+            query="双轨适配",
+            limit=5,
+            preset="v4.1_benchmark",
+            as_of="2026-12-12T20:00:00Z",
+            include_spans=True,
+        )
+        self.assertEqual(len(sr_full["spans"]), 1)
 
         # 4. Sleep calls /v1/memory/sleep and resets pending write counter
         sl = bridge.sleep(actor)
         self.assertTrue(sl["ok"])
         self.assertTrue(sl["healthy"])
-        self.assertEqual(seen[3][0], "/v1/memory/sleep")
+        self.assertEqual(seen[4][0], "/v1/memory/sleep")
         self.assertEqual(bridge._writes_since_sleep, 0)
 
         # 5. Durable offline queue replays to /v1/memory/add when sidecar recovers
@@ -494,14 +505,26 @@ class MemoryBridgeTests(unittest.TestCase):
 
         bridge._post = fake_post
         actor = ActorContext("work", "agy", "editor", "test")
-        sr = bridge.search(actor, query="测试排序与截断", limit=2)
+        # Default compact mode: deduplicates summaries.text and omits spans
+        sr_compact = bridge.search(actor, query="测试排序与截断", limit=2)
+        self.assertEqual([s["global_id"] for s in sr_compact["summaries"]], ["N2", "N3"])
+        self.assertTrue(all("text" not in s and "summary" not in s for s in sr_compact["summaries"]))
+        self.assertEqual([it["id"] for it in sr_compact["items"]], ["sb:N2", "sb:N3"])
+        self.assertEqual(sr_compact["items"][0]["text"], "最高分块")
+        self.assertEqual(sr_compact["spans"], [])
+        self.assertEqual(sr_compact["total_matched_summaries"], 4)
+        self.assertEqual(sr_compact["total_matched_spans"], 5)
 
+        # Explicit include_spans=True returns full summaries and trimmed bound spans
+        sr = bridge.search(actor, query="测试排序与截断", limit=2, include_spans=True)
         self.assertEqual([s["global_id"] for s in sr["summaries"]], ["N2", "N3"])
+        self.assertEqual(sr["summaries"][0]["text"], "最高分块")
         self.assertEqual([it["id"] for it in sr["items"]], ["sb:N2", "sb:N3"])
         self.assertEqual([sp["span_id"] for sp in sr["spans"]], ["M2.1", "M2.2", "M3.1"])
         self.assertLessEqual(len(sr["spans"][1]["full_text"]), 585)
         self.assertEqual(sr["total_matched_summaries"], 4)
         self.assertEqual(sr["total_matched_spans"], 5)
+        self.assertLess(len(json.dumps(sr_compact, ensure_ascii=False)), len(json.dumps(sr, ensure_ascii=False)))
 
 
 if __name__ == "__main__":

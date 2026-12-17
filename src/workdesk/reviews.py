@@ -11,7 +11,7 @@ Rules enforced here:
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterable
 
 from .errors import Forbidden, InvalidOperation
 from .policy import ReviewPolicy, load_workspace_policy
@@ -80,7 +80,7 @@ def count_blocking_issues(issues: list[dict[str, str]], checks: list[dict[str, s
     return hi + fl
 
 REVIEW_MODEL_DEFAULT = _DEFAULT_POLICY.default_model
-REVIEW_MODEL_WHEN_CARBON = _DEFAULT_POLICY.fallback_when_same_family
+REVIEW_MODEL_WHEN_CARBON = _DEFAULT_POLICY.resolve_fallback_when_same_family()
 REVIEW_MODEL_WHEN_UNKNOWN = _DEFAULT_POLICY.fallback_when_unknown
 
 
@@ -89,7 +89,12 @@ def workspace_review_policy(conn, workspace_id: str) -> ReviewPolicy:
     return load_workspace_policy(conn, workspace_id).review_policy
 
 
-def select_review_model(executor_model: str | None, policy: ReviewPolicy | None = None) -> str:
+def select_review_model(
+    executor_model: str | None,
+    policy: ReviewPolicy | None = None,
+    *,
+    cooling_down_families: Iterable[str] | None = None,
+) -> str:
     """Choose the reviewer model from the producing model so the same family never grades itself."""
     pol = policy or _DEFAULT_POLICY
     raw = (executor_model or "").strip().lower()
@@ -97,7 +102,7 @@ def select_review_model(executor_model: str | None, policy: ReviewPolicy | None 
         return pol.fallback_when_unknown
     marker = (pol.same_family_marker or "carbon").strip().lower()
     if marker and marker in raw:
-        return pol.fallback_when_same_family
+        return pol.resolve_fallback_when_same_family(cooling_down_families)
     return pol.default_model
 
 

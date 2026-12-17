@@ -462,7 +462,8 @@ class SelfLoopEngineTests(unittest.TestCase):
         rev_a = self.svc.apply(actor=reviewer, idempotency_key="rev-a", operations=[
             {"op": "executor_receipt", "assignment_id": sub_a["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
             {"op": "executor_submit_review", "assignment_id": sub_a["review_wake_event_id"],
-             "verdict": "passed", "summary": "Schema looks clean", "checks": [{"item": "sql", "result": "pass"}],
+             "verdict": "passed", "summary": "Schema looks clean",
+             "checks": [{"item": "sql", "result": "pass", "evidence": "sqlite3 pragma ok"}],
              "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
         ])[1]
         self.assertTrue(rev_a["step_verified"])
@@ -493,7 +494,8 @@ class SelfLoopEngineTests(unittest.TestCase):
         rev_b = self.svc.apply(actor=reviewer, idempotency_key="rev-b", operations=[
             {"op": "executor_receipt", "assignment_id": sub_b["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
             {"op": "executor_submit_review", "assignment_id": sub_b["review_wake_event_id"],
-             "verdict": "passed", "summary": "Service tests pass", "checks": [{"item": "pytest", "result": "pass"}],
+             "verdict": "passed", "summary": "Service tests pass",
+             "checks": [{"item": "pytest", "result": "pass", "evidence": "all service tests ok"}],
              "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
         ])[1]
         self.assertTrue(rev_b["step_verified"])
@@ -523,13 +525,16 @@ class SelfLoopEngineTests(unittest.TestCase):
         rev_p = self.svc.apply(actor=reviewer, idempotency_key="rev-p", operations=[
             {"op": "executor_receipt", "assignment_id": sub_p["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
             {"op": "executor_submit_review", "assignment_id": sub_p["review_wake_event_id"],
-             "verdict": "passed", "summary": "Release fully verified", "checks": [{"item": "e2e", "result": "pass"}],
+             "verdict": "passed", "summary": "Release fully verified",
+             "checks": [{"item": "e2e", "result": "pass", "evidence": "e2e suite ok"}],
              "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
         ])[1]
 
-        # CORE RED LINE: Parent (deliverable) MUST NOT auto-verify or auto-close; owner is notified for 1-click sign-off!
+        # CORE RED LINE: Parent (deliverable) MUST NOT auto-verify or auto-close;
+        # in solo mode batch_low_risk_passed=True routes clean passed items into batch_bucket without per-item ping.
         self.assertFalse(rev_p["step_verified"])
-        self.assertTrue(rev_p["owner_notified"])
+        self.assertEqual(rev_p["acceptance_bucket"], "batch_bucket")
+        self.assertFalse(rev_p["owner_notified"])
         self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "WAITING")
 
         # Executors (dev1 or reviewer) attempting to self-sign ACCEPTED MUST raise Forbidden!
@@ -607,6 +612,7 @@ class SelfLoopEngineTests(unittest.TestCase):
             {"op": "executor_receipt", "assignment_id": sub2["review_wake_event_id"], "action": "claim", "evidence_type": "system"},
             {"op": "executor_submit_review", "assignment_id": sub2["review_wake_event_id"],
              "verdict": "passed", "summary": "has high risk",
+             "checks": [{"item": "tests", "result": "pass", "evidence": "unit tests ok"}],
              "issues": [{"severity": "high", "title": "Potential race"}],
              "evidence_type": "reported_third_party"},
         ])[1]

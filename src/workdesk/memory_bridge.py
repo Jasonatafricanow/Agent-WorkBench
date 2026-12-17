@@ -114,7 +114,7 @@ def _extract_search_items(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _shape_truespan_search_result(
-    data: dict[str, Any], *, limit: int
+    data: dict[str, Any], *, limit: int, include_spans: bool = False
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, int]]:
     """Rank TrueSpan v4.1 search results by z_score descending and bound payload to `limit`.
 
@@ -156,14 +156,15 @@ def _shape_truespan_search_result(
     else:
         chosen_spans = raw_spans[:max_spans]
 
-    # Trim oversized span text to keep MCP responses compact
+    # Trim oversized span text to keep MCP responses compact (omit spans unless include_spans=True)
     trimmed_spans: list[dict[str, Any]] = []
-    for sp in chosen_spans:
-        sp_copy = dict(sp)
-        ft = sp_copy.get("full_text")
-        if isinstance(ft, str) and len(ft) > 600:
-            sp_copy["full_text"] = ft[:580].rstrip() + "…"
-        trimmed_spans.append(sp_copy)
+    if include_spans:
+        for sp in chosen_spans:
+            sp_copy = dict(sp)
+            ft = sp_copy.get("full_text")
+            if isinstance(ft, str) and len(ft) > 600:
+                sp_copy["full_text"] = ft[:580].rstrip() + "…"
+            trimmed_spans.append(sp_copy)
 
     # Filter conflict pairs to those involving selected blocks (preserve all when small)
     if selected_gids and len(raw_conflicts) > limit:
@@ -201,11 +202,20 @@ def _shape_truespan_search_result(
                 }
             )
 
+    if include_spans:
+        out_summaries = selected_summaries
+    else:
+        # Deduplicate text/summary already carried in `items` for compact default responses
+        out_summaries = [
+            {k: v for k, v in sb.items() if k not in ("text", "summary")}
+            for sb in selected_summaries
+        ]
+
     meta = {
         "total_matched_summaries": len(non_standing),
         "total_matched_spans": len(raw_spans),
     }
-    return items, selected_summaries, trimmed_spans, chosen_conflicts, meta
+    return items, out_summaries, trimmed_spans, chosen_conflicts, meta
 
 
 def _to_truespan_add_payload(
@@ -385,6 +395,7 @@ class MemoryBridge:
         as_of: str | None = None,
         session_kind: str | None = None,
         timeout_seconds: float | None = None,
+        include_spans: bool = False,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.read")
         clean = (query or "").strip()
@@ -437,7 +448,7 @@ class MemoryBridge:
         if status == 200:
             if self._api_mode == "truespan_v41":
                 shaped_items, shaped_summaries, shaped_spans, shaped_conflicts, shape_meta = (
-                    _shape_truespan_search_result(data, limit=limit)
+                    _shape_truespan_search_result(data, limit=limit, include_spans=include_spans)
                 )
                 return {
                     "executor_id": actor.principal_id,
