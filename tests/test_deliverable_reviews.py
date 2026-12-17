@@ -79,14 +79,14 @@ class DeliverableReviewFlowTests(Base):
         self.assertEqual(rj["review_context"]["recommended_model"], "gemini-4-carbon-medium")
         self.assertEqual(rj["review_context"]["submitter_id"], "agent")
 
-        # Agent finishes its own hand-in report (task moves DOING -> READY).
+        # Agent finishes its own hand-in report (task moves DOING -> WAITING awaiting review/acceptance).
         self.call("agent", "report", assignment_id=job["assignment_id"], idempotency_key="rep1",
                   text="done, awaiting review", final=True)
-        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("READY",)])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("WAITING",)])
 
-        # Reviewer claims review assignment: task stays READY (not forced back to DOING).
+        # Reviewer claims review assignment: task stays WAITING (not forced back to DOING).
         self.call("reviewer", "claim", assignment_id=rj["assignment_id"], idempotency_key="rclaim1")
-        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("READY",)])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("WAITING",)])
 
         # Reviewer cannot finish a review via report(final=True); must use submit_review.
         st_rep, _ = self.call_status("reviewer", "report", assignment_id=rj["assignment_id"],
@@ -129,7 +129,7 @@ class DeliverableReviewFlowTests(Base):
             action="move", nonce="early-close", task_id=job["task_id"], version=str(ver), to="DONE", reason="done"))
         self.assertEqual(st_close, 303)
         self.assertIn("err=", loc_close)
-        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("READY",)])
+        self.assertEqual(self.q("SELECT state FROM tasks WHERE id=?", job["task_id"]), [("WAITING",)])
 
         # Owner confirms accept_done=1 -> ACCEPTED + DONE.
         st_acc, loc_acc = self.fixture.post_form(self.fixture.form(

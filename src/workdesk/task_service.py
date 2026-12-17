@@ -76,6 +76,83 @@ REQUESTER_OPS = frozenset({"create_task", "append_progress", "request_human_acti
 NO_VERSION_CHECK = frozenset({"set_focus", "link_inbox", "respond_human_action"})
 MAX_TEXT = 4000
 
+DONE_SUMMARY_HISTORY_HEADER = "---\n【历史记录】"
+DONE_SUMMARY_HISTORY_SEP = f"\n\n{DONE_SUMMARY_HISTORY_HEADER}\n"
+
+
+def split_done_summary(raw: str | None) -> tuple[str, str]:
+    """Split `tasks.done_summary` into `(latest_summary, history_log)`.
+
+    New entries are written newest-first using `DONE_SUMMARY_HISTORY_SEP` between the latest
+    entry and older entries. Legacy rows without the separator were stored oldest-first, so we
+    return their final block as `latest_summary` and the remaining blocks newest-first as history.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return "", ""
+    if DONE_SUMMARY_HISTORY_SEP in text:
+        latest, history = text.split(DONE_SUMMARY_HISTORY_SEP, 1)
+        return latest.strip(), history.strip()
+    blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    if len(blocks) <= 1:
+        return text, ""
+    return blocks[-1], "\n\n".join(reversed(blocks[:-1]))
+
+
+def latest_done_summary(raw: str | None) -> str:
+    """Return the newest entry from `tasks.done_summary` (compatible with both new and legacy rows)."""
+    return split_done_summary(raw)[0]
+
+
+def format_done_summary(newest_first: list[str], *, max_len: int = MAX_TEXT) -> str:
+    """Format progress entries newest-first within `max_len`, preserving the latest entry intact."""
+    entries = [(e or "").strip() for e in newest_first if (e or "").strip()]
+    if not entries:
+        return ""
+    latest = entries[0]
+    if len(latest) >= max_len or len(entries) == 1:
+        return latest[:max_len]
+    rem = max_len - len(latest) - len(DONE_SUMMARY_HISTORY_SEP)
+    if rem <= 0:
+        return latest
+    kept_hist: list[str] = []
+    total = 0
+    for block in entries[1:]:
+        add = len(block) + (2 if kept_hist else 0)
+        if total + add > rem:
+            if not kept_hist and rem >= 40:
+                kept_hist.append(block[:rem].rstrip())
+            break
+        kept_hist.append(block)
+        total += add
+    if not kept_hist:
+        return latest
+    return latest + DONE_SUMMARY_HISTORY_SEP + "\n\n".join(kept_hist)
+
+
+def prepend_done_summary(prev: str | None, new_text: str | None, *, max_len: int = MAX_TEXT) -> str:
+    """Prepend `new_text` above `prev` so the latest valid delivery always appears at the top."""
+    cur = (new_text or "").strip()
+    old = (prev or "").strip()
+    if not cur:
+        return old[:max_len]
+    if not old:
+        return cur[:max_len]
+    prev_latest, prev_history = split_done_summary(old)
+    entries = [cur]
+    if prev_latest:
+        entries.append(prev_latest)
+    if prev_history:
+        entries.extend(b.strip() for b in prev_history.split("\n\n") if b.strip())
+    return format_done_summary(entries, max_len=max_len)
+
+
+def _attach_summary_parts(task_dict: dict[str, Any]) -> dict[str, Any]:
+    latest, history = split_done_summary(task_dict.get("done_summary"))
+    task_dict["latest_summary"] = latest
+    task_dict["history_log"] = history
+    return task_dict
+
 _VERSION_SUFFIX_RE = re.compile(r"(?:\s*\(v\d+\))+\s*$")
 
 
@@ -345,7 +422,7 @@ class SqliteTaskService:
             sources = [dict(r) | {"attachments": att_map.get(r["id"], [])} for r in src_rows]
             return {
                 "view": "full",
-                "task": dict(task),
+                "task": _attach_summary_parts(dict(task)),
                 "focus": [r["slot"] for r in conn.execute(
                     "SELECT slot FROM task_focus WHERE workspace_id=? AND task_id=?", (ws, task_id))],
                 "dependencies": [dict(r) for r in conn.execute(
@@ -391,7 +468,7 @@ class SqliteTaskService:
         local_now = datetime.fromisoformat(ts).astimezone(zone)
         tomorrow = (local_now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         cutoff = tomorrow.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return [dict(row) for row in conn.execute(
+        return [_attach_summary_parts(dict(row)) for row in conn.execute(
             """WITH candidates AS (
                  SELECT t.*, f.slot,
                         CASE WHEN t.soft_due_at IS NULL THEN t.official_due_at
@@ -428,7 +505,7 @@ class SqliteTaskService:
                 return {"view": "requester", "tasks": [self._requester_view(r) for r in rows]}
 
             def tasks(where: str, args: tuple = (), order: str = "priority, updated_at DESC, id"):
-                return [dict(r) for r in conn.execute(
+                return [_attach_summary_parts(dict(r)) for r in conn.execute(
                     f"SELECT * FROM tasks WHERE workspace_id=? AND {where} ORDER BY {order} LIMIT ?",
                     (ws, *args, limit))]
 
@@ -1601,21 +1678,7 @@ class _Batch:
         if op.get("replace_summary"):
             summary = text[:MAX_TEXT]
         else:
-            prev = (task["done_summary"] or "").strip()
-            combined = (prev + "\n\n" + text).strip() if prev else text
-            if len(combined) > MAX_TEXT:
-                blocks = [b for b in combined.split("\n\n") if b.strip()]
-                kept = []
-                total = 0
-                for b in reversed(blocks):
-                    add = len(b) + (2 if kept else 0)
-                    if kept and total + add > MAX_TEXT:
-                        break
-                    kept.append(b)
-                    total += add
-                summary = "\n\n".join(reversed(kept))[-MAX_TEXT:]
-            else:
-                summary = combined
+            summary = prepend_done_summary(task["done_summary"], text)
         after = {"done_summary": summary}
         if op.get("next_action") is not None:
             after["next_action"] = _text(op.get("next_action"), "next_action")
@@ -1628,14 +1691,14 @@ class _Batch:
             after={"progress": text, **after})}
 
     def _rebuild_done_summary(self, task_id: str) -> None:
-        """Recompute `tasks.done_summary` from the task's surviving progress events, keeping the
-        same newest-first truncation the append path uses so a redaction or revision stays within
-        MAX_TEXT. Events with a `redacted_at` are skipped; `revised_from_json` means `after_json`
-        already carries the newer copy, so we read it as written."""
+        """Recompute `tasks.done_summary` newest-first from the task's surviving progress events,
+        keeping the same latest-first truncation the append path uses so a redaction or revision
+        stays within MAX_TEXT. Events with a `redacted_at` are skipped; `revised_from_json` means
+        `after_json` already carries the newer copy, so we read it as written."""
         rows = self.c.execute(
             """SELECT after_json FROM task_events
                WHERE workspace_id=? AND task_id=? AND kind='progress' AND redacted_at IS NULL
-               ORDER BY occurred_at, recorded_at""", (self.ws, task_id)).fetchall()
+               ORDER BY occurred_at DESC, recorded_at DESC, rowid DESC""", (self.ws, task_id)).fetchall()
         texts: list[str] = []
         for r in rows:
             try:
@@ -1645,20 +1708,9 @@ class _Batch:
             text = after.get("progress")
             if isinstance(text, str) and text.strip():
                 texts.append(text.strip())
-        combined = "\n\n".join(texts).strip()
-        if len(combined) > MAX_TEXT:
-            blocks = [b for b in combined.split("\n\n") if b.strip()]
-            kept: list[str] = []
-            total = 0
-            for b in reversed(blocks):
-                add = len(b) + (2 if kept else 0)
-                if kept and total + add > MAX_TEXT:
-                    break
-                kept.append(b)
-                total += add
-            combined = "\n\n".join(reversed(kept))[-MAX_TEXT:]
+        combined = format_done_summary(texts)
         self.c.execute("UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
-                       (combined or None, self.ws, task_id))
+                       (combined, self.ws, task_id))
 
     def _event_row(self, event_id: Any) -> sqlite3.Row:
         if not isinstance(event_id, str) or not event_id:
@@ -1902,9 +1954,7 @@ class _Batch:
         merge_note = "\n".join(note_lines)
 
         prev_target = (target["done_summary"] or "").strip()
-        combined_target = (prev_target + "\n\n" + merge_note).strip() if prev_target else merge_note
-        if len(combined_target) > MAX_TEXT:
-            combined_target = combined_target[-MAX_TEXT:]
+        combined_target = prepend_done_summary(prev_target, merge_note)
         self.c.execute(
             "UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
             (combined_target, self.ws, target["id"]))
@@ -1917,9 +1967,7 @@ class _Batch:
         # Cancel source task with a pointer to the target task
         src_note = f"已合并至任务「{target['title']}」（{target['id']}）：{reason}"
         prev_src = (source["done_summary"] or "").strip()
-        combined_src = (prev_src + "\n\n" + src_note).strip() if prev_src else src_note
-        if len(combined_src) > MAX_TEXT:
-            combined_src = combined_src[-MAX_TEXT:]
+        combined_src = prepend_done_summary(prev_src, src_note)
         self.c.execute(
             "UPDATE tasks SET state='CANCELLED', completed_at=?, done_summary=? WHERE workspace_id=? AND id=?",
             (self.now, combined_src, self.ws, source["id"]))
@@ -1974,9 +2022,7 @@ class _Batch:
             (self.actor.principal_id, self.now, self.ws, task["id"]))
         note = f"【已由后续处理并归档】{reason}"
         prev = (task["done_summary"] or "").strip()
-        combined = (prev + "\n\n" + note).strip() if prev else note
-        if len(combined) > MAX_TEXT:
-            combined = combined[-MAX_TEXT:]
+        combined = prepend_done_summary(prev, note)
         self.c.execute(
             "UPDATE tasks SET state='CANCELLED', completed_at=?, done_summary=? WHERE workspace_id=? AND id=?",
             (self.now, combined, self.ws, task["id"]))
@@ -2063,10 +2109,11 @@ class _Batch:
                         "UPDATE tasks SET loop_started_at=? WHERE workspace_id=? AND id=? AND loop_started_at IS NULL",
                         (self.now, self.ws, job["task_id"]),
                     )
-                if task["state"] == "READY":
+                if task["state"] in ("READY", "WAITING"):
+                    prev_state = task["state"]
                     self.c.execute("UPDATE tasks SET state='DOING' WHERE workspace_id=? AND id=?", (self.ws, job["task_id"]))
                     self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已认领并开始执行"),
-                               evidence, before={"state": "READY"}, after={"state": "DOING"})
+                               evidence, before={"state": prev_state}, after={"state": "DOING"})
             after_accept: dict[str, Any] = {"executor_id": self.actor.principal_id}
             if is_triage:
                 after_accept.update(triage=True, report_id=job["report_id"])
@@ -2134,11 +2181,12 @@ class _Batch:
                         )
                         self._resume_delegators(job["task_id"], event_id, evidence)
                     else:
-                        if task["state"] == "DOING":
-                            self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                        if task["state"] in ("INBOX", "READY", "DOING"):
+                            prev_state = task["state"]
+                            self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?",
                                            (self.ws, job["task_id"]))
                             self.event(job["task_id"], "state_changed", dict(task_op, reason="Agent 已完成汇报，待主人验收"),
-                                       evidence, before={"state": "DOING"}, after={"state": "READY"})
+                                       evidence, before={"state": prev_state}, after={"state": "WAITING"})
                         has_in_review = self.c.execute(
                             """SELECT 1 FROM deliverables
                                WHERE workspace_id=? AND task_id=? AND review_status='in_review'
@@ -2657,7 +2705,7 @@ class _Batch:
                 "max_task_elapsed_seconds": f"预算熔断（累计运行已达上限 {elapsed_s}s/{lp.max_task_elapsed_seconds}s）",
                 "stuck_no_progress": f"零进展熔断（连续 {new_stuck}/{lp.max_stuck_repeats} 棒进度指纹无变化）",
             }.get(halt_reason, halt_reason)
-            snippet = (text or task["done_summary"] or "").strip().replace("\n", " ")[:240]
+            snippet = (text or latest_done_summary(task["done_summary"])).strip().replace("\n", " ")[:240]
             msg = (
                 f"🛑 自 Loop 熔断升级（需老板介入）\n"
                 f"任务：{task['title']}（{task_id}）\n"
@@ -3261,6 +3309,13 @@ class _Batch:
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
+        if task["state"] in ("INBOX", "READY"):
+            prev_state = task["state"]
+            self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?",
+                           (self.ws, task["id"]))
+            self.event(task["id"], "state_changed",
+                       {"reason": f"已提交交付物：{title} (v{revision})，待主人验收", "source_ref": job["id"]},
+                       evidence, before={"state": prev_state}, after={"state": "WAITING"})
         rp = workspace_review_policy(self.c, self.ws)
         from .reviews import resolve_review_tier
         review_tier = resolve_review_tier(kind, risk_tier)
@@ -3466,7 +3521,7 @@ class _Batch:
                ORDER BY recorded_at DESC, rowid DESC LIMIT 1""",
             (self.ws, did),
         ).fetchone()
-        dlv_summary = (sub_ev["reason"] if sub_ev and sub_ev["reason"] else "") or (task["done_summary"] or "")
+        dlv_summary = (sub_ev["reason"] if sub_ev and sub_ev["reason"] else "") or latest_done_summary(task["done_summary"])
         review_obj = {"id": review_id, "verdict": verdict, "summary": summary,
                       "boss_why": boss_why, "boss_what": boss_what,
                       "boss_blocker": boss_blocker, "boss_verify": boss_verify,
@@ -3485,8 +3540,18 @@ class _Batch:
                     f"合规退回自动返工（{new_rework_count}/{rp.max_rework_rounds} · "
                     f"{job['deliverable_title']} v{job['revision']}）：{feedback}"
                 )[:MAX_TEXT]
-                self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
-                               (rework_next, self.ws, task["id"]))
+                if task["state"] == "WAITING":
+                    self.c.execute("UPDATE tasks SET state='READY', next_action=? WHERE workspace_id=? AND id=?",
+                                   (rework_next, self.ws, task["id"]))
+                    self.event(
+                        task["id"], "state_changed",
+                        {"reason": f"合规审核退回自动返工（{new_rework_count}/{rp.max_rework_rounds}）",
+                         "source_ref": job["id"]},
+                        evidence, before={"state": "WAITING"}, after={"state": "READY"},
+                    )
+                else:
+                    self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                                   (rework_next, self.ws, task["id"]))
                 self.event(
                     task["id"], "deliverable_review_required",
                     {"reason": f"合规总监 ({who_name}) 自动打回第 {new_rework_count}/{rp.max_rework_rounds} 轮：{feedback[:300]}",
@@ -3833,6 +3898,24 @@ class _Batch:
         if self._is_standing_card(task_id):
             raise InvalidOperation("设备常驻开发进度卡无需主动接手，请直接向对应独立业务单操作", field="task_id")
         if task["state"] != "READY":
+            if task["state"] == "WAITING":
+                origin_marks_chk = ",".join("?" * len(EXECUTOR_WAKE_ORIGINS))
+                latest_wake_chk = self.c.execute(
+                    f"""SELECT status FROM wake_events
+                        WHERE workspace_id=? AND task_id=? AND origin IN ({origin_marks_chk})
+                        ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+                    (self.ws, task_id, *EXECUTOR_WAKE_ORIGINS),
+                ).fetchone()
+                pending_acc_chk = self.c.execute(
+                    """SELECT 1 FROM deliverables
+                       WHERE workspace_id=? AND task_id=? AND status IN ('SUBMITTED', 'ACKNOWLEDGED') LIMIT 1""",
+                    (self.ws, task_id),
+                ).fetchone()
+                if pending_acc_chk is not None and latest_wake_chk is not None and latest_wake_chk["status"] == "completed":
+                    raise InvalidOperation(
+                        "该任务已提交交付物待老板验收，如需返工请由老板退回或重新派单",
+                        field="task_id",
+                    )
             raise InvalidOperation(
                 f"仅支持接手 READY 状态的任务（当前状态：{task['state']}）",
                 field="task_id",
@@ -5099,9 +5182,7 @@ class _Batch:
             )
             if summary:
                 prev_sum = (downstream["done_summary"] or "").strip()
-                rollup = (prev_sum + "\n\n" + summary).strip() if prev_sum else summary
-                if len(rollup) > MAX_TEXT:
-                    rollup = rollup[-MAX_TEXT:]
+                rollup = prepend_done_summary(prev_sum, summary)
                 self.c.execute(
                     "UPDATE tasks SET done_summary=? WHERE workspace_id=? AND id=?",
                     (rollup, self.ws, ds_id),

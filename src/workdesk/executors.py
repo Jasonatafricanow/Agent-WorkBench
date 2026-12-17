@@ -1205,15 +1205,18 @@ def build_dev_resume_payload(conn, workspace_id: str, task_id: str) -> tuple[dic
     ).fetchone()
     if rework_ev:
         resume_ctx["latest_rework"] = dict(rework_ev)
+    from .task_service import split_done_summary
     delegated = []
     for d in conn.execute(
             """SELECT d.related_task_id, d.status AS dep_status, d.holder_name, c.title, c.state, c.done_summary
                FROM dependencies d JOIN tasks c ON c.workspace_id=d.workspace_id AND c.id=d.related_task_id
                WHERE d.workspace_id=? AND d.task_id=? AND d.kind='prerequisite_task'
                ORDER BY d.created_at DESC LIMIT 5""", (workspace_id, task_id)):
+        latest_res, hist_res = split_done_summary(d["done_summary"])
+        ordered_res = "\n\n".join(filter(None, (latest_res, hist_res)))
         child = {"task_id": d["related_task_id"], "title": d["title"], "state": d["state"],
                  "executor": d["holder_name"], "waiting": d["dep_status"] == "open",
-                 "result": (d["done_summary"] or "").strip()[-1500:]}
+                 "result": ordered_res[:1500]}
         child["deliverables"] = [dict(x) for x in conn.execute(
             """SELECT id, title, artifact_ref, status, revision FROM deliverables
                WHERE workspace_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 5""",
