@@ -1307,6 +1307,23 @@ class WorkbenchApp:
         if action == "dismiss_unknown_bulk":
             msg = self.owner_form({"action": "dismiss_unknown_bulk", "nonce": key})
             return {"ok": True, "action": action, "message": msg, "today": self.mobile_today()}
+        if action == "reopen_interactive":
+            if not tid:
+                raise InvalidOperation("task_id is required", field="task_id")
+            to_state = str(body.get("to_state") or "READY").strip().upper()
+            reason = str(body.get("reason") or "老板撤销现场确认结单，重新打开核查").strip()[:400]
+            res = self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"mob:reopen:{tid}:{key}",
+                operations=[{
+                    "op": "reopen_interactive_close",
+                    "task_id": tid,
+                    "to_state": to_state,
+                    "reason": reason,
+                    "evidence_type": "explicit_user",
+                }],
+            )[0]
+            return {"ok": True, "action": action, "message": "已撤销现场确认并重新打开任务", "result": res, "today": self.mobile_today()}
         if action in ("dismiss_blocker", "dismiss_all_blockers"):
             wid = str(body.get("wake_id") or "").strip()
             now_ts = utc_now()
@@ -1647,6 +1664,113 @@ class WorkbenchApp:
             except OSError:
                 pass
         return meta, raw
+
+    def route_agent_notes_to_memory(
+        self,
+        executor: ActorContext,
+        *,
+        action: str,
+        idempotency_key: str,
+        agent_notes: str,
+        task_id: str | None = None,
+        assignment_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Auto-route Agent-facing engineering notes (pitfalls, workarounds, verified commands)
+        to MR-Mem `work:*` without polluting owner-facing WorkBench views (Phase 2)."""
+        clean_notes = str(agent_notes or "").strip()
+        if not clean_notes:
+            return None
+        prefix = ""
+        if task_id:
+            with closing(connect(self.db)) as conn:
+                row = conn.execute(
+                    """SELECT t.title, p.title AS project_name FROM tasks t
+                       LEFT JOIN projects p ON p.workspace_id=t.workspace_id AND p.id=t.project_id
+                       WHERE t.workspace_id=? AND t.id=?""",
+                    (executor.workspace_id, task_id),
+                ).fetchone()
+                if row is not None:
+                    proj = (row["project_name"] or "").strip()
+                    head = f"{proj} / {row['title']}" if proj else str(row["title"])
+                    prefix = f"[工程避坑记忆 · {head[:120]}]\n"
+        body_text = (prefix + clean_notes)[:2000]
+        try:
+            res = self.memory_bridge.write(
+                executor,
+                summary=body_text,
+                idempotency_key=f"notes:{action}:{idempotency_key}"[:180],
+                task_id=task_id,
+                assignment_id=assignment_id,
+                session_id=session_id,
+                source_ref=f"workdesk://{executor.workspace_id}/tasks/{task_id or 'adhoc'}/agent_notes",
+                session_kind="work",
+                source_kind="engineering_note",
+            )
+            return {
+                "stored": True,
+                "queued": bool(res.get("queued")),
+                "id": res.get("id", ""),
+                "duplicate": bool(res.get("duplicate")),
+            }
+        except WorkbenchError as exc:
+            return {"stored": False, "error": exc.message[:160]}
+
+    def prewarm_work_memory(
+        self,
+        executor: ActorContext,
+        *,
+        task_id: str | None,
+        limit: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Auto-recall Top-K project/task engineering pitfalls from MR-Mem `work:*` on claim/resume.
+        Never blocks or raises when MR-Mem is offline, slow, or ungranted."""
+        if not task_id:
+            return []
+        try:
+            with closing(connect(self.db)) as conn:
+                row = conn.execute(
+                    """SELECT t.title, t.goal, p.title AS project_name FROM tasks t
+                       LEFT JOIN projects p ON p.workspace_id=t.workspace_id AND p.id=t.project_id
+                       WHERE t.workspace_id=? AND t.id=?""",
+                    (executor.workspace_id, task_id),
+                ).fetchone()
+        except Exception:  # noqa: BLE001
+            return []
+        if row is None:
+            return []
+        parts = [str(row["project_name"] or "").strip(), str(row["title"] or "").strip()]
+        goal_snip = " ".join(str(row["goal"] or "").split())[:120]
+        if goal_snip:
+            parts.append(goal_snip)
+        query = " ".join(p for p in parts if p).strip()[:400]
+        if not query:
+            return []
+        try:
+            res = self.memory_bridge.search(
+                executor,
+                query=query,
+                limit=max(1, min(6, int(limit))),
+                session_kind="work",
+                timeout_seconds=2.5,
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        if res.get("unavailable"):
+            return []
+        hints: list[dict[str, Any]] = []
+        for item in (res.get("items") or [])[:limit]:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or item.get("summary") or "").strip()
+            if not txt:
+                continue
+            hints.append({
+                "id": str(item.get("id") or ""),
+                "text": txt[:400],
+                "score": item.get("z_score", item.get("score", 0.0)),
+            })
+        return hints
 
     def mobile_architecture(self) -> dict[str, Any]:
         """Real-time loop architecture, multi-device executor health, Auto-Reviewer stats, and live blockers."""
@@ -2460,6 +2584,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/memory_search", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
+                "/v1/executor/find_active_tasks", "/v1/executor/merge_tasks", "/v1/executor/interactive_close",
                 "/v1/executor/list_agent_files",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
@@ -2505,6 +2630,14 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             executor,
                             include_downloaded=bool(body.get("include_downloaded")),
                             direction=str(body.get("direction") or "inbox"),
+                        )
+                    elif action == "find_active_tasks":
+                        result = executors.find_active_tasks(
+                            app.db,
+                            executor,
+                            project_id=str(body.get("project_id") or ""),
+                            query=str(body.get("query") or ""),
+                            limit=int(body.get("limit", 15)),
                         )
                     else:
                         key = body.get("idempotency_key")
@@ -2560,7 +2693,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                   **{k: body[k] for k in ("assignment_id", "title", "artifact_ref", "summary",
                                                           "boss_summary", "verify_hint",
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
-                                                          "deliverable_id", "kind", "executor_model") if k in body}}
+                                                          "deliverable_id", "artifact_slot", "risk_tier",
+                                                          "kind", "executor_model") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "submit_review":
@@ -2578,9 +2712,38 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         elif action == "promote_session_task":
                             op = {"op": "executor_promote_session", "evidence_type": "explicit_user",
                                   **{k: body[k] for k in ("title", "goal", "session_id", "project_id",
-                                                          "child_task_ids", "priority", "reason", "lease_seconds") if k in body}}
+                                                          "attach_task_id", "child_task_ids", "priority",
+                                                          "reason", "lease_seconds") if k in body}}
+                        elif action == "merge_tasks":
+                            op = {"op": "executor_merge_tasks", "evidence_type": "reported_third_party",
+                                  **{k: body[k] for k in ("source_task_id", "target_task_id", "reason") if k in body}}
+                        elif action == "interactive_close":
+                            op = {"op": "executor_interactive_close", "evidence_type": "explicit_user",
+                                  **{k: body[k] for k in ("task_id", "assignment_id", "title", "goal",
+                                                          "project_id", "priority", "done", "summary",
+                                                          "confirm_evidence", "session_id",
+                                                          "interactive_channel", "is_headless") if k in body}}
                         result = app.tasks.apply(actor=executor, idempotency_key=f"exec:{executor.principal_id}:{key}",
                                                  operations=[op])[0]
+                        if isinstance(result, dict):
+                            if action in ("report", "submit_deliverable", "checkpoint", "handoff", "interactive_close"):
+                                raw_notes = body.get("agent_notes")
+                                if isinstance(raw_notes, str) and raw_notes.strip():
+                                    mem_note = app.route_agent_notes_to_memory(
+                                        executor,
+                                        action=action,
+                                        idempotency_key=key,
+                                        agent_notes=raw_notes,
+                                        task_id=result.get("task_id") or body.get("task_id"),
+                                        assignment_id=result.get("assignment_id") or body.get("assignment_id"),
+                                        session_id=body.get("session_id"),
+                                    )
+                                    if mem_note is not None:
+                                        result["agent_notes_memory"] = mem_note
+                            if action in ("claim", "resume_task", "promote_session_task"):
+                                result["memory_hints"] = app.prewarm_work_memory(
+                                    executor, task_id=result.get("task_id") or body.get("task_id")
+                                )
                     return self._send(200, {"ok": True, "result": result})
                 if not host and not app.check_companion(auth, route, body):
                     return self._send(403, {"code": "FORBIDDEN"})

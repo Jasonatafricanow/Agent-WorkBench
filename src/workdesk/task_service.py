@@ -3141,7 +3141,38 @@ class _Batch:
             raise InvalidOperation(f"kind must be one of {', '.join(DELIVERABLE_KINDS)}", field="kind")
         raw_model = op.get("executor_model")
         executor_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
+        raw_slot = str(op.get("artifact_slot") or "").strip().lower()[:80]
+        artifact_slot = re.sub(r"[^a-z0-9._:-]+", "-", raw_slot).strip("-") or None
+        risk_tier = str(op.get("risk_tier") or "standard").strip().lower()
+        if risk_tier not in ("low", "standard", "high"):
+            raise InvalidOperation("risk_tier must be low, standard, or high", field="risk_tier")
         did = (op.get("deliverable_id") or "").strip() or None
+        auto_revised = False
+        if not did:
+            # Coalesce same-slot (or exact same title+kind) open deliverable into a bumped revision
+            # instead of spawning duplicate review cards on attach/re-submit.
+            if artifact_slot:
+                slot_row = self.c.execute(
+                    """SELECT id FROM deliverables
+                       WHERE workspace_id=? AND task_id=? AND artifact_slot=?
+                         AND status NOT IN ('ACCEPTED','REJECTED')
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+                    (self.ws, task["id"], artifact_slot),
+                ).fetchone()
+                if slot_row is not None:
+                    did = slot_row["id"]
+                    auto_revised = True
+            if not did:
+                same_row = self.c.execute(
+                    """SELECT id FROM deliverables
+                       WHERE workspace_id=? AND task_id=? AND title=? AND kind=?
+                         AND status NOT IN ('ACCEPTED','REJECTED')
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+                    (self.ws, task["id"], title, kind),
+                ).fetchone()
+                if same_row is not None:
+                    did = same_row["id"]
+                    auto_revised = True
         if did:
             existing = self.c.execute(
                 "SELECT * FROM deliverables WHERE workspace_id=? AND id=? AND task_id=?",
@@ -3155,6 +3186,10 @@ class _Batch:
                 kind = existing["kind"] or "general"
             if executor_model is None and "executor_model" not in op:
                 executor_model = existing["executor_model"]
+            if artifact_slot is None and "artifact_slot" not in op:
+                artifact_slot = existing["artifact_slot"]
+            if "risk_tier" not in op and existing["risk_tier"]:
+                risk_tier = existing["risk_tier"]
             if not boss_why and "boss_why" not in op:
                 boss_why = existing["boss_why"] or ""
             if not boss_what and "boss_what" not in op and "boss_summary" not in op:
@@ -3169,13 +3204,14 @@ class _Batch:
                 verify_hint = boss_verify[:160] or existing["verify_hint"] or ""
             self.c.execute(
                 """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
-                     kind=?, executor_model=?, boss_summary=?, verify_hint=?,
+                     kind=?, executor_model=?, artifact_slot=?, risk_tier=?,
+                     boss_summary=?, verify_hint=?,
                      boss_why=?, boss_what=?, boss_blocker=?, boss_verify=?,
                      review_status='none', review_executor_id=NULL,
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
-                (title, artifact_ref, revision, kind, executor_model, boss_summary, verify_hint,
-                 boss_why, boss_what, boss_blocker, boss_verify,
+                (title, artifact_ref, revision, kind, executor_model, artifact_slot, risk_tier,
+                 boss_summary, verify_hint, boss_why, boss_what, boss_blocker, boss_verify,
                  job["id"], self.now, self.now, self.ws, did))
             self._supersede_deliverable_reviews(deliverable_id=did, reset_status=False)
         else:
@@ -3183,10 +3219,11 @@ class _Batch:
             revision = 1
             self.c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
-                     kind,executor_model,boss_summary,verify_hint,boss_why,boss_what,boss_blocker,boss_verify,
+                     kind,executor_model,artifact_slot,risk_tier,
+                     boss_summary,verify_hint,boss_why,boss_what,boss_blocker,boss_verify,
                      review_status,review_executor_id,submit_receipt_ref,submitted_at,created_at,updated_at)
-                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,?,?,?,?,'none',NULL,?,?,?,?)""",
-                (did, self.ws, task["id"], title, artifact_ref, kind, executor_model,
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,?,?,?,?,?,?,'none',NULL,?,?,?,?)""",
+                (did, self.ws, task["id"], title, artifact_ref, kind, executor_model, artifact_slot, risk_tier,
                  boss_summary, verify_hint, boss_why, boss_what, boss_blocker, boss_verify,
                  job["id"], self.now, self.now, self.now))
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
@@ -3232,6 +3269,7 @@ class _Batch:
                                        extra={"assignment_id": job["id"], "deliverable_id": did})
         out = {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                "status": "SUBMITTED", "revision": revision, "kind": kind, "event_id": ev_id,
+               "auto_revised": auto_revised, "artifact_slot": artifact_slot, "risk_tier": risk_tier,
                "executor_id": self.actor.principal_id}
         if review_dispatch:
             out.update(review_dispatch)
@@ -4099,8 +4137,9 @@ class _Batch:
 
         if self.actor.source != "executor":
             raise Forbidden("use the registered executor channel")
-        title = _text(op.get("title"), "title", required=True).strip()[:300]
-        if len(title) < 3:
+        attach_task_id = _text(op.get("attach_task_id"), "attach_task_id").strip()
+        title = _text(op.get("title"), "title", required=not bool(attach_task_id)).strip()[:300]
+        if not attach_task_id and len(title) < 3:
             raise InvalidOperation("title must be at least 3 characters", field="title")
         if title.endswith(" 开发进度"):
             raise InvalidOperation("promoted business task title must not end with ' 开发进度'", field="title")
@@ -4121,10 +4160,76 @@ class _Batch:
         one_hour_ago = (now_dt - timedelta(hours=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         src_ref = f"session-promote:{self.actor.principal_id}:{session_id}" if session_id else f"session-promote:{self.actor.principal_id}:{self.s._new_id('sp')}"
 
-        # 1. Idempotent reuse if this session_id already promoted a non-cancelled task
+        # 0. Explicit attach onto an existing open non-standing business task (anti-fragmentation)
         reused = False
+        attached = False
         task_id = ""
-        if session_id:
+        if attach_task_id:
+            if self._is_standing_card(attach_task_id):
+                raise InvalidOperation("cannot attach session onto a standing progress card", field="attach_task_id")
+            target_row = self.c.execute(
+                "SELECT id, title, state, project_id FROM tasks WHERE workspace_id=? AND id=?",
+                (self.ws, attach_task_id),
+            ).fetchone()
+            if target_row is None:
+                raise NotFound("attach_task_id not found")
+            if target_row["state"] in ("DONE", "CANCELLED"):
+                raise InvalidOperation("cannot attach onto a DONE or CANCELLED task", field="attach_task_id")
+            task_id = target_row["id"]
+            title = title or target_row["title"]
+            reused = True
+            attached = True
+            # Ensure responsibility exists/transfers cleanly to this executor if unassigned or pool:dev
+            resp_row = self.c.execute(
+                "SELECT current_executor_id, version FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                (self.ws, task_id),
+            ).fetchone()
+            if resp_row is None:
+                profile = self.c.execute(
+                    "SELECT * FROM delegation_profiles WHERE workspace_id=? AND work_class=? AND status='active'",
+                    (self.ws, REPORT_WORK_CLASS),
+                ).fetchone() or self.c.execute(
+                    "SELECT * FROM delegation_profiles WHERE workspace_id=? AND status='active' ORDER BY rowid LIMIT 1",
+                    (self.ws,),
+                ).fetchone()
+                if profile is not None:
+                    self.c.execute(
+                        """INSERT INTO task_responsibilities(workspace_id,task_id,current_executor_id,profile_id,work_class,
+                             autonomy_level,effective_allowed_actions_json,effective_reversible_actions_json,
+                             effective_review_actions_json,effective_approval_conditions_json,profile_version,
+                             updated_by_principal_id,updated_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (self.ws, task_id, self.actor.principal_id, profile["id"], profile["work_class"], "agent_supervised",
+                         profile["allowed_actions_json"], profile["reversible_actions_json"],
+                         profile["review_actions_json"], profile["mandatory_approval_conditions_json"],
+                         profile["version"], self.actor.principal_id, self.now),
+                    )
+            elif resp_row["current_executor_id"] != self.actor.principal_id:
+                from .executors import is_pool_id
+                if is_pool_id(resp_row["current_executor_id"]):
+                    self.c.execute(
+                        """UPDATE task_responsibilities SET current_executor_id=?, version=version+1,
+                             updated_by_principal_id=?, updated_at=? WHERE workspace_id=? AND task_id=? AND status='active'""",
+                        (self.actor.principal_id, self.actor.principal_id, self.now, self.ws, task_id),
+                    )
+                else:
+                    raise Forbidden(
+                        f"目标任务当前归属 {resp_row['current_executor_id']}，如需接手请先调用 resume_my_task 或请对方 handoff"
+                    )
+            if target_row["state"] in ("INBOX", "READY", "WAITING"):
+                self.c.execute(
+                    "UPDATE tasks SET state='DOING', version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+                    (self.now, self.ws, task_id),
+                )
+            self.event(
+                task_id, "session_attached",
+                {"reason": reason or f"交互会话挂靠已有业务单（{session_id[:12] if session_id else 'interactive'}）", "source_ref": src_ref},
+                evidence,
+                after={"executor_id": self.actor.principal_id, "session_id": session_id, "attached": True},
+            )
+
+        # 1. Idempotent reuse if this session_id already promoted a non-cancelled task
+        if not task_id and session_id:
             prev = self.c.execute(
                 """SELECT t.id FROM task_events e
                    JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
@@ -4273,13 +4378,402 @@ class _Batch:
                 )
             linked_children.append({"task_id": cid, "title": crow["title"], "state": crow["state"]})
 
+        # Surface any similar active tasks so Agents can notice merge opportunities immediately
+        similar_active: list[dict[str, str]] = []
+        if not attached:
+            sim_rows = self.c.execute(
+                """SELECT id, title, state, project_id FROM tasks
+                   WHERE workspace_id=? AND id<>? AND state NOT IN ('DONE','CANCELLED')
+                     AND title NOT LIKE '% 开发进度'
+                     AND (? IS NULL OR project_id=?)
+                   ORDER BY updated_at DESC LIMIT 30""",
+                (self.ws, task_id, project_id, project_id),
+            ).fetchall()
+            title_tokens = {t for t in re.split(r"[\s/_,，。、：:()（）\-]+", title.lower()) if len(t) >= 2}
+            for sr in sim_rows:
+                st_low = (sr["title"] or "").lower()
+                if (project_id and sr["project_id"] == project_id) or (
+                    title_tokens and any(tok in st_low for tok in title_tokens)
+                ):
+                    similar_active.append({"task_id": sr["id"], "title": sr["title"], "state": sr["state"]})
+                if len(similar_active) >= 5:
+                    break
+
         return {
             "ok": True,
             "task_id": task_id,
             "assignment_id": wake_id,
             "reused": reused,
+            "attached": attached,
             "linked_children": linked_children,
+            "similar_active_tasks": similar_active,
             "executor_id": self.actor.principal_id,
+        }
+
+    def op_executor_merge_tasks(self, op: dict, evidence: str) -> dict:
+        """Controlled self-owned duplicate/draft task merge by an executor (Phase 2).
+
+        Guardrails:
+        - Executor channel only; neither source nor target may be a standing card or DONE/CANCELLED.
+        - Source task must be owned by this executor (active responsibility == actor, or created by actor
+          with no other active executor) and have ZERO ACCEPTED deliverables.
+        - Cross-project merges (both tasks have distinct non-null project_id) are refused and routed
+          to owner / secretary triage.
+        - Open deliverables matching target's artifact_slot or (title, kind) coalesce into a bumped
+          revision on target while superseding stale pending review wakes.
+        """
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        source_id = _text(op.get("source_task_id") or op.get("task_id"), "source_task_id", required=True).strip()
+        target_id = _text(op.get("target_task_id"), "target_task_id", required=True).strip()
+        if source_id == target_id:
+            raise InvalidOperation("cannot merge a task into itself", field="target_task_id")
+        if self._is_standing_card(source_id) or self._is_standing_card(target_id):
+            raise InvalidOperation("standing progress cards cannot participate in task merges")
+
+        source = self.c.execute(
+            "SELECT * FROM tasks WHERE workspace_id=? AND id=?", (self.ws, source_id)
+        ).fetchone()
+        target = self.c.execute(
+            "SELECT * FROM tasks WHERE workspace_id=? AND id=?", (self.ws, target_id)
+        ).fetchone()
+        if source is None:
+            raise NotFound("source_task_id not found")
+        if target is None:
+            raise NotFound("target_task_id not found")
+        if source["state"] in ("DONE", "CANCELLED"):
+            raise InvalidOperation("source task is already closed/cancelled", field="source_task_id")
+        if target["state"] in ("DONE", "CANCELLED"):
+            raise InvalidOperation("target task is already closed/cancelled; cannot merge into it", field="target_task_id")
+        if source["project_id"] and target["project_id"] and source["project_id"] != target["project_id"]:
+            raise Forbidden("跨项目合单需由老板或秘书体检确认，执行 Agent 仅可合并同项目或未归类草稿单")
+
+        # Ownership guardrail: source must belong to this executor
+        resp = self.c.execute(
+            "SELECT current_executor_id FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+            (self.ws, source_id),
+        ).fetchone()
+        if resp is not None:
+            if resp["current_executor_id"] != self.actor.principal_id:
+                raise Forbidden(
+                    f"源任务归属 {resp['current_executor_id']}，执行 Agent 仅可合流自己名下未签收单；跨执行器合单请走提案或交秘书体检"
+                )
+        else:
+            created_by = self.c.execute(
+                "SELECT actor_id FROM task_events WHERE workspace_id=? AND task_id=? AND kind IN ('created','session_promoted') ORDER BY recorded_at ASC LIMIT 1",
+                (self.ws, source_id),
+            ).fetchone()
+            if created_by is None or created_by["actor_id"] != self.actor.principal_id:
+                raise Forbidden("源任务不是你名下的单，无法直接合流，请走合单提案或交秘书体检")
+
+        # Unaccepted guardrail: source must have zero ACCEPTED deliverables
+        accepted_cnt = self.c.execute(
+            "SELECT COUNT(*) FROM deliverables WHERE workspace_id=? AND task_id=? AND status='ACCEPTED'",
+            (self.ws, source_id),
+        ).fetchone()[0]
+        if int(accepted_cnt or 0) > 0:
+            raise Forbidden("源任务包含老板已签收交付物，禁止执行 Agent 直接合并，请交老板或秘书体检处理")
+
+        reason = _text(op.get("reason"), "reason").strip()[:400] or f"同项目/同主题重复单合流至《{target['title']}》"
+        moved: dict[str, int] = {}
+        coalesced_deliverables: list[dict[str, Any]] = []
+
+        # Relocate or coalesce source deliverables (same artifact_slot or title+kind -> bump target revision & supersede stale reviews)
+        src_dlvs = self.c.execute(
+            "SELECT * FROM deliverables WHERE workspace_id=? AND task_id=? ORDER BY updated_at ASC",
+            (self.ws, source_id),
+        ).fetchall()
+        moved_dlv_count = 0
+        for sd in src_dlvs:
+            if sd["status"] == "REJECTED":
+                continue
+            tgt_match = None
+            if sd["artifact_slot"]:
+                tgt_match = self.c.execute(
+                    """SELECT * FROM deliverables WHERE workspace_id=? AND task_id=? AND artifact_slot=?
+                         AND status NOT IN ('ACCEPTED','REJECTED') ORDER BY updated_at DESC LIMIT 1""",
+                    (self.ws, target_id, sd["artifact_slot"]),
+                ).fetchone()
+            if tgt_match is None:
+                tgt_match = self.c.execute(
+                    """SELECT * FROM deliverables WHERE workspace_id=? AND task_id=? AND title=? AND kind=?
+                         AND status NOT IN ('ACCEPTED','REJECTED') ORDER BY updated_at DESC LIMIT 1""",
+                    (self.ws, target_id, sd["title"], sd["kind"]),
+                ).fetchone()
+            if tgt_match is not None:
+                new_rev = max(int(tgt_match["revision"]), int(sd["revision"])) + 1
+                self.c.execute(
+                    """UPDATE deliverables SET artifact_ref=?, revision=?, status='SUBMITTED',
+                         boss_why=COALESCE(NULLIF(?,''), boss_why),
+                         boss_what=COALESCE(NULLIF(?,''), boss_what),
+                         boss_blocker=?,
+                         boss_verify=COALESCE(NULLIF(?,''), boss_verify),
+                         boss_summary=COALESCE(NULLIF(?,''), boss_summary),
+                         verify_hint=COALESCE(NULLIF(?,''), verify_hint),
+                         review_status='none', review_executor_id=NULL,
+                         submitted_at=?, version=version+1, updated_at=?
+                       WHERE workspace_id=? AND id=?""",
+                    (sd["artifact_ref"], new_rev, sd["boss_why"] or "", sd["boss_what"] or "",
+                     sd["boss_blocker"] or "", sd["boss_verify"] or "",
+                     sd["boss_summary"] or "", sd["verify_hint"] or "",
+                     self.now, self.now, self.ws, tgt_match["id"]),
+                )
+                self._supersede_deliverable_reviews(deliverable_id=tgt_match["id"], reset_status=False)
+                self._supersede_deliverable_reviews(deliverable_id=sd["id"], reset_status=False)
+                self.c.execute(
+                    """UPDATE deliverables SET status='REJECTED', acceptance_source_ref=?, version=version+1, updated_at=?
+                       WHERE workspace_id=? AND id=?""",
+                    (f"coalesced_into:{tgt_match['id']}:v{new_rev}", self.now, self.ws, sd["id"]),
+                )
+                coalesced_deliverables.append({
+                    "from_deliverable_id": sd["id"],
+                    "into_deliverable_id": tgt_match["id"],
+                    "new_revision": new_rev,
+                })
+            else:
+                self.c.execute(
+                    "UPDATE deliverables SET task_id=?, updated_at=? WHERE workspace_id=? AND id=?",
+                    (target_id, self.now, self.ws, sd["id"]),
+                )
+                moved_dlv_count += 1
+        moved["deliverables"] = moved_dlv_count
+        moved["coalesced_deliverables"] = len(coalesced_deliverables)
+        moved["checkpoints"] = self.c.execute(
+            "UPDATE work_checkpoints SET task_id=? WHERE workspace_id=? AND task_id=?",
+            (target_id, self.ws, source_id),
+        ).rowcount
+        moved["commitments"] = self.c.execute(
+            "UPDATE commitments SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
+            (target_id, self.now, self.ws, source_id),
+        ).rowcount
+        moved["reminders"] = self.c.execute(
+            "UPDATE reminders SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=? AND status='scheduled'",
+            (target_id, self.now, self.ws, source_id),
+        ).rowcount
+        moved["dependencies"] = self.c.execute(
+            """UPDATE dependencies SET task_id=? WHERE workspace_id=? AND task_id=?
+                 AND COALESCE(related_task_id,'')<>?""",
+            (target_id, self.ws, source_id, target_id),
+        ).rowcount
+
+        # Close open wake events and active responsibility on source task
+        self.c.execute(
+            """UPDATE wake_events SET status='completed', updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status IN ('pending','leased','deferred')""",
+            (self.now, self.ws, source_id),
+        )
+        self.c.execute(
+            """UPDATE task_responsibilities SET status='revoked', updated_by_principal_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='active'""",
+            (self.actor.principal_id, self.now, self.ws, source_id),
+        )
+        # Cancel source and bump target version
+        self.c.execute(
+            "UPDATE tasks SET state='CANCELLED', version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+            (self.now, self.ws, source_id),
+        )
+        self.c.execute(
+            "UPDATE tasks SET version=version+1, updated_at=? WHERE workspace_id=? AND id=?",
+            (self.now, self.ws, target_id),
+        )
+        self.event(
+            source_id, "task_merged",
+            {"reason": reason, "source_ref": f"executor-merge:{target_id}"},
+            evidence,
+            after={"merged_into": target_id, "target_title": target["title"], "moved": moved,
+                   "coalesced_deliverables": coalesced_deliverables},
+        )
+        self.event(
+            target_id, "task_merged_in",
+            {"reason": f"合入重复单《{source['title']}》：{reason}", "source_ref": f"executor-merge:{source_id}"},
+            evidence,
+            after={"merged_from": source_id, "source_title": source["title"], "moved": moved,
+                   "coalesced_deliverables": coalesced_deliverables},
+        )
+        return {
+            "ok": True,
+            "merged": True,
+            "source_task_id": source_id,
+            "target_task_id": target_id,
+            "moved": moved,
+            "coalesced_deliverables": coalesced_deliverables,
+            "executor_id": self.actor.principal_id,
+        }
+
+    def op_executor_interactive_close(self, op: dict, evidence: str) -> dict:
+        """Record an interactive, owner-confirmed stint directly to the WorkBench timeline & close it,
+        without creating redundant deliverable review / boss sign-off cards (Phase 2).
+
+        Hard guardrails:
+        - Executor channel ONLY; MUST come from a non-headless interactive session
+          (`interactive_channel=True` and `is_headless` falsy).
+        - Requires explicit `confirm_evidence` (>= 4 chars) stating how the owner confirmed on the spot.
+        - Never bypasses existing unaccepted formal deliverables on the target task.
+        - Records full audit event with `close_mode='interactive_confirmed'` so the owner can 1-click undo/reopen.
+        """
+        if self.actor.source != "executor":
+            raise Forbidden("use the registered executor channel")
+        if op.get("is_headless") or not op.get("interactive_channel"):
+            raise Forbidden(
+                "仅限非无头交互会话且老板现场确认后才可直接记入时间线结单；后台无头 Run 严禁跳过审单自结案"
+            )
+        confirm_evidence = _text(op.get("confirm_evidence"), "confirm_evidence", required=True).strip()[:400]
+        if len("".join(confirm_evidence.split())) < 4:
+            raise InvalidOperation("confirm_evidence 太简略，请写明老板现场确认的依据（至少 4 字）", field="confirm_evidence")
+        done = _text(op.get("done"), "done", required=True).strip()[:1200]
+        summary = _text(op.get("summary"), "summary", required=True).strip()[:2000]
+        if len("".join(done.split())) < 4 or len("".join(summary.split())) < 4:
+            raise InvalidOperation("done 与 summary 均至少 4 字，请用简洁中文大白话概括结果与过程", field="done")
+        session_id = _text(op.get("session_id"), "session_id").strip()[:120]
+        project_id = _text(op.get("project_id"), "project_id").strip() or None
+        task_id = _text(op.get("task_id"), "task_id").strip()
+        assignment_id = _text(op.get("assignment_id"), "assignment_id").strip()
+        title = _text(op.get("title"), "title").strip()[:300]
+        src_ref = f"interactive-confirm:{self.actor.principal_id}:{session_id or self.s._new_id('ic')}"
+
+        if assignment_id and not task_id:
+            wrow = self.c.execute(
+                "SELECT task_id FROM wake_events WHERE workspace_id=? AND id=?",
+                (self.ws, assignment_id),
+            ).fetchone()
+            if wrow is None:
+                raise NotFound("assignment_id not found")
+            task_id = wrow["task_id"]
+
+        created_new = False
+        if task_id:
+            if self._is_standing_card(task_id):
+                raise InvalidOperation("严禁在设备聚合卡上直记结单，请传入正式业务单或新标题")
+            trow = self.c.execute(
+                "SELECT * FROM tasks WHERE workspace_id=? AND id=?", (self.ws, task_id)
+            ).fetchone()
+            if trow is None:
+                raise NotFound("task_id not found")
+            if trow["state"] == "CANCELLED":
+                raise InvalidOperation("cannot close a cancelled task", field="task_id")
+            if trow["state"] == "DONE":
+                return {
+                    "ok": True,
+                    "task_id": task_id,
+                    "state": "DONE",
+                    "close_mode": trow["close_mode"],
+                    "already_done": True,
+                    "executor_id": self.actor.principal_id,
+                }
+            # Guardrail: if formal unaccepted deliverables already exist on this task, do NOT silently bypass them
+            open_dlvs = self.c.execute(
+                """SELECT COUNT(*) FROM deliverables WHERE workspace_id=? AND task_id=?
+                     AND status NOT IN ('ACCEPTED','REJECTED')""",
+                (self.ws, task_id),
+            ).fetchone()[0]
+            if int(open_dlvs or 0) > 0:
+                raise InvalidOperation(
+                    "该任务已有未签收的正式交付物，不能用交互直记结单绕过验收；请由老板签收或归档旧交付物"
+                )
+            # Ownership check
+            resp = self.c.execute(
+                "SELECT current_executor_id FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                (self.ws, task_id),
+            ).fetchone()
+            if resp is not None:
+                from .executors import is_pool_id
+                if resp["current_executor_id"] != self.actor.principal_id and not is_pool_id(resp["current_executor_id"]):
+                    raise Forbidden(f"该任务当前归属 {resp['current_executor_id']}，不能由你直接现场结单")
+            title = title or trow["title"]
+        else:
+            if len(title) < 3:
+                raise InvalidOperation("未传 task_id 时必须提供至少 3 字的 title", field="title")
+            if title.endswith(" 开发进度"):
+                raise InvalidOperation("title must not end with ' 开发进度'", field="title")
+            owner_id = self.s._workspace(self.c, self.ws)["owner_id"]
+            created = self.op_create_task({
+                "title": title,
+                "goal": _text(op.get("goal"), "goal").strip()[:1200] or done[:400],
+                "state": "DOING",
+                "priority": max(0, min(4, int(op.get("priority", 2)))),
+                "step_kind": "internal_step",
+                "project_id": project_id,
+                "assignee_id": owner_id,
+                "reason": f"交互现场确认直记时间线（{confirm_evidence[:120]}）",
+                "source_ref": src_ref,
+            }, evidence)
+            task_id = created["task_id"]
+            created_new = True
+
+        # Close open executor wake events & mark task DONE with close_mode='interactive_confirmed'
+        self.c.execute(
+            """UPDATE wake_events SET status='completed', updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status IN ('pending','leased','deferred')
+                 AND origin IN ('workbench.assignment','workbench.handoff','workbench.resume','workbench.rework','workbench.continue')""",
+            (self.now, self.ws, task_id),
+        )
+        self.c.execute(
+            """UPDATE tasks SET state='DONE', close_mode='interactive_confirmed',
+                 confirmed_context_ref=?, completed_at=?, version=version+1, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (src_ref, self.now, self.now, self.ws, task_id),
+        )
+        ev_id = self.event(
+            task_id, "interactive_confirmed_close",
+            {"reason": f"【现场确认已收口】{done}\n过程：{summary}\n确认依据：{confirm_evidence}",
+             "source_ref": src_ref},
+            evidence,
+            after={
+                "close_mode": "interactive_confirmed",
+                "done": done,
+                "summary": summary,
+                "confirm_evidence": confirm_evidence,
+                "session_id": session_id,
+                "created_new": created_new,
+                "reversible_by_owner": True,
+            },
+        )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "title": title,
+            "state": "DONE",
+            "close_mode": "interactive_confirmed",
+            "created_new": created_new,
+            "event_id": ev_id,
+            "no_signoff_card": True,
+            "executor_id": self.actor.principal_id,
+        }
+
+    def op_reopen_interactive_close(self, op: dict, evidence: str) -> dict:
+        """Owner 1-click undo/reopen for a task closed via `interactive_confirmed`."""
+        self.owner_only("reopen interactive close", op)
+        task_id = _text(op.get("task_id"), "task_id", required=True).strip()
+        trow = self.c.execute(
+            "SELECT * FROM tasks WHERE workspace_id=? AND id=?", (self.ws, task_id)
+        ).fetchone()
+        if trow is None:
+            raise NotFound("task not found")
+        if trow["state"] != "DONE":
+            raise InvalidOperation("task is not DONE", field="task_id")
+        target_state = str(op.get("to_state") or "READY").strip().upper()
+        if target_state not in ("READY", "DOING"):
+            raise InvalidOperation("to_state must be READY or DOING", field="to_state")
+        reason = _text(op.get("reason"), "reason").strip()[:400] or "老板撤销现场确认结单，重新打开核查"
+        self.c.execute(
+            """UPDATE tasks SET state=?, close_mode='standard', completed_at=NULL,
+                 version=version+1, updated_at=?
+               WHERE workspace_id=? AND id=?""",
+            (target_state, self.now, self.ws, task_id),
+        )
+        ev_id = self.event(
+            task_id, "interactive_close_reopened",
+            {"reason": reason, "source_ref": f"owner-reopen:{task_id}"},
+            evidence,
+            before={"state": "DONE", "close_mode": trow["close_mode"]},
+            after={"state": target_state, "close_mode": "standard"},
+        )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "state": target_state,
+            "close_mode": "standard",
+            "event_id": ev_id,
         }
 
     def op_request_deliverable_triage(self, op: dict, evidence: str) -> dict:
