@@ -1,5 +1,9 @@
 # Framework status (2026-11-17)
 
+> **Historical snapshot (2026-11-17):** Kept as an archived milestone table from the initial build.
+> For current production capabilities (**v0.3.0**, **Schema v28**, **463 offline tests**), see
+> [README.md](../README.md) and [ARCHITECTURE.md](../ARCHITECTURE.md).
+
 All modules of the plan now exist as running code with offline tests. "Built" means
 code + tests on a real SQLite file; it does not mean deployed or audited. The owner
 asked for the full framework first; a detailed audit and fixes come next.

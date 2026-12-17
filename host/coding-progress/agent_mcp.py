@@ -53,7 +53,7 @@ def server(agent):
             "own assignment (other tasks' states, backfills, cleanups) use propose_ops and, once approved, apply_approved_ops. "
             "Closing a task needs its deliverables accepted by the owner; you cannot waive that. "
             "When the owner asks you to send a local build artifact (such as an APK, zip, PDF, or screenshot up to 50 MB) to their Telegram via the companion bot, call send_file_to_owner(file_path, caption) directly — it streams through WorkBench to the companion bot's Telegram delivery queue without needing SSH keys or hitting the 260 KB JSON attachment cap. "
-            "To transfer files (up to 50 MB, e.g. APKs, MSI installers, weights, build packages) between devices/agents (ThinkPad <-> JSCSR) WITHOUT touching the user's Windows clipboard (Deskflow/DeskBridge), call send_file_to_agent(to_executor_id, file_path, note) on the sender and list_inbox_files() + download_inbox_file(file_id) on the receiver. "
+            "To transfer files (up to 50 MB, e.g. APKs, MSI installers, weights, build packages) between devices/agents (e.g. laptop <-> workstation) WITHOUT touching the user's OS clipboard, call send_file_to_agent(to_executor_id, file_path, note) on the sender and list_inbox_files() + download_inbox_file(file_id) on the receiver. "
             "Strict hand-in discipline: NEVER hand in or post 【交单】 on a standing progress card; "
             "all report_progress/submit_deliverable summaries must be concise plain Chinese (problem -> actions -> verified result -> next step), never raw stacktraces or exit codes; "
             "always explicitly record key human decisions/tradeoffs/hold conditions as 【主人决策】 in task progress/state so future sessions never forget."))
