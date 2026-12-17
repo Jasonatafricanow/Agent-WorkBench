@@ -271,6 +271,36 @@ class DeliveryOutbox:
                             ),
                         )
 
+    def get_item(self, *, workspace_id: str, delivery_id: str) -> dict | None:
+        """Read-only lookup of a persisted delivery_outbox entry by ID (used by Telegram unfold callbacks)."""
+        did = str(delivery_id or "").strip()
+        if not did:
+            return None
+        with read_snapshot(self._db) as conn:
+            row = conn.execute(
+                """SELECT id, workspace_id, task_id, recipient_principal_id, channel,
+                          payload_json, status, created_at, updated_at
+                   FROM delivery_outbox WHERE workspace_id=? AND id=?""",
+                (workspace_id, did),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except ValueError:
+            payload = {}
+        return {
+            "delivery_id": row["id"],
+            "workspace_id": row["workspace_id"],
+            "task_id": row["task_id"],
+            "recipient_principal_id": row["recipient_principal_id"],
+            "channel": row["channel"],
+            "status": row["status"],
+            "payload": payload if isinstance(payload, dict) else {},
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     def report(self, *, workspace_id: str) -> dict:
         with write_transaction(self._db) as conn:
             counts = {r["status"]: r["n"] for r in conn.execute(

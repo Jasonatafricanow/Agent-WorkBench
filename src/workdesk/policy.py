@@ -82,6 +82,9 @@ class ReviewPolicy:
     auto_review_kinds: frozenset[str] = field(default_factory=lambda: frozenset({"code", "deploy"}))
     max_rework_rounds: int = 2
     quiet_rework: bool = True
+    require_evidence_on_deep_pass: bool = False
+    rework_only_on_blocking: bool = False
+    batch_low_risk_passed: bool = False
     review_budget: ReviewBudget = field(default_factory=ReviewBudget)
     project_device_priorities: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -95,6 +98,9 @@ class ReviewPolicy:
             "auto_review_kinds": sorted(self.auto_review_kinds),
             "max_rework_rounds": self.max_rework_rounds,
             "quiet_rework": self.quiet_rework,
+            "require_evidence_on_deep_pass": self.require_evidence_on_deep_pass,
+            "rework_only_on_blocking": self.rework_only_on_blocking,
+            "batch_low_risk_passed": self.batch_low_risk_passed,
             "review_budget": self.review_budget.to_dict(),
         }
         if self.project_device_priorities:
@@ -150,10 +156,16 @@ class ReviewPolicy:
                 raise InvalidOperation("max_rework_rounds must be an integer between 0 and 10", field="max_rework_rounds")
             kwargs["max_rework_rounds"] = mr
 
-        if "quiet_rework" in parsed and parsed["quiet_rework"] is not None:
-            if not isinstance(parsed["quiet_rework"], bool):
-                raise InvalidOperation("quiet_rework must be boolean", field="quiet_rework")
-            kwargs["quiet_rework"] = parsed["quiet_rework"]
+        for bool_key in (
+            "quiet_rework",
+            "require_evidence_on_deep_pass",
+            "rework_only_on_blocking",
+            "batch_low_risk_passed",
+        ):
+            if bool_key in parsed and parsed[bool_key] is not None:
+                if not isinstance(parsed[bool_key], bool):
+                    raise InvalidOperation(f"{bool_key} must be boolean", field=bool_key)
+                kwargs[bool_key] = parsed[bool_key]
 
         if "review_budget" in parsed and parsed["review_budget"] is not None:
             kwargs["review_budget"] = ReviewBudget.from_raw(parsed["review_budget"])

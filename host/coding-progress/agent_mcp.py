@@ -161,22 +161,50 @@ def server(agent):
         Background reference only — current task state always comes from my_assignments."""
         return http_call(settings(), agent, "memory_search", {"query": query, "limit": limit})
 
+    @mcp.tool()
+    def pipeline_trace(task_id: str = "", project_id: str = "", scope: str = "auto",
+                       include_memory: bool = True, memory_limit: int = 4) -> dict:
+        """Trace the end-to-end causal pipeline for a task or project (origin -> lineage/merges -> execution ->
+        reviews -> MR-Mem evidence -> current bottleneck). Coding executors are strictly isolated to
+        scope='engineering' (WorkBench + MR-Mem work:*); scope='full' requires owner/secretary or personal_triage_read grant."""
+        return http_call(settings(), agent, "pipeline_trace", {
+            "task_id": (task_id or "").strip(),
+            "project_id": (project_id or "").strip(),
+            "scope": (scope or "auto").strip().lower(),
+            "include_memory": bool(include_memory),
+            "memory_limit": int(memory_limit),
+        })
+
+    @mcp.tool()
+    def pipeline_explain(subject_kind: str, subject_id: str = "", target_task_id: str = "",
+                         urgency: str = "normal", scope: str = "auto") -> dict:
+        """Deterministic policy explanation tree for a task, deliverable, notice, or merge dry-run
+        (explains routing, review tier/skip, model avoidance, acceptance bucket, or merge eligibility)."""
+        payload = {
+            "subject_kind": (subject_kind or "task").strip().lower(),
+            "subject_id": (subject_id or "").strip(),
+            "urgency": (urgency or "normal").strip().lower(),
+            "scope": (scope or "auto").strip().lower(),
+        }
+        if (target_task_id or "").strip():
+            payload["target_task_id"] = target_task_id.strip()
+        return http_call(settings(), agent, "pipeline_explain", payload)
+
     if is_reviewer:
         @mcp.tool()
         def submit_review(assignment_id: str, verdict: str, summary: str,
                           checks: list[dict] | None = None, issues: list[dict] | None = None,
+                          evidence_cmds: list[dict] | None = None, review_tier: str = "",
                           report_ref: str = "", reviewer_model: str = "", review_id: str = "",
                           boss_why: str = "", boss_what: str = "",
                           boss_blocker: str = "", boss_verify: str = "") -> dict:
             """Submit an independent verification review for a workbench.review assignment (reviewer != submitter).
-            verdict: passed | conditional | failed (failed auto-returns the deliverable to REVIEW_REQUIRED and wakes the submitter;
-            passed/conditional keeps it SUBMITTED for the owner's final confirmation).
+            verdict: passed | conditional | failed (failed with blocking issues auto-returns to REVIEW_REQUIRED;
+            non-blocking warnings pass and distill lessons into MR-Mem work:*).
             checks: list of {"item": "...", "result": "pass"|"warn"|"fail"|"unknown", "evidence": "..."}.
             issues: list of {"severity": "high"|"medium"|"low", "title": "...", "detail": "..."}.
-            boss_why: Plain-Chinese sentence explaining WHY this task was done (no code/paths/IDs).
-            boss_what: Plain-Chinese sentence explaining WHAT was actually changed/done (no function names/hashes/paths).
-            boss_blocker: Plain-Chinese sentence stating what is blocked or unresolved (LEAVE EMPTY if nothing is blocked!).
-            boss_verify: Plain-Chinese sentence explaining what was completed AND the exact 10-second boss test to sign off."""
+            evidence_cmds: list of {"cmd": "pytest ...", "result": "pass"|"fail"|"warn", "excerpt": "..."} (real read-only verification proofs).
+            boss_why / boss_what / boss_blocker (omit if clear) / boss_verify: 4 plain-Chinese boss brief sentences."""
             config = settings()
             key = review_id.strip() or digest("rev", agent, assignment_id, verdict, summary)[:32]
             payload = {
@@ -187,6 +215,10 @@ def server(agent):
                 "checks": checks or [],
                 "issues": issues or [],
             }
+            if evidence_cmds:
+                payload["evidence_cmds"] = evidence_cmds
+            if review_tier.strip():
+                payload["review_tier"] = review_tier.strip().lower()
             if report_ref.strip():
                 payload["report_ref"] = report_ref.strip()
             if reviewer_model.strip():

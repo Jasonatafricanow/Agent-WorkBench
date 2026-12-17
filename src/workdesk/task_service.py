@@ -3238,7 +3238,11 @@ class _Batch:
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
         rp = workspace_review_policy(self.c, self.ws)
+        from .reviews import resolve_review_tier
+        review_tier = resolve_review_tier(kind, risk_tier)
         review_dispatch = None
+        review_degraded = False
+        review_degrade_reason = ""
         if rp.enabled and kind in rp.auto_review_kinds:
             from .executors import POOL_REVIEW
             pool_review_cands = rp.project_device_priorities.get(POOL_REVIEW)
@@ -3254,6 +3258,14 @@ class _Batch:
                     task, did, revision, eff_reviewer, executor_model, job["id"], evidence,
                     auto=True, target_pool=(POOL_REVIEW if pool_review_cands else None),
                 )
+            else:
+                review_degraded = True
+                review_degrade_reason = "无可用独立审核节点，已自动降级为待老板直接拍板或稍后重派"
+                if risk_tier == "high":
+                    self.c.execute(
+                        "UPDATE deliverables SET acceptance_bucket='p0_pinned', updated_at=? WHERE workspace_id=? AND id=?",
+                        (self.now, self.ws, did),
+                    )
         # When Auto-Reviewer is actively reviewing and quiet_rework is on, hold owner notification
         # until compliance verdict (passed / conditional / escalated) so the owner is only paged once.
         if not (review_dispatch and rp.quiet_rework):
@@ -3261,16 +3273,24 @@ class _Batch:
             who_name = who_row["display_name"] if who_row else self.actor.principal_id
             msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
             if review_dispatch:
-                msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（推荐模型 {review_dispatch['recommended_model']}）"
+                msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（{review_tier} · 推荐模型 {review_dispatch['recommended_model']}）"
+            elif review_degraded:
+                msg += f"\n审核降级：{review_degrade_reason}"
             if summary:
                 msg += f"\n说明：{summary}"
             self._enqueue_owner_notice(task["id"], msg, dedupe_key=f"dlv-sub:{did}:v{revision}",
                                        kind="deliverable_submitted", attachments=attachments,
-                                       extra={"assignment_id": job["id"], "deliverable_id": did})
+                                       extra={"assignment_id": job["id"], "deliverable_id": did,
+                                              "review_tier": review_tier, "risk_tier": risk_tier,
+                                              "review_degraded": review_degraded})
         out = {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                "status": "SUBMITTED", "revision": revision, "kind": kind, "event_id": ev_id,
-               "auto_revised": auto_revised, "artifact_slot": artifact_slot, "risk_tier": risk_tier,
+               "auto_revised": auto_revised, "artifact_slot": artifact_slot,
+               "risk_tier": risk_tier, "review_tier": review_tier,
+               "review_degraded": review_degraded,
                "executor_id": self.actor.principal_id}
+        if review_degrade_reason:
+            out["review_degrade_reason"] = review_degrade_reason
         if review_dispatch:
             out.update(review_dispatch)
         return out
@@ -3314,6 +3334,14 @@ class _Batch:
         boss_verify = _text(op.get("boss_verify"), "boss_verify")[:260]
         checks = normalize_checks(op.get("checks"))
         issues = normalize_issues(op.get("issues"))
+        from .reviews import (
+            REVIEW_TIERS,
+            count_blocking_issues,
+            has_real_verification_evidence,
+            normalize_evidence_cmds,
+            resolve_review_tier,
+        )
+        evidence_cmds = normalize_evidence_cmds(op.get("evidence_cmds"))
         report_ref = _text(op.get("report_ref"), "report_ref")[:400]
         raw_model = op.get("reviewer_model")
         reviewer_model = (str(raw_model).strip()[:120] or None) if raw_model is not None else None
@@ -3321,15 +3349,49 @@ class _Batch:
 
         ws_policy = load_workspace_policy(self.c, self.ws)
         rp = ws_policy.review_policy
+        dlv_meta = self.c.execute(
+            "SELECT kind, risk_tier FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
+        ).fetchone()
+        dlv_kind = (dlv_meta["kind"] if dlv_meta and dlv_meta["kind"] else "general")
+        dlv_risk = (dlv_meta["risk_tier"] if dlv_meta and dlv_meta["risk_tier"] else "standard")
+        raw_tier = str(op.get("review_tier") or "").strip().lower()
+        review_tier = raw_tier if raw_tier in REVIEW_TIERS else resolve_review_tier(dlv_kind, dlv_risk)
+
+        # Evidence gate: when configured, deep `passed` reviews MUST include real verification evidence
+        if (
+            verdict == "passed"
+            and review_tier == "deep"
+            and rp.require_evidence_on_deep_pass
+            and not has_real_verification_evidence(checks, evidence_cmds)
+        ):
+            raise InvalidOperation(
+                "深度审单通过（passed）必须附带真实只读核验实证（evidence_cmds 或带 evidence 的 pass 检查项），禁止纯文字走过场",
+                field="evidence_cmds",
+            )
+
+        blocking_cnt = count_blocking_issues(issues, checks)
+        non_blocking_downgraded = False
+        # Severity gating: when configured, non-blocking medium/low suggestions warn & pass instead of triggering rework
+        if (
+            verdict == "failed"
+            and rp.rework_only_on_blocking
+            and blocking_cnt == 0
+            and len(issues) > 0
+        ):
+            verdict = "passed"
+            non_blocking_downgraded = True
+
         current_rework = int(job["rework_count"] or 0)
 
         self.c.execute(
             """INSERT INTO deliverable_reviews(id,workspace_id,deliverable_id,task_id,deliverable_revision,
-                 reviewer_principal_id,reviewer_model,verdict,summary,boss_why,boss_what,boss_blocker,boss_verify,
+                 reviewer_principal_id,reviewer_model,verdict,review_tier,blocking_issues_count,evidence_cmds_json,
+                 summary,boss_why,boss_what,boss_blocker,boss_verify,
                  checks_json,issues_json,report_ref,source_ref,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (review_id, self.ws, did, task["id"], job["revision"], self.actor.principal_id, reviewer_model,
-             verdict, summary, boss_why, boss_what, boss_blocker, boss_verify,
+             verdict, review_tier, blocking_cnt, _dumps(evidence_cmds),
+             summary, boss_why, boss_what, boss_blocker, boss_verify,
              _dumps(checks), _dumps(issues), report_ref, job["id"], self.now))
         self.c.execute(
             """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
@@ -3343,10 +3405,19 @@ class _Batch:
         escalated = (verdict == "failed") and not can_auto_rework
         new_rework_count = current_rework + 1 if can_auto_rework else current_rework
 
+        # Boss two-tier acceptance bucketing: P0 pinned vs quiet batch sign-off bucket
+        if escalated or verdict == "conditional" or dlv_risk == "high":
+            acceptance_bucket = "p0_pinned"
+        elif verdict == "passed" and blocking_cnt == 0:
+            acceptance_bucket = "batch_bucket"
+        else:
+            acceptance_bucket = "standard"
+
         self.c.execute(
-            """UPDATE deliverables SET status=?, review_status=?, rework_count=?, version=version+1, updated_at=?
+            """UPDATE deliverables SET status=?, review_status=?, rework_count=?, acceptance_bucket=?,
+                 version=version+1, updated_at=?
                WHERE workspace_id=? AND id=?""",
-            (new_dlv_status, verdict, new_rework_count, self.now, self.ws, did))
+            (new_dlv_status, verdict, new_rework_count, acceptance_bucket, self.now, self.ws, did))
         ev_id = self.event(
             task["id"], "deliverable_reviewed",
             {"reason": f"审核结论 {verdict}：{summary[:240]}", "source_ref": job["id"]},
@@ -3502,26 +3573,36 @@ class _Batch:
                     owner_notified = True
             else:
                 one_click = (verdict == "passed")
-                self._enqueue_owner_notice(
-                    task["id"],
-                    format_review_notice(
-                        task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
-                        deliverable_id=did, deliverable_summary=dlv_summary,
-                        artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
-                        one_click_hint=one_click,
-                    ),
-                    dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
-                    extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
-                           "one_click_accept": one_click,
-                           "owner_decision_needed": verdict in ("passed", "conditional")},
+                suppress_per_item = (
+                    verdict == "passed"
+                    and acceptance_bucket == "batch_bucket"
+                    and rp.batch_low_risk_passed
                 )
-                owner_notified = True
+                if not suppress_per_item:
+                    self._enqueue_owner_notice(
+                        task["id"],
+                        format_review_notice(
+                            task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
+                            deliverable_id=did, deliverable_summary=dlv_summary,
+                            artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
+                            one_click_hint=one_click,
+                        ),
+                        dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
+                        extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
+                               "acceptance_bucket": acceptance_bucket, "review_tier": review_tier,
+                               "one_click_accept": one_click,
+                               "owner_decision_needed": verdict in ("passed", "conditional")},
+                    )
+                    owner_notified = True
         return {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                 "review_id": review_id, "verdict": verdict, "deliverable_status": new_dlv_status,
+                "review_tier": review_tier, "acceptance_bucket": acceptance_bucket,
+                "blocking_issues_count": blocking_cnt, "non_blocking_downgraded": non_blocking_downgraded,
                 "counts": counts, "rework_count": new_rework_count, "max_rework_rounds": rp.max_rework_rounds,
                 "escalated": escalated, "owner_notified": owner_notified,
                 "step_verified": step_verified, "unlocked_tasks": unlocked_tasks,
                 "rework_wake_event_id": rework_wake_id, "event_id": ev_id,
+                "issues": issues,
                 "executor_id": self.actor.principal_id}
 
     def op_owner_confirm_and_close(self, op: dict, evidence: str) -> dict:
