@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-329%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-463%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -36,9 +36,9 @@ flowchart TB
 
 ```bash
 python -m pip install -e .
-python -m unittest discover -s tests -v                                                      # 293 core Python tests (offline)
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 23 local wake-runner tests
-node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 13 Node host tests
+python -m unittest discover -s tests -v                                                      # 413 core Python tests (offline)
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 35 local wake-runner tests
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 15 Node host tests
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
 WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
@@ -90,11 +90,13 @@ WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, 
 
 ## Status
 
-Production-packaged in **v0.2.1** (`329` offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
+**Schema v28** on `main` (`463` offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI; latest packaged release tag is `v0.2.1` — next release will capture the v22–v28 additions below):
 
-- **Core SQLite WAL workbench & HTTP API**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
-- **Delivery & companion loops**: standalone HTTP-only `workdesk dispatch-outbox` Telegram delivery & Mind-Runtime callback worker, plus `Dockerfile.companion` proactive companion pulse daemon (`daemon.mjs` with `--once` self-check and optional `MR_COMPANION_LLM_*`).
-- **Semantic memory bridge**: grant-checked MR-Mem v0.2 `/add` + `/search` bridge with durable retry and idempotency-conflict protection (plus opt-in `WORKBENCH_MRMEM_API_MODE=legacy` compatibility).
+- **Core SQLite WAL workbench & HTTP API (Schema v28)**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
+- **Mobile Hub & 50 MB file delivery**: `/api/mobile/hub` structured boss briefs (4-sentence `boss_why`/`boss_what`/`boss_blocker`/`boss_verify`), batch triage, bulk accept, merge/supersede, and `/api/mobile/architecture`; disk-backed 50 MB binary streaming via `send_file_to_owner` (Telegram delivery) and `send_file_to_agent` / `list_inbox_files` / `download_inbox_file` (SHA-256 verified peer transfer).
+- **Anti-fragmentation hand-in & MR-Mem split**: `find_active_tasks`, `promote_session_task(attach_task_id=...)`, `merge_my_tasks` with same-slot deliverable revision coalescing, interactive-only `record_interactive_completion` (direct timeline close with 1-click owner undo), and human-vs-agent memory routing (`agent_notes` → MR-Mem `work:*`, plus `memory_hints` pre-warm on claim/resume/promote).
+- **Auto-Reviewer, Telegram collapse & Logic Pipeline Query**: risk-tiered review (`light`/`deep`), evidence gate, blocking-only rework gating, `p0_pinned` vs `batch_bucket` owner queues, default-collapsed Telegram notifications (`wb:u:<delivery_id>` on-demand expand via `/v1/delivery/item`), two-tier role-isolated `pipeline_trace`/`pipeline_explain` (`engineering` vs `full`), and secretary full-domain AI triage (`personal_triage_read`).
+- **Bidirectional Statebar bridge & companion loops**: human-only outbound activity probe (`probe_kind="workbench_human"`, hard-blocked on headless runs), inbound DND deferral (`sleeping`/`meeting`/`driving`) with P0 breakthrough in `workdesk dispatch-outbox`, plus `Dockerfile.companion` proactive pulse daemon (`daemon.mjs` with `--once` self-check).
 - **Full-stack orchestration**: sibling-repo Docker Compose stack (`deploy/compose.stack.yaml` + `deploy/stack.env.example`) verified end-to-end across all 7 repositories.
 
 Item-by-item historical status is in [FRAMEWORK_STATUS.md](docs/FRAMEWORK_STATUS.md).

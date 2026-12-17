@@ -9,7 +9,7 @@
    - 切换不同仓库/主题工作时应新开会话，防止采集器张冠李戴把新仓库改动归到旧项目名下。
 3. **完成即正式交单（先 `submit_deliverable`，再 `report_progress`）**：
    - 每次完成版本提交、部署上线或文档/构建包交付，必须先调 `submit_deliverable` 登记真实产物（commit/URL/版本号与校验结果），再调用一次收口 `report_progress`；禁止借 `delegate_task` 绕过独立审单。
-   - **调用 `submit_deliverable` 必须同时填写 `boss_summary` 与 `verify_hint`**：`boss_summary` 用一句 ≤50 字大白话写清做了什么、做出什么结果（严禁内部函数名、英文代号、“在…前提下”废话）；`verify_hint` 用一句 ≤50 字写出老板 10 秒内亲自实测的动作（例：`给溪月发“画一张海边自拍试试”，出图正常即可点签收`）。
+   - **调用 `submit_deliverable` 必须同时填写 `boss_summary` 与 `verify_hint`**：`boss_summary` 用一句 ≤50 字大白话写清做了什么、做出什么结果（严禁内部函数名、英文代号、“在…前提下”废话）；`verify_hint` 用一句 ≤50 字写出老板 10 秒内亲自实测的动作（例：`给助手 Bot 发“画一张海边自拍试试”，出图正常即可点签收`）。
 4. **全中文人话摘要，严禁贴原始日志/报错堆栈**：
    - `done` 与 `summary` 必须让主人 10 秒看懂：**背景问题 → 做了什么 → 验证结果 → 下一步**。
    - 严禁直接粘贴原始 `Traceback`、`exit=` 退出码、大段英文 stderr 或裸文件路径清单。

@@ -258,7 +258,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
         self.assertEqual(len(_MockExternalServices.signals_received), 1)
         sig_payload = _MockExternalServices.signals_received[0]
         self.assertEqual(sig_payload["probe_kind"], "workbench_human")
-        self.assertEqual(sig_payload["subject_id"], "xiyue-user")
+        self.assertEqual(sig_payload["subject_id"], "default-user")
         keys = {(s["category"], s["key"]) for s in sig_payload["signals"]}
         self.assertIn(("sleep", "awake"), keys)
         self.assertIn(("activity", "coding"), keys)

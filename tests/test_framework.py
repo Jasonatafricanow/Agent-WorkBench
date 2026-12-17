@@ -92,9 +92,11 @@ class MigrationTests(unittest.TestCase):
                 c.execute("INSERT INTO workspaces VALUES('w','W','o','UTC',?)", (NOW,))
                 c.execute("INSERT INTO tasks(id,workspace_id,title,created_at,updated_at) VALUES('t','w','Old',?,?)", (NOW, NOW))
             self.assertEqual(schema_version(db), 1)
-            self.assertEqual(migrate(db, backup_to=backup), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
+            from workdesk.storage import _migration_files
+            latest = max(v for v, _ in _migration_files())
+            self.assertEqual(migrate(db, backup_to=backup), list(range(2, latest + 1)))
             self.assertEqual(migrate(db), [])
-            self.assertEqual(schema_version(db), 21)
+            self.assertEqual(schema_version(db), latest)
             with closing(sqlite3.connect(db)) as c:
                 self.assertEqual(c.execute("SELECT title, official_due_precision FROM tasks").fetchone(), ("Old", None))
             with closing(sqlite3.connect(backup)) as c:
