@@ -199,7 +199,8 @@ class DeviceTests(unittest.TestCase):
             operations=[
                 {"op": "executor_receipt", "assignment_id": rev_aid, "action": "claim", "evidence_type": "system"},
                 {"op": "executor_submit_review", "assignment_id": rev_aid, "verdict": "passed",
-                 "summary": "Reviewed on NAS node cleanly", "checks": [{"item": "tests", "result": "pass"}],
+                 "summary": "Reviewed on NAS node cleanly",
+                 "checks": [{"item": "tests", "result": "pass", "evidence": "unittest ok"}],
                  "issues": [], "reviewer_model": "gemini-4-carbon-medium", "evidence_type": "reported_third_party"},
             ],
         )[1]

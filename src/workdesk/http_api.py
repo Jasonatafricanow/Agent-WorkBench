@@ -136,6 +136,7 @@ class WorkbenchApp:
             statebar_token=statebar_token,
             bus_url=bus_url,
             bus_token=bus_token,
+            database=self.db,
             clock=clock,
         )
         self.dispatcher = Dispatcher(self.db, host=None, clock=clock)  # Host pulls; no push port here
@@ -246,7 +247,8 @@ class WorkbenchApp:
             "/v1/memory/replay": lambda: self.memory_bridge.replay_pending(limit=int(body.get("limit", 20))),
             "/v1/tools/memory_search": lambda: self.memory_bridge.search(
                 self.actor(body), query=body.get("query", ""), limit=int(body.get("limit", 5)),
-                mode=body.get("mode", "auto")),
+                mode=body.get("mode", "auto"),
+                include_spans=bool(body.get("include_spans", False))),
             "/v1/tools/memory_write": lambda: self.memory_bridge.write(
                 self.actor(body), summary=body.get("summary", ""), idempotency_key=body["idempotency_key"],
                 task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
@@ -514,23 +516,29 @@ class WorkbenchApp:
         self,
         *,
         event_id: str,
-        activity: str = "work",
+        activity: str | None = "work",
         focus_title: str = "",
         is_headless: bool = False,
     ) -> None:
-        """Best-effort human activity probe to Statebar/Bus; hard-blocked on headless runs and never raises."""
+        """Best-effort async fire-and-forget human activity probe to Statebar/Bus;
+        hard-blocked on headless runs and never blocks or raises on the request path."""
         if is_headless or not self.statebar_bridge.configured:
             return
-        try:
-            self.statebar_bridge.emit_human_activity(
-                event_id=event_id,
-                actor_kind="human",
-                is_headless=False,
-                activity=activity,
-                focus_title=focus_title,
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        bridge = self.statebar_bridge
+
+        def _send() -> None:
+            try:
+                bridge.emit_human_activity(
+                    event_id=event_id,
+                    actor_kind="human",
+                    is_headless=False,
+                    activity=activity,
+                    focus_title=focus_title,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_send, name="statebar-presence", daemon=True).start()
 
     def companion_message(self, body: dict) -> dict:
         """Record the owner's message of this turn so a strong change can cite it (ids only, never its text).
@@ -548,7 +556,7 @@ class WorkbenchApp:
             finish_inbound(self.db, workspace_id=ws, inbox_id=result["inbox_id"], ok=True, clock=self.clock)
         self._emit_human_presence(
             event_id=f"tg:{body.get('raw_source_ref') or body.get('message_id')}",
-            activity="work",
+            activity=None,
             is_headless=False,
         )
         return {"source_ref": body["raw_source_ref"],
@@ -2740,6 +2748,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = app.memory_bridge.search(
                             executor, query=body.get("query", ""),
                             limit=int(body.get("limit", 5)), mode=body.get("mode", "auto"),
+                            include_spans=bool(body.get("include_spans", False)),
                         )
                     elif action == "memory_write":
                         result = app.memory_bridge.write(

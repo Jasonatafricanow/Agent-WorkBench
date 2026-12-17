@@ -138,10 +138,16 @@ def server(agent):
         return http_call(settings(), agent, "task_query", body)
 
     @mcp.tool()
-    def work_memory_search(query: str, limit: int = 5) -> dict:
+    def work_memory_search(query: str, limit: int = 5, include_spans: bool = False) -> dict:
         """Search workspace semantic memory (MR-Mem) for historical architecture decisions, conventions, and prior Run context.
+        Returns compact summaries by default (set include_spans=True to also fetch raw evidence spans).
         Background reference only — current task state always comes from my_assignments."""
-        return http_call(settings(), agent, "memory_search", {"query": query, "limit": limit})
+        return http_call(
+            settings(),
+            agent,
+            "memory_search",
+            {"query": query, "limit": limit, "include_spans": bool(include_spans)},
+        )
 
     @mcp.tool()
     def pipeline_trace(task_id: str = "", project_id: str = "", scope: str = "auto",

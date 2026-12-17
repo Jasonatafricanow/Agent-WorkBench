@@ -40,6 +40,11 @@ _PAST_OR_DONE_CUES = (
     "去了", "办完", "办好", "搞定", "交了", "提交了", "跑完", "跑了", "去过", "已经",
     "回来", "做完", "好了", "结束了", "签了", "买完", "买了", "挂号了", "复查了",
 )
+_FUTURE_OR_PLAN_CUES = (
+    "明天", "后天", "下周", "下月", "下个月", "准备", "计划", "打算", "将要", "即将",
+    "待会", "待会儿", "稍后", "改天", "回头", "预计", "想要", "想去", "要去", "要看",
+    "还没", "还未", "尚未",
+)
 _STANDING_MARKERS = ("开发进度", "进度采集", "standing progress")
 
 
@@ -83,16 +88,19 @@ def _check_personal_execution_evidence(title: str, personal_hits: list[dict[str,
             continue
         low = txt.lower()
         hit_tokens = [tok for tok in tokens if tok in low]
-        if hit_tokens:
+        if not hit_tokens:
+            continue
+        has_future = any(cue in txt for cue in _FUTURE_OR_PLAN_CUES)
+        has_past = any(cue in txt for cue in _PAST_OR_DONE_CUES)
+        if has_past and not has_future:
+            has_past_cue = True
             if not best_excerpt:
                 best_excerpt = txt[:240]
             for tk in hit_tokens:
                 if tk not in matched:
                     matched.append(tk)
-            if any(cue in txt for cue in _PAST_OR_DONE_CUES):
-                has_past_cue = True
-    # Strong keyword overlap + past/action cue (or >=2 distinct domain keywords) triggers follow-up suggestion
-    suggests = bool(matched) and (has_past_cue or len(matched) >= 2)
+    # Require explicit past/done cue without future/plan wording on the matching hit
+    suggests = bool(matched) and has_past_cue
     return suggests, matched[:6], best_excerpt
 
 

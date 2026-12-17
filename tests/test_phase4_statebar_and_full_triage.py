@@ -10,6 +10,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -212,6 +213,11 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
 
+    def _wait_for_signals(self, count: int, *, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while len(_MockExternalServices.signals_received) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+
     def test_01_outbound_human_activity_emits_only_for_interactive_never_headless(self):
         # 1. Direct headless / non-human unit invariant
         blocked = self.app.statebar_bridge.emit_human_activity(
@@ -255,6 +261,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             token=self.dev_tok,
         )
         self.assertEqual(st, 200, body)
+        self._wait_for_signals(1)
         self.assertEqual(len(_MockExternalServices.signals_received), 1)
         sig_payload = _MockExternalServices.signals_received[0]
         self.assertEqual(sig_payload["probe_kind"], "workbench_human")
@@ -263,7 +270,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
         self.assertIn(("sleep", "awake"), keys)
         self.assertIn(("activity", "coding"), keys)
 
-        # 5. Companion owner Telegram reply also emits human activity
+        # 5. Companion owner Telegram reply emits awake-only presence (NO default activity=work)
         st, _ = self._post(
             "/v1/companion/message",
             {
@@ -279,8 +286,12 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             token=self.companion_token,
         )
         self.assertEqual(st, 200)
+        self._wait_for_signals(2)
         self.assertEqual(len(_MockExternalServices.signals_received), 2)
-        self.assertEqual(_MockExternalServices.signals_received[1]["probe_kind"], "workbench_human")
+        comp_sig = _MockExternalServices.signals_received[1]
+        self.assertEqual(comp_sig["probe_kind"], "workbench_human")
+        comp_keys = {(s["category"], s["key"]) for s in comp_sig["signals"]}
+        self.assertEqual(comp_keys, {("sleep", "awake")})
 
     def test_02_inbound_statebar_dnd_defers_routine_and_allows_p0_breakthrough(self):
         # Enqueue 1 routine multi-line notice + 1 P0/approval breakthrough notice
@@ -509,6 +520,110 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             self.assertEqual(out_payload["kind"], "full_triage_report")
             self.assertTrue(out_payload["default_collapsed"])
             self.assertIn("疑已办结需核后续", out_payload["text"])
+
+    def test_04_emit_human_presence_is_async_non_blocking(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_emit(**kwargs):
+            started.set()
+            release.wait(timeout=2.0)
+            return {"emitted": True}
+
+        with mock.patch.object(self.app.statebar_bridge, "emit_human_activity", side_effect=_slow_emit):
+            t0 = time.monotonic()
+            self.app._emit_human_presence(event_id="async-1", activity=None)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.25)
+            self.assertTrue(started.wait(timeout=1.0))
+            release.set()
+
+    def test_05_pushed_statebar_snapshot_persists_in_sqlite_across_restart_and_reuses_bridge(self):
+        # Push snapshot via HTTP (persisted into statebar_snapshot_cache)
+        st, res = self._post(
+            "/v1/statebar/push",
+            {
+                "workspace_id": "ws",
+                "snapshot": {"items": [{"category": "activity", "key": "driving", "status": "active"}]},
+                "ttl_seconds": 120,
+            },
+            token=self.host_token,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["result"]["dnd_active"])
+
+        # Brand-new StatebarBridge pointing to same DB (simulating workbench restart) sees pushed snapshot
+        restarted = StatebarBridge(database=self.db, statebar_url="")
+        dnd = restarted.read_dnd_state()
+        self.assertTrue(dnd["available"])
+        self.assertTrue(dnd["dnd_active"])
+        self.assertEqual(dnd["active_dnd_keys"], ["driving"])
+
+        # Expired snapshot in SQLite is ignored
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE statebar_snapshot_cache SET expires_at=? WHERE subject_id='default-user'", (time.time() - 5,))
+        restarted_expired = StatebarBridge(database=self.db, statebar_url="")
+        self.assertFalse(restarted_expired.read_dnd_state()["available"])
+
+        # outbox_dispatcher reuses a single shared StatebarBridge instance across fallback ticks
+        import workdesk.outbox_dispatcher as od
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WORKBENCH_STATEBAR_URL": self._ext_url,
+                "WORKBENCH_STATEBAR_TOKEN": "tok-sb",
+                "WORKBENCH_BUS_URL": "",
+                "WORKBENCH_BUS_TOKEN": "",
+            },
+            clear=False,
+        ):
+            od._DEFAULT_STATEBAR_CACHE = None
+            b1 = od._get_shared_statebar_bridge()
+            b2 = od._get_shared_statebar_bridge()
+            self.assertIsNotNone(b1)
+            self.assertIs(b1, b2)
+
+    def test_06_full_triage_requires_past_cue_and_excludes_future_plan_cues(self):
+        from workdesk.full_triage import _check_personal_execution_evidence
+
+        # Future plan with >=2 overlapping keywords must NOT trigger
+        s1, _, _ = _check_personal_execution_evidence(
+            "查看 HomeHub 代理组件",
+            [{"text": "明天要看 HomeHub 代理组件的日志"}],
+        )
+        self.assertFalse(s1)
+
+        # Future/plan wording combined with past cue on same hit must NOT trigger
+        s2, _, _ = _check_personal_execution_evidence(
+            "去法院提交执行线索",
+            [{"text": "已经打算明天去法院提交执行线索"}],
+        )
+        self.assertFalse(s2)
+
+        s3, _, _ = _check_personal_execution_evidence(
+            "去法院提交执行线索",
+            [{"text": "准备去法院提交执行线索材料"}],
+        )
+        self.assertFalse(s3)
+
+        # Multiple keywords without any past cue must NOT trigger
+        s4, _, _ = _check_personal_execution_evidence(
+            "去法院提交执行线索",
+            [{"text": "法院执行线索材料清单整理"}],
+        )
+        self.assertFalse(s4)
+
+        # Mixed hits: future hit ignored, valid past hit still triggers
+        s5, kws5, exc5 = _check_personal_execution_evidence(
+            "去法院提交执行线索",
+            [
+                {"text": "明天计划去法院提交执行线索"},
+                {"text": "昨天下午去了法院窗口，执行线索已经交了"},
+            ],
+        )
+        self.assertTrue(s5)
+        self.assertIn("法院", kws5)
+        self.assertIn("昨天下午去了法院窗口", exc5)
 
 
 if __name__ == "__main__":

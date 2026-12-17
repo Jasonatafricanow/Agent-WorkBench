@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .errors import InvalidOperation, NotFound
 from .storage import read_snapshot, write_transaction
@@ -76,7 +76,7 @@ class ReviewPolicy:
     """Workspace-configurable Auto-Reviewer model routing, rework limits, and budgets."""
     enabled: bool = True
     default_model: str = "gemini-4-carbon-medium"
-    fallback_when_same_family: str = "claude-opus-5-5-high"
+    fallback_when_same_family: str | tuple[str, ...] = "claude-opus-5-5-high"
     fallback_when_unknown: str = "gemini-4-neon-medium"
     same_family_marker: str = "carbon"
     auto_review_kinds: frozenset[str] = field(default_factory=lambda: frozenset({"code", "deploy"}))
@@ -88,11 +88,38 @@ class ReviewPolicy:
     review_budget: ReviewBudget = field(default_factory=ReviewBudget)
     project_device_priorities: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
+    def same_family_fallbacks(self) -> tuple[str, ...]:
+        """Return ordered candidate fallback models when the producing model is in the same family."""
+        if isinstance(self.fallback_when_same_family, tuple):
+            return self.fallback_when_same_family
+        val = str(self.fallback_when_same_family or "").strip()
+        return (val,) if val else ()
+
+    def resolve_fallback_when_same_family(
+        self, cooling_down_families: Iterable[str] | None = None
+    ) -> str:
+        """Pick the first ordered fallback model not matching any cooling-down family/marker."""
+        candidates = self.same_family_fallbacks()
+        if not candidates:
+            return self.fallback_when_unknown
+        cooled = {str(f).strip().lower() for f in (cooling_down_families or ()) if str(f).strip()}
+        if cooled:
+            for cand in candidates:
+                low = cand.lower()
+                if not any(cf in low for cf in cooled):
+                    return cand
+        return candidates[0]
+
     def to_dict(self) -> dict[str, Any]:
+        fb_val: Any = (
+            list(self.fallback_when_same_family)
+            if isinstance(self.fallback_when_same_family, tuple)
+            else self.fallback_when_same_family
+        )
         out: dict[str, Any] = {
             "enabled": self.enabled,
             "default_model": self.default_model,
-            "fallback_when_same_family": self.fallback_when_same_family,
+            "fallback_when_same_family": fb_val,
             "fallback_when_unknown": self.fallback_when_unknown,
             "same_family_marker": self.same_family_marker,
             "auto_review_kinds": sorted(self.auto_review_kinds),
@@ -110,9 +137,12 @@ class ReviewPolicy:
         return out
 
     @classmethod
-    def from_raw(cls, raw: dict[str, Any] | str | None) -> "ReviewPolicy":
+    def from_raw(
+        cls, raw: dict[str, Any] | str | None, *, base: "ReviewPolicy | None" = None
+    ) -> "ReviewPolicy":
+        eff_base = base if base is not None else cls()
         if raw is None or raw == "" or raw == "{}":
-            return cls()
+            return eff_base
         if isinstance(raw, str):
             try:
                 parsed = json.loads(raw)
@@ -123,7 +153,6 @@ class ReviewPolicy:
         if not isinstance(parsed, dict):
             raise InvalidOperation("review_policy must be a JSON object", field="review_policy")
 
-        base = cls()
         kwargs: dict[str, Any] = {}
 
         if "enabled" in parsed and parsed["enabled"] is not None:
@@ -131,12 +160,50 @@ class ReviewPolicy:
                 raise InvalidOperation("review_policy.enabled must be boolean", field="enabled")
             kwargs["enabled"] = parsed["enabled"]
 
-        for str_key in ("default_model", "fallback_when_same_family", "fallback_when_unknown", "same_family_marker"):
+        for str_key in ("default_model", "fallback_when_unknown", "same_family_marker"):
             if str_key in parsed and parsed[str_key] is not None:
                 val = str(parsed[str_key]).strip()
                 if not val or len(val) > 120:
                     raise InvalidOperation(f"review_policy.{str_key} must be 1..120 chars", field=str_key)
                 kwargs[str_key] = val
+
+        if "fallback_when_same_family" in parsed and parsed["fallback_when_same_family"] is not None:
+            raw_fb = parsed["fallback_when_same_family"]
+            if isinstance(raw_fb, (list, tuple)):
+                if not raw_fb:
+                    raise InvalidOperation(
+                        "review_policy.fallback_when_same_family list must not be empty",
+                        field="fallback_when_same_family",
+                    )
+                cleaned_fb: list[str] = []
+                for item in raw_fb:
+                    if not isinstance(item, str):
+                        raise InvalidOperation(
+                            "review_policy.fallback_when_same_family entries must be strings",
+                            field="fallback_when_same_family",
+                        )
+                    val = item.strip()
+                    if not val or len(val) > 120:
+                        raise InvalidOperation(
+                            "review_policy.fallback_when_same_family entries must be 1..120 chars",
+                            field="fallback_when_same_family",
+                        )
+                    if val not in cleaned_fb:
+                        cleaned_fb.append(val)
+                kwargs["fallback_when_same_family"] = tuple(cleaned_fb)
+            elif isinstance(raw_fb, str):
+                val = raw_fb.strip()
+                if not val or len(val) > 120:
+                    raise InvalidOperation(
+                        "review_policy.fallback_when_same_family must be 1..120 chars",
+                        field="fallback_when_same_family",
+                    )
+                kwargs["fallback_when_same_family"] = val
+            else:
+                raise InvalidOperation(
+                    "review_policy.fallback_when_same_family must be a string or list of strings",
+                    field="fallback_when_same_family",
+                )
 
         if "auto_review_kinds" in parsed and parsed["auto_review_kinds"] is not None:
             raw_kinds = parsed["auto_review_kinds"]
@@ -189,7 +256,24 @@ class ReviewPolicy:
                     prio[pkey] = clean
             kwargs["project_device_priorities"] = prio
 
-        return replace(base, **kwargs)
+        return replace(eff_base, **kwargs)
+
+    @classmethod
+    def for_mode(cls, mode: str, raw: dict[str, Any] | str | None = None) -> "ReviewPolicy":
+        norm = normalize_governance_mode(mode)
+        base = cls(**_REVIEW_MODE_PRESETS[norm])
+        return cls.from_raw(raw, base=base)
+
+
+_REVIEW_MODE_PRESETS: dict[str, dict[str, Any]] = {
+    "solo": {
+        "rework_only_on_blocking": True,
+        "batch_low_risk_passed": True,
+        "require_evidence_on_deep_pass": True,
+    },
+    "team": {},
+    "org": {},
+}
 
 
 @dataclass(frozen=True)
@@ -380,7 +464,7 @@ def policy_for_mode(
     """Resolve a WorkspacePolicy from a mode preset (`solo`/`team`/`org`) plus optional field overrides."""
     norm = normalize_governance_mode(mode)
     params = dict(_MODE_PRESETS[norm])
-    rp = review_policy if isinstance(review_policy, ReviewPolicy) else ReviewPolicy.from_raw(review_policy)
+    rp = review_policy if isinstance(review_policy, ReviewPolicy) else ReviewPolicy.for_mode(norm, review_policy)
     lp = loop_policy if isinstance(loop_policy, LoopPolicy) else LoopPolicy.for_mode(norm, loop_policy)
 
     # Allow single-field policy overrides inside `overrides` or top-level `policy_overrides` in review_policy_json
