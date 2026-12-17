@@ -95,7 +95,9 @@ class WorkbenchApp:
                  clock: Callable[[], str] = utc_now, life_adapter=None, status_token: str | None = None,
                  owner_token: str | None = None, companion_token: str | None = None, companion_bot_id: str = "companion",
                  requester_tokens: dict[str, str] | None = None,
-                 mrmem_url: str | None = None, mrmem_token: str | None = None):
+                 mrmem_url: str | None = None, mrmem_token: str | None = None,
+                 statebar_url: str | None = None, statebar_token: str | None = None,
+                 bus_url: str | None = None, bus_token: str | None = None):
         if not host_token or len(host_token) < 16:
             raise ValueError("WORKBENCH_HOST_TOKEN must be set (16+ chars)")
         self.db = str(database)
@@ -125,9 +127,17 @@ class WorkbenchApp:
         self.identities = SqlIdentityProvider(self.db)
         self.approvals = ApprovalService(self.db, clock=clock)
         from .memory_bridge import MemoryBridge
+        from .statebar_bridge import StatebarBridge
         self.delivery = DeliveryOutbox(self.db, clock=clock)
         self.memory = MemoryPointerQueue(self.db, clock=clock)
         self.memory_bridge = MemoryBridge(self.db, mrmem_url=mrmem_url, mrmem_token=mrmem_token, clock=clock)
+        self.statebar_bridge = StatebarBridge(
+            statebar_url=statebar_url,
+            statebar_token=statebar_token,
+            bus_url=bus_url,
+            bus_token=bus_token,
+            clock=clock,
+        )
         self.dispatcher = Dispatcher(self.db, host=None, clock=clock)  # Host pulls; no push port here
 
     # ----------------------------------------------------------------- routing
@@ -268,10 +278,42 @@ class WorkbenchApp:
                 auto_intervene=bool(body.get("auto_intervene", True)),
             ),
             "/v1/pipeline/trace": lambda: __import__("workdesk.pipeline_query", fromlist=["pipeline_trace"]).pipeline_trace(
-                self.db, self.memory_bridge, self.actor(body), body, now=now,
+                self.db,
+                self.memory_bridge,
+                self.actor(body),
+                body,
+                statebar_fetcher=lambda q: self.statebar_bridge.fetch_snapshot(q),
+                now=now,
             ),
             "/v1/pipeline/explain": lambda: __import__("workdesk.pipeline_query", fromlist=["pipeline_explain"]).pipeline_explain(
-                self.db, self.actor(body), body, now=now,
+                self.db,
+                self.actor(body),
+                body,
+                statebar_snapshot=(
+                    self.statebar_bridge.fetch_snapshot("")
+                    if str(body.get("subject_kind") or "").strip().lower() == "notice"
+                    else None
+                ),
+                now=now,
+            ),
+            "/v1/statebar/push": lambda: self.statebar_bridge.set_pushed_snapshot(
+                body.get("snapshot") if isinstance(body.get("snapshot"), dict) else body,
+                ttl_seconds=float(body.get("ttl_seconds", 180)),
+            ),
+            "/v1/triage/full_packet": lambda: __import__("workdesk.full_triage", fromlist=["build_full_domain_triage_packet"]).build_full_domain_triage_packet(
+                self.db,
+                self.memory_bridge,
+                self.actor(body),
+                statebar_fetcher=lambda q: self.statebar_bridge.fetch_snapshot(q),
+                stale_days=int(body.get("stale_days", 2)),
+                limit=int(body.get("limit", 25)),
+                now=now,
+            ),
+            "/v1/triage/full_submit": lambda: __import__("workdesk.full_triage", fromlist=["submit_full_domain_triage"]).submit_full_domain_triage(
+                self.db,
+                self.actor(body),
+                body,
+                now=now,
             ),
         }
         if path not in routes:
@@ -394,6 +436,7 @@ class WorkbenchApp:
                                   "/v1/tools/record_credential_use", "/v1/approvals/decide",
                                   "/v1/tools/memory_search", "/v1/tools/memory_write",
                                   "/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
+                                  "/v1/triage/full_packet", "/v1/triage/full_submit",
                                   "/v1/executor/runs", "/v1/executor/control"})
 
     def _executor_runs(self, body: dict, *, now: str) -> dict:
@@ -456,10 +499,36 @@ class WorkbenchApp:
             return False
         if not hmac.compare_digest(header, f"Bearer {self.companion_token}"):
             return False
-        bot = ((body.get("identity") or {}).get("bot_id")
-               if (path.startswith("/v1/tools/") or path in ("/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control"))
-               else body.get("bot_id"))
+        if path in ("/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
+                    "/v1/triage/full_packet", "/v1/triage/full_submit"):
+            bot = (body.get("identity") or {}).get("bot_id") or body.get("bot_id")
+        elif path.startswith("/v1/tools/") or path in ("/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control"):
+            bot = (body.get("identity") or {}).get("bot_id")
+        else:
+            bot = body.get("bot_id")
         return bot == self.companion_bot_id
+
+    def _emit_human_presence(
+        self,
+        *,
+        event_id: str,
+        activity: str = "work",
+        focus_title: str = "",
+        is_headless: bool = False,
+    ) -> None:
+        """Best-effort human activity probe to Statebar/Bus; hard-blocked on headless runs and never raises."""
+        if is_headless or not self.statebar_bridge.configured:
+            return
+        try:
+            self.statebar_bridge.emit_human_activity(
+                event_id=event_id,
+                actor_kind="human",
+                is_headless=False,
+                activity=activity,
+                focus_title=focus_title,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def companion_message(self, body: dict) -> dict:
         """Record the owner's message of this turn so a strong change can cite it (ids only, never its text).
@@ -475,6 +544,11 @@ class WorkbenchApp:
             self.dispatcher.settle(ws, result["wake_event_id"], HostOutcome("completed", f"companion:{self.companion_bot_id}"))
         if result.get("inbox_id") and result.get("accepted"):
             finish_inbound(self.db, workspace_id=ws, inbox_id=result["inbox_id"], ok=True, clock=self.clock)
+        self._emit_human_presence(
+            event_id=f"tg:{body.get('raw_source_ref') or body.get('message_id')}",
+            activity="work",
+            is_headless=False,
+        )
         return {"source_ref": body["raw_source_ref"],
                 "accepted": bool(result.get("accepted")) or bool(result.get("duplicate")),
                 "reply_context": result.get("reply_context")}
@@ -2442,6 +2516,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 back = "/"
             try:
                 result = "ok=" + quote(app.owner_form(form))
+                app._emit_human_presence(
+                    event_id=f"web:{form.get('action', 'op')}:{form.get('nonce') or app.clock()}",
+                    activity="work",
+                    focus_title=str(form.get("title") or ""),
+                    is_headless=False,
+                )
                 if form.get("action") == "merge_task" and not (back == "/" and form.get("retire_deliverables") == "1"):
                     tgt = (form.get("target_task_id") or "").strip()
                     if tgt and all(ch.isalnum() or ch in ("-", "_") for ch in tgt):
@@ -2522,6 +2602,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         raise InvalidOperation("JSON body must be an object")
                     res = (app.mobile_quick_add(body) if route == "/api/mobile/quick_add"
                            else app.mobile_action(body))
+                    app._emit_human_presence(
+                        event_id=f"mobile:{body.get('action') or 'quick_add'}:{body.get('idempotency_key') or app.clock()}",
+                        activity="work",
+                        focus_title=str(body.get("title") or ""),
+                        is_headless=False,
+                    )
                     return self._send(200, res)
                 except WorkbenchError as exc:
                     status = {"NOT_FOUND": 404, "FORBIDDEN": 403, "VERSION_CONFLICT": 409,
@@ -2620,6 +2706,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
                 "/v1/executor/find_active_tasks", "/v1/executor/merge_tasks", "/v1/executor/interactive_close",
                 "/v1/executor/pipeline_trace", "/v1/executor/pipeline_explain",
+                "/v1/executor/full_triage_packet", "/v1/executor/submit_full_triage",
                 "/v1/executor/list_agent_files",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
@@ -2676,10 +2763,41 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         )
                     elif action == "pipeline_trace":
                         from .pipeline_query import pipeline_trace
-                        result = pipeline_trace(app.db, app.memory_bridge, executor, body, now=app.clock())
+                        result = pipeline_trace(
+                            app.db,
+                            app.memory_bridge,
+                            executor,
+                            body,
+                            statebar_fetcher=lambda q: app.statebar_bridge.fetch_snapshot(q),
+                            now=app.clock(),
+                        )
                     elif action == "pipeline_explain":
                         from .pipeline_query import pipeline_explain
-                        result = pipeline_explain(app.db, executor, body, now=app.clock())
+                        result = pipeline_explain(
+                            app.db,
+                            executor,
+                            body,
+                            statebar_snapshot=(
+                                app.statebar_bridge.fetch_snapshot("")
+                                if str(body.get("subject_kind") or "").strip().lower() == "notice"
+                                else None
+                            ),
+                            now=app.clock(),
+                        )
+                    elif action == "full_triage_packet":
+                        from .full_triage import build_full_domain_triage_packet
+                        result = build_full_domain_triage_packet(
+                            app.db,
+                            app.memory_bridge,
+                            executor,
+                            statebar_fetcher=lambda q: app.statebar_bridge.fetch_snapshot(q),
+                            stale_days=int(body.get("stale_days", 2)),
+                            limit=int(body.get("limit", 25)),
+                            now=app.clock(),
+                        )
+                    elif action == "submit_full_triage":
+                        from .full_triage import submit_full_domain_triage
+                        result = submit_full_domain_triage(app.db, executor, body, now=app.clock())
                     else:
                         key = body.get("idempotency_key")
                         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:
@@ -2807,6 +2925,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             if action in ("claim", "resume_task", "promote_session_task"):
                                 result["memory_hints"] = app.prewarm_work_memory(
                                     executor, task_id=result.get("task_id") or body.get("task_id")
+                                )
+                            if action in ("promote_session_task", "interactive_close") and not bool(body.get("is_headless")):
+                                app._emit_human_presence(
+                                    event_id=f"exec:{action}:{key}",
+                                    activity="coding",
+                                    focus_title=str(result.get("title") or body.get("title") or ""),
+                                    is_headless=bool(body.get("is_headless")),
                                 )
                     return self._send(200, {"ok": True, "result": result})
                 if not host and not app.check_companion(auth, route, body):
