@@ -530,7 +530,7 @@ class SelfLoopEngineTests(unittest.TestCase):
         # CORE RED LINE: Parent (deliverable) MUST NOT auto-verify or auto-close; owner is notified for 1-click sign-off!
         self.assertFalse(rev_p["step_verified"])
         self.assertTrue(rev_p["owner_notified"])
-        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "READY")
+        self.assertEqual(self.svc.read(actor=self.owner, task_id=tid_p)["task"]["state"], "WAITING")
 
         # Executors (dev1 or reviewer) attempting to self-sign ACCEPTED MUST raise Forbidden!
         for rogue in (self.dev1, reviewer):

@@ -467,10 +467,11 @@ def build_prompt(agent, job, config):
             for d in c.get("deliverables") or []:
                 lines.append(f"  - 子任务交付物 `{d.get('id')}` {d.get('title')} (v{d.get('revision')}, {d.get('status')}) -> {d.get('artifact_ref')}")
     if job.get("done_summary"):
-        tail = str(job["done_summary"]).strip()[-1000:]
+        raw_ds = str(job["done_summary"]).strip()
+        excerpt = raw_ds[:1000] if "---\n【历史记录】" in raw_ds else raw_ds[-1000:]
         lines.append("")
         lines.append("### 已有进展摘录")
-        lines.append(tail)
+        lines.append(excerpt)
     roots = ", ".join(config.get("roots") or [])
     lines.extend([
         "",

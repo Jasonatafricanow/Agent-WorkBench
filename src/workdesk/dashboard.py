@@ -20,6 +20,7 @@ from . import views
 from .errors import Forbidden, NotFound
 from .insights import doing_stagnation, schedule_load, stagnation
 from .storage import connect
+from .task_service import DONE_SUMMARY_HISTORY_SEP, latest_done_summary
 from .owner_ui import (
     FORM_CSS, FREQ_LABELS, PROJECT_STATE_LABELS, REMINDER_KIND_LABELS, WATCH_KIND_LABELS,
     adopt_soft_due_button, approval_buttons, calendar_event_form, cancel_reminder_button, commitment_buttons,
@@ -1042,8 +1043,12 @@ def _rail(ov, actor, names, tz, now, selected, quick_add, *, projects: list[tupl
         if holder:
             by_person.setdefault(holder, []).append(item(t, f"等{e(holder)}回复 · {_age(since, now)}", " w"))
         else:
-            what = "；".join(e(d["awaited_outcome"]) for d in t.get("waiting_on", [])) or "等待中"
-            outside.append(item(t, f"等{what} · {_age(since, now)}", " w"))
+            deps = t.get("waiting_on", [])
+            if deps:
+                what = "等" + "；".join(e(d["awaited_outcome"]) for d in deps)
+            else:
+                what = "待验收 / 等待确认"
+            outside.append(item(t, f"{what} · {_age(since, now)}", " w"))
     for person, rows in by_person.items():
         groups.append((f"在{e(person)}手上", "", rows, False))
     if outside:
@@ -1412,8 +1417,11 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
             meta_parts.append(f"截止 {due}")
         elif planned_lbl:
             meta_parts.append(f"计划 {planned_lbl}")
-        last = (t.get("done_summary") or "").strip().splitlines()
-        detail = f"<div class=wd-m>上次记下：{e(last[-1])}</div>" if last else ""
+        latest_lines = [
+            ln.strip() for ln in latest_done_summary(t.get("done_summary")).splitlines()
+            if ln.strip() and not ln.strip().startswith("来源时间")
+        ]
+        detail = f"<div class=wd-m>上次记下：{e(latest_lines[0])}</div>" if latest_lines else ""
         act = ""
         if owner_csrf:
             now_btn = today_focus_button(owner_csrf, t["id"], back=back)
@@ -1856,6 +1864,11 @@ def _split_progress_blocks(raw: str) -> list[str]:
     text = (raw or "").strip()
     if not text:
         return []
+    if DONE_SUMMARY_HISTORY_SEP in text:
+        latest, history = text.split(DONE_SUMMARY_HISTORY_SEP, 1)
+        blocks = [latest.strip()] if latest.strip() else []
+        blocks.extend(b.strip() for b in history.split("\n\n") if b.strip())
+        return blocks
     if "\n\n" in text:
         blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
     else:
@@ -3097,7 +3110,7 @@ def _sentence(st: dict, names) -> str:
             return f"卡住了：{_short(reason, 50)}"
         if to_state == "READY" and "超时" in reason:
             return "Agent 超时没汇报，退回等你核对"
-        if to_state == "READY" and ("完成汇报" in reason or "验收" in reason):
+        if to_state in ("READY", "WAITING") and ("完成汇报" in reason or "验收" in reason):
             return "Agent 说做完了，等你验收"
         if to_state == "READY" and "未结单" in reason:
             return "Agent 没做完就退出了，等你核对"
@@ -3187,7 +3200,7 @@ def _bucket(st: dict, text: str) -> str:
     if kind == "progress" and (st.get("said") or "").startswith("自动执行结束"):
         return "problem" if "没有结单" in st["said"] else ""
     if kind in _RESULT_KINDS or to_state in ("DONE", "CANCELLED") or (
-            to_state == "READY" and ("完成汇报" in reason or "验收" in reason)):
+            to_state in ("READY", "WAITING") and ("完成汇报" in reason or "验收" in reason)):
         return "result"
     return "did"
 

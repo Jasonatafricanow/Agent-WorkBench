@@ -42,7 +42,7 @@ from .panel_base import base_path, url_for
 from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
 from .storage import connect, utc_now
-from .task_service import SqliteTaskService
+from .task_service import SqliteTaskService, latest_done_summary
 
 
 def _origin_hostname(raw: str) -> str | None:
@@ -1001,7 +1001,10 @@ class WorkbenchApp:
         def _card(t: dict | None) -> dict | None:
             if not t:
                 return None
-            last_lines = (t.get("done_summary") or "").strip().splitlines()
+            latest_lines = [
+                ln.strip() for ln in latest_done_summary(t.get("done_summary")).splitlines()
+                if ln.strip() and not ln.strip().startswith("来源时间")
+            ]
             return {
                 "id": t["id"],
                 "title": t["title"],
@@ -1013,7 +1016,7 @@ class WorkbenchApp:
                 "has_soft_due": bool(t.get("soft_due_at")),
                 "has_official_due": bool(t.get("official_due_at")),
                 "next_action": (t.get("next_action") or "").strip()[:200],
-                "last_note": last_lines[-1][:160] if last_lines else "",
+                "last_note": latest_lines[0][:160] if latest_lines else "",
             }
 
         def _is_deferred(t: dict) -> bool:

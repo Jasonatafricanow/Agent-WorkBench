@@ -161,7 +161,7 @@ class ExecutorResumeTests(unittest.TestCase):
         st_doing, _ = self.call_status("agent", "resume_task", task_id=tid, idempotency_key="r-doing")
         self.assertEqual(st_doing, 422)
 
-        # Submit deliverable + final=True -> task READY awaiting boss acceptance -> must reject!
+        # Submit deliverable + final=True -> task WAITING awaiting boss acceptance -> must reject!
         self.call(
             "agent", "submit_deliverable",
             assignment_id=aid, idempotency_key="dlv-1",
@@ -169,12 +169,14 @@ class ExecutorResumeTests(unittest.TestCase):
             boss_why="修复问题", boss_what="完成修复", boss_verify="点击验证即可",
         )
         self.call("agent", "report", assignment_id=aid, idempotency_key="fin-1", text="已提交交付物待验收", final=True)
+        self.assertEqual(self.fixture.app.tasks.read(actor=self.fixture.owner, task_id=tid)["task"]["state"], "WAITING")
         st_acc, err_acc = self.call_status("agent", "resume_task", task_id=tid, idempotency_key="r-acc")
         self.assertEqual(st_acc, 422)
         self.assertIn("待老板验收", err_acc["message"])
 
         # Human-executes task -> 403.
         with write_transaction(self.fixture.db) as conn:
+            conn.execute("UPDATE tasks SET state='READY' WHERE workspace_id='ws' AND id=?", (tid,))
             conn.execute(
                 "UPDATE task_responsibilities SET autonomy_level='human_executes' WHERE workspace_id='ws' AND task_id=?",
                 (tid,),
