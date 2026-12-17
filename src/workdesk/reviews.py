@@ -21,10 +21,63 @@ _DEFAULT_POLICY = ReviewPolicy()
 DELIVERABLE_KINDS = ("code", "deploy", "device", "general")
 AUTO_REVIEW_KINDS = _DEFAULT_POLICY.auto_review_kinds
 REVIEW_VERDICTS = ("passed", "conditional", "failed")
+REVIEW_TIERS = ("light", "deep")
 CHECK_RESULTS = ("pass", "warn", "fail", "unknown")
 ISSUE_SEVERITIES = ("high", "medium", "low")
 DEFAULT_REVIEWER_ID = "reviewer"
 MAX_REVIEW_ITEMS = 40
+
+
+def resolve_review_tier(kind: str, risk_tier: str = "standard") -> str:
+    """Risk-tiered review selector (Phase 3): low-risk non-deploy work uses `light`,
+    while core/standard/high/deploy deliverables require `deep` read-only verification."""
+    k = (kind or "general").strip().lower()
+    r = (risk_tier or "standard").strip().lower()
+    if r == "low" and k != "deploy":
+        return "light"
+    return "deep"
+
+
+def normalize_evidence_cmds(raw: Any) -> list[dict[str, str]]:
+    """Normalize structured read-only verification command proofs [{cmd, result, excerpt?}]."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 20:
+        raise InvalidOperation("evidence_cmds must be a list of at most 20 items", field="evidence_cmds")
+    out: list[dict[str, str]] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            cmd = entry.strip()[:240]
+            if cmd:
+                out.append({"cmd": cmd, "result": "pass", "excerpt": ""})
+            continue
+        if not isinstance(entry, dict):
+            raise InvalidOperation("each evidence_cmd must be {cmd, result, excerpt?}", field="evidence_cmds")
+        cmd = str(entry.get("cmd") or "").strip()[:240]
+        res = str(entry.get("result") or "pass").strip().lower()
+        excerpt = str(entry.get("excerpt") or "").strip()[:400]
+        if not cmd:
+            raise InvalidOperation("evidence_cmd.cmd is required", field="evidence_cmds")
+        if res not in CHECK_RESULTS:
+            raise InvalidOperation(f"evidence_cmd.result must be one of {', '.join(CHECK_RESULTS)}", field="evidence_cmds")
+        out.append({"cmd": cmd, "result": res, "excerpt": excerpt})
+    return out
+
+
+def has_real_verification_evidence(checks: list[dict[str, str]], evidence_cmds: list[dict[str, str]]) -> bool:
+    """True when at least one concrete command proof or evidenced passing check is attached."""
+    if any(e.get("cmd") and e.get("result") == "pass" for e in (evidence_cmds or [])):
+        return True
+    if any(c.get("result") == "pass" and (c.get("evidence") or "").strip() for c in (checks or [])):
+        return True
+    return False
+
+
+def count_blocking_issues(issues: list[dict[str, str]], checks: list[dict[str, str]]) -> int:
+    """Count blocking defects (severity == 'high' or check result == 'fail')."""
+    hi = sum(1 for i in (issues or []) if i.get("severity") == "high")
+    fl = sum(1 for c in (checks or []) if c.get("result") == "fail")
+    return hi + fl
 
 REVIEW_MODEL_DEFAULT = _DEFAULT_POLICY.default_model
 REVIEW_MODEL_WHEN_CARBON = _DEFAULT_POLICY.fallback_when_same_family
@@ -193,8 +246,13 @@ def parse_review_row(row) -> dict[str, Any]:
         issues = json.loads(d.pop("issues_json") or "[]")
     except ValueError:
         issues = []
+    try:
+        evidence_cmds = json.loads(d.pop("evidence_cmds_json", "[]") or "[]")
+    except ValueError:
+        evidence_cmds = []
     d["checks"] = checks if isinstance(checks, list) else []
     d["issues"] = issues if isinstance(issues, list) else []
+    d["evidence_cmds"] = evidence_cmds if isinstance(evidence_cmds, list) else []
     d["counts"] = count_checks(d["checks"])
     return d
 

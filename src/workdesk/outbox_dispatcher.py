@@ -91,8 +91,15 @@ def _tg_opener(proxy: str = "") -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
-def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) -> dict | None:
-    """Attach targeted Telegram inline controls matching the exact WorkBench notice kind."""
+def build_telegram_reply_markup(
+    payload: dict,
+    *,
+    task_id: str | None = None,
+    outbox_id: str = "",
+    collapsed: bool = False,
+) -> dict | None:
+    """Attach targeted Telegram inline controls matching the exact WorkBench notice kind.
+    When `collapsed=True` and `outbox_id` is provided, replaces `折叠` with `展开详情` (`wb:u:<outbox_id>`)."""
     if not isinstance(payload, dict):
         return None
     if payload.get("kind") in ("mr_proactive", "owner_file"):
@@ -108,7 +115,11 @@ def build_telegram_reply_markup(payload: dict, *, task_id: str | None = None) ->
         or verdict in ("passed", "conditional")
         or escalated
     )
-    fold_btn = {"text": "折叠", "callback_data": "wb:fold"}
+    oid = str(outbox_id or "").strip()
+    if collapsed and oid and len(f"wb:u:{oid}") <= 64:
+        fold_btn = {"text": "展开详情", "callback_data": f"wb:u:{oid}"}
+    else:
+        fold_btn = {"text": "折叠", "callback_data": "wb:fold"}
     if did and len(did) <= 55 and owner_decision:
         if payload.get("one_click_accept") or verdict == "passed":
             accept_btn = {"text": "确认收货并结案", "callback_data": f"accept:{did}"}
@@ -367,6 +378,55 @@ def format_telegram_text(payload: dict, text: str) -> str:
     return f"[WorkBench]\n{text}"
 
 
+def should_collapse_telegram_notice(payload: dict, text: str) -> bool:
+    """True when an outbound WorkBench Telegram notification should be sent collapsed by default
+    (owner preference: compact 2-3 line summary card by default, expand details only on demand)."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("kind") in ("mr_proactive", "owner_file"):
+        return False
+    if "default_collapsed" in payload:
+        return bool(payload["default_collapsed"])
+    if os.environ.get("WORKBENCH_TG_DEFAULT_COLLAPSE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if len(lines) <= 2 and len(str(text or "").strip()) <= 140:
+        return False
+    return True
+
+
+def _clean_summary_line(line: str, limit: int = 84) -> str:
+    flat = " ".join(str(line or "").split()).strip()
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
+
+
+def build_collapsed_telegram_text(payload: dict, text: str) -> str:
+    """Distill a WorkBench Telegram notification into a crisp 2-3 line collapsed summary card."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return "[WorkBench] 通知（已折叠）"
+    head = _clean_summary_line(lines[0], 72)
+    task_line = next((ln for ln in lines[1:] if ln.startswith(("任务：", "任务:"))), "")
+    takeaway = ""
+    for prefix in ("卡点：", "卡在：", "结论：", "问题：", "做了什么：", "待你验证：", "说明：", "原因："):
+        hit = next((ln for ln in lines[1:] if ln.startswith(prefix)), "")
+        if hit:
+            takeaway = _clean_summary_line(hit, 96)
+            break
+    if not takeaway:
+        fallback = next((ln for ln in lines[1:] if ln != task_line and not ln.startswith("——")), "")
+        if fallback:
+            takeaway = _clean_summary_line(fallback, 96)
+    parts = [f"[WorkBench] {head}"]
+    if task_line and task_line != lines[0]:
+        parts.append(_clean_summary_line(task_line, 76))
+    if takeaway:
+        parts.append(takeaway)
+    return "\n".join(parts)
+
+
 def notify_mind_runtime_receipt(
     mr_url: str,
     mr_token: str | None,
@@ -554,8 +614,18 @@ def dispatch_once(
             continue
         attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
         try:
-            full_text = format_telegram_text(payload, text)
-            reply_markup = build_telegram_reply_markup(payload, task_id=item.get("task_id"))
+            collapse_default = should_collapse_telegram_notice(payload, text)
+            full_text = (
+                build_collapsed_telegram_text(payload, text)
+                if collapse_default
+                else format_telegram_text(payload, text)
+            )
+            reply_markup = build_telegram_reply_markup(
+                payload,
+                task_id=item.get("task_id"),
+                outbox_id=did,
+                collapsed=collapse_default,
+            )
             sent_ids: list[str] = []
             send_params = inspect.signature(tg_send).parameters
             supports_sent_ids = "sent_ids" in send_params

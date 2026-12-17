@@ -216,6 +216,7 @@ class WorkbenchApp:
                 payload=body.get("payload") or {}, dedupe_key=body["dedupe_key"], task_id=body.get("task_id"),
                 reminder_id=body.get("reminder_id")),
             "/v1/delivery/claim": lambda: self.delivery.claim(workspace_id=ws, limit=int(body.get("limit", 10))),
+            "/v1/delivery/item": lambda: self._delivery_item(ws, body),
             "/v1/delivery/settle": lambda: self.delivery.settle(
                 workspace_id=ws, delivery_id=body["delivery_id"], status=body["status"],
                 provider_message_id=body.get("provider_message_id"),
@@ -266,6 +267,12 @@ class WorkbenchApp:
                 repeat_threshold=int(body.get("repeat_threshold", 5)),
                 auto_intervene=bool(body.get("auto_intervene", True)),
             ),
+            "/v1/pipeline/trace": lambda: __import__("workdesk.pipeline_query", fromlist=["pipeline_trace"]).pipeline_trace(
+                self.db, self.memory_bridge, self.actor(body), body, now=now,
+            ),
+            "/v1/pipeline/explain": lambda: __import__("workdesk.pipeline_query", fromlist=["pipeline_explain"]).pipeline_explain(
+                self.db, self.actor(body), body, now=now,
+            ),
         }
         if path not in routes:
             raise LookupError(path)
@@ -273,6 +280,32 @@ class WorkbenchApp:
             return routes[path]()
         except KeyError as exc:
             raise InvalidOperation(f"missing field {exc}") from exc
+
+    def _delivery_item(self, workspace_id: str, body: dict) -> dict:
+        """Return full & collapsed Telegram representations of a persisted outbox item for on-demand expand."""
+        from .outbox_dispatcher import (
+            build_collapsed_telegram_text,
+            build_telegram_reply_markup,
+            format_telegram_text,
+        )
+        did = str(body.get("delivery_id") or "").strip()
+        if not did:
+            raise InvalidOperation("delivery_id is required", field="delivery_id")
+        item = self.delivery.get_item(workspace_id=workspace_id, delivery_id=did)
+        if item is None:
+            raise NotFound("delivery item not found")
+        payload = item.get("payload") or {}
+        raw_text = str(payload.get("text") or "").strip()
+        tid = item.get("task_id")
+        return {
+            "delivery_id": did,
+            "task_id": tid,
+            "status": item.get("status"),
+            "full_text": format_telegram_text(payload, raw_text),
+            "collapsed_text": build_collapsed_telegram_text(payload, raw_text),
+            "expanded_markup": build_telegram_reply_markup(payload, task_id=tid, outbox_id=did, collapsed=False),
+            "collapsed_markup": build_telegram_reply_markup(payload, task_id=tid, outbox_id=did, collapsed=True),
+        }
 
     def _flush_delivery_callbacks(self, body: dict) -> dict:
         from .outboxes import flush_delivery_callbacks
@@ -360,6 +393,7 @@ class WorkbenchApp:
                                   "/v1/tools/whats_new", "/v1/companion/message", "/v1/tools/record_approval",
                                   "/v1/tools/record_credential_use", "/v1/approvals/decide",
                                   "/v1/tools/memory_search", "/v1/tools/memory_write",
+                                  "/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
                                   "/v1/executor/runs", "/v1/executor/control"})
 
     def _executor_runs(self, body: dict, *, now: str) -> dict:
@@ -2585,6 +2619,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
                 "/v1/executor/find_active_tasks", "/v1/executor/merge_tasks", "/v1/executor/interactive_close",
+                "/v1/executor/pipeline_trace", "/v1/executor/pipeline_explain",
                 "/v1/executor/list_agent_files",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
@@ -2639,6 +2674,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             query=str(body.get("query") or ""),
                             limit=int(body.get("limit", 15)),
                         )
+                    elif action == "pipeline_trace":
+                        from .pipeline_query import pipeline_trace
+                        result = pipeline_trace(app.db, app.memory_bridge, executor, body, now=app.clock())
+                    elif action == "pipeline_explain":
+                        from .pipeline_query import pipeline_explain
+                        result = pipeline_explain(app.db, executor, body, now=app.clock())
                     else:
                         key = body.get("idempotency_key")
                         if not isinstance(key, str) or not 1 <= len(key.strip()) <= 180:
@@ -2701,7 +2742,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             op = {"op": "executor_submit_review", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "verdict", "summary",
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
-                                                          "checks", "issues", "report_ref", "reviewer_model") if k in body}}
+                                                          "checks", "issues", "evidence_cmds", "review_tier",
+                                                          "report_ref", "reviewer_model") if k in body}}
                         elif action == "submit_triage":
                             op = {"op": "executor_submit_triage", "evidence_type": "reported_third_party",
                                   **{k: body[k] for k in ("assignment_id", "summary", "recommendations",
@@ -2740,6 +2782,28 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                     )
                                     if mem_note is not None:
                                         result["agent_notes_memory"] = mem_note
+                            if action == "submit_review":
+                                rev_issues = result.get("issues") or []
+                                if rev_issues:
+                                    lesson_lines = [
+                                        f"- [{it.get('severity','medium')}] {it.get('title','')}"
+                                        + (f"：{it.get('detail','')}" if it.get("detail") else "")
+                                        for it in rev_issues[:8]
+                                    ]
+                                    lesson_note = (
+                                        f"审单教训（{result.get('verdict','')} · {result.get('review_tier','deep')}）：\n"
+                                        + "\n".join(lesson_lines)
+                                    )
+                                    mem_lesson = app.route_agent_notes_to_memory(
+                                        executor,
+                                        action="review_lesson",
+                                        idempotency_key=f"rev:{result.get('review_id') or key}",
+                                        agent_notes=lesson_note,
+                                        task_id=result.get("task_id"),
+                                        assignment_id=result.get("assignment_id"),
+                                    )
+                                    if mem_lesson is not None:
+                                        result["review_lesson_memory"] = mem_lesson
                             if action in ("claim", "resume_task", "promote_session_task"):
                                 result["memory_hints"] = app.prewarm_work_memory(
                                     executor, task_id=result.get("task_id") or body.get("task_id")

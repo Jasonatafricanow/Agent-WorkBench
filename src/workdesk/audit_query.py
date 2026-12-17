@@ -17,6 +17,8 @@ from .errors import Forbidden, InvalidOperation
 from .storage import connect
 
 AUDIT_READ = "audit_read"
+PERSONAL_TRIAGE_READ = "personal_triage_read"
+VALID_EXECUTOR_CAPABILITIES = (AUDIT_READ, PERSONAL_TRIAGE_READ)
 MAX_ROWS = 200
 TASK_STATES = ("INBOX", "READY", "DOING", "WAITING", "BLOCKED", "DONE", "CANCELLED")
 DELIVERABLE_STATUSES = ("DRAFT", "SUBMITTED", "ACKNOWLEDGED", "REVIEW_REQUIRED", "ACCEPTED", "REJECTED")
@@ -31,7 +33,7 @@ def has_grant(conn, actor: ActorContext, capability: str) -> bool:
 def grant(database: str | Path, *, workspace: str, principal: str, capability: str, granted_by: str,
           source_ref: str, now: str, revoke: bool = False) -> dict:
     """Owner/operator side (CLI). Granting again after a revoke re-activates the grant."""
-    if capability != AUDIT_READ:
+    if capability not in VALID_EXECUTOR_CAPABILITIES:
         raise InvalidOperation(f"unknown capability {capability!r}", field="capability")
     with closing(connect(database)) as conn:
         with conn:
