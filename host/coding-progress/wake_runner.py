@@ -1428,6 +1428,45 @@ def is_runner_enabled(config, agent):
     return bool(acfg.get("enabled", True))
 
 
+def max_concurrent_runs(config, agent):
+    """Return configured max concurrent Runs for one agent (default 1, clamped 1..8)."""
+    wr = config.get("wake_runner") or {}
+    acfg = (wr.get("agents") or {}).get(agent) or {}
+    raw = acfg.get("max_concurrent")
+    if raw is None:
+        raw = wr.get("max_concurrent")
+    if raw is None:
+        return 1
+    try:
+        return max(1, min(8, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _slot_lock_paths(agent, limit=1):
+    base = state_dir()
+    n = max(1, int(limit or 1))
+    return [base / (f"runner-{agent}.lock" if i == 0 else f"runner-{agent}-slot-{i}.lock") for i in range(n)]
+
+
+def _acquire_slot_lock(agent, limit=1):
+    for p in _slot_lock_paths(agent, limit):
+        lock = _acquire_lock(p)
+        if lock is not None:
+            return lock
+    return None
+
+
+def _count_free_slots(agent, limit=1):
+    free = 0
+    for p in _slot_lock_paths(agent, limit):
+        lock = _acquire_lock(p)
+        if lock is not None:
+            _release_lock(lock)
+            free += 1
+    return free
+
+
 def spawn_async(agent, assignment_id):
     """Spawn a detached worker process so bridge.py returns immediately."""
     worker = Path(__file__).resolve()
@@ -1456,7 +1495,8 @@ def execute_assignment(agent, assignment_id, call=http_call):
     standing = set((config.get("assignments") or {}).values())
     if assignment_id in standing:
         return {"status": "skipped_standing"}
-    lock = _acquire_lock(state_dir() / f"runner-{agent}.lock")
+    slot_limit = max_concurrent_runs(config, agent)
+    lock = _acquire_slot_lock(agent, slot_limit)
     if lock is None:
         return {"status": "busy"}
     try:
@@ -1676,6 +1716,10 @@ def execute_assignment(agent, assignment_id, call=http_call):
             except TransportError:
                 pass
 
+        # Release our slot lock first so sibling concurrent slots accurately govern idle vs busy heartbeat.
+        _release_lock(lock)
+        lock = None
+        next_status = "busy" if _count_free_slots(agent, slot_limit) < slot_limit else "idle"
         with database(state_dir() / "outbox.sqlite") as db:
             ensure_tables(db)
             db.execute(
@@ -1684,7 +1728,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
             )
             db.commit()
             try:
-                send_heartbeats(config, db=db, call=call, agent_filter=agent, status_override="idle")
+                send_heartbeats(config, db=db, call=call, agent_filter=agent, status_override=next_status)
             except Exception:
                 pass
         return {
@@ -1715,6 +1759,10 @@ def dispatch_pending(config=None, db=None, call=http_call, *, sync=False):
         for agent in principals(config):
             if not is_runner_enabled(config, agent):
                 continue
+            slot_limit = max_concurrent_runs(config, agent)
+            free_slots = _count_free_slots(agent, slot_limit)
+            if free_slots <= 0:
+                continue
             try:
                 jobs = call(config, agent, "inbox", {}).get("assignments") or []
             except TransportError:
@@ -1732,14 +1780,16 @@ def dispatch_pending(config=None, db=None, call=http_call, *, sync=False):
                 else:
                     spawn_async(agent, aid)
                     dispatched.append({"agent": agent, "assignment_id": aid, "result": "spawned"})
-                break  # At most one Run spawned per agent per poll cycle
+                free_slots -= 1
+                if free_slots <= 0:
+                    break
     finally:
         if own_db:
             cm.__exit__(None, None, None)
     return dispatched
 
 
-def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None, full_access=None):
+def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None, full_access=None, max_concurrent=None):
     path = state_dir() / "settings.json"
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     wr = cfg.setdefault("wake_runner", {"enabled": False, "timeout_seconds": 900, "full_access": False, "agents": {}})
@@ -1759,6 +1809,8 @@ def configure(enable, agents=None, mode=None, model=None, timeout_seconds=None, 
             acfg["full_access"] = False
         elif full_access is not None:
             acfg["full_access"] = bool(full_access)
+        if max_concurrent is not None:
+            acfg["max_concurrent"] = max(1, min(8, int(max_concurrent)))
         if mode and ag in ("agy", "claude"):
             acfg["mode"] = _normalize_claude_mode(mode) if ag == "claude" else mode
         if model and ag in ("agy", "claude"):
@@ -1779,6 +1831,8 @@ def main(argv=None):
                     help="Enable full local dev access for non-review runs (ADR-0006 solo mode)")
     en.add_argument("--no-full-access", action="store_true", default=False,
                     help="Explicitly disable full_access")
+    en.add_argument("--max-concurrent", type=int, default=None,
+                    help="Max concurrent Runs per enabled agent (1..8, default unchanged/1)")
     sub.add_parser("disable")
     sub.add_parser("status")
     ro = sub.add_parser("run-once")
@@ -1792,7 +1846,7 @@ def main(argv=None):
         eff_mode = args.mode if args.mode is not None else (None if args.full_access else "accept-edits")
         res = configure(
             True, agents=args.agents, mode=eff_mode, model=args.model or None,
-            timeout_seconds=args.timeout, full_access=fa,
+            timeout_seconds=args.timeout, full_access=fa, max_concurrent=args.max_concurrent,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "disable":

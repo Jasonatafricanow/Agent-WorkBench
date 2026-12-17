@@ -232,7 +232,8 @@ class WorkbenchApp:
                 provider_message_id=body.get("provider_message_id"),
                 delivered_at=body.get("delivered_at"),
                 fail_reason=body.get("fail_reason"),
-                retry_after_seconds=body.get("retry_after_seconds")),
+                retry_after_seconds=body.get("retry_after_seconds"),
+                consume_attempt=bool(body.get("consume_attempt", True))),
             "/v1/delivery/callbacks/flush": lambda: self._flush_delivery_callbacks(body),
             "/v1/delivery/report": lambda: self.delivery.report(workspace_id=ws),
             "/v1/memory/authorize": lambda: self._memory_authorize(body),
@@ -300,6 +301,7 @@ class WorkbenchApp:
                 body.get("snapshot") if isinstance(body.get("snapshot"), dict) else body,
                 ttl_seconds=float(body.get("ttl_seconds", 180)),
             ),
+            "/v1/statebar/dnd": lambda: self.statebar_bridge.read_dnd_state(),
             "/v1/triage/full_packet": lambda: __import__("workdesk.full_triage", fromlist=["build_full_domain_triage_packet"]).build_full_domain_triage_packet(
                 self.db,
                 self.memory_bridge,

@@ -887,6 +887,40 @@ class WakeRunnerTests(unittest.TestCase):
             with mock.patch.dict(agent_mcp.os.environ, {"WORKBENCH_ASSIGNMENT_ID": "wake-1"}, clear=True):
                 self.assertNotIn("resume_my_task", _tool_names(agent_mcp.server("agy")))
 
+    def test_dispatch_pending_respects_max_concurrent_and_skips_busy_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = {
+                "principals": {"agy": {"token": "t"}},
+                "assignments": {"agy": "wake-standing"},
+                "wake_runner": {"enabled": True, "agents": {"agy": {"enabled": True, "max_concurrent": 2}}},
+                "roots": [tmp],
+            }
+            fake_inbox = {
+                "assignments": [
+                    {"assignment_id": "wake-1", "task_id": "t1", "status": "pending", "title": "任务1"},
+                    {"assignment_id": "wake-2", "task_id": "t2", "status": "pending", "title": "任务2"},
+                    {"assignment_id": "wake-3", "task_id": "t3", "status": "pending", "title": "任务3"},
+                ]
+            }
+            with mock.patch.object(wake_runner, "state_dir", return_value=tmp_path):
+                with mock.patch.object(wake_runner, "spawn_async") as sp:
+                    res = wake_runner.dispatch_pending(cfg, call=lambda c, a, act, d: fake_inbox, sync=False)
+                self.assertEqual([r["assignment_id"] for r in res], ["wake-1", "wake-2"])
+                self.assertEqual(sp.call_count, 2)
+
+                # Hold both slot locks -> zero wasted spawns
+                l0 = wake_runner._acquire_lock(tmp_path / "runner-agy.lock")
+                l1 = wake_runner._acquire_lock(tmp_path / "runner-agy-slot-1.lock")
+                try:
+                    with mock.patch.object(wake_runner, "spawn_async") as sp2:
+                        res2 = wake_runner.dispatch_pending(cfg, call=lambda c, a, act, d: fake_inbox, sync=False)
+                    self.assertEqual(res2, [])
+                    self.assertEqual(sp2.call_count, 0)
+                finally:
+                    wake_runner._release_lock(l0)
+                    wake_runner._release_lock(l1)
+
 
 if __name__ == "__main__":
     unittest.main()

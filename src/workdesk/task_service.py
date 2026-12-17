@@ -2236,27 +2236,43 @@ class _Batch:
                             if self._is_executor_pinned(task, resp):
                                 pinned_no_fallback = True
                             else:
-                                # Exclude any executor that already failed with unavailability on this task in the last 30m
+                                # Workspace-wide 30m unavailability cooldown (cleared if the executor later submitted/checkpointed)
                                 cutoff = (datetime.fromisoformat(self.now[:-1]) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
                                 prev_fail_rows = self.c.execute(
-                                    """SELECT after_json FROM task_events
-                                       WHERE workspace_id=? AND task_id=? AND kind='executor_run_failed' AND occurred_at>=?""",
-                                    (self.ws, job["task_id"], cutoff),
+                                    """SELECT occurred_at, after_json FROM task_events
+                                       WHERE workspace_id=? AND kind='executor_run_failed' AND occurred_at>=?
+                                       ORDER BY occurred_at DESC""",
+                                    (self.ws, cutoff),
                                 ).fetchall()
                                 failed_execs: set[str] = {self.actor.principal_id}
+                                latest_unavail_ts: dict[str, str] = {}
                                 for fr in prev_fail_rows:
                                     try:
                                         fa = json.loads(fr["after_json"] or "{}")
                                     except ValueError:
                                         fa = {}
-                                    if fa.get("executor_id"):
+                                    eid = str(fa.get("executor_id") or "").strip()
+                                    if eid and eid not in latest_unavail_ts:
                                         fe_unavail, _ = self._is_executor_unavailable_error(
                                             str(fa.get("error_summary") or ""),
                                             fa.get("stop_reason"),
                                             fa.get("exit_code"),
                                         )
                                         if fe_unavail:
-                                            failed_execs.add(str(fa["executor_id"]))
+                                            latest_unavail_ts[eid] = str(fr["occurred_at"] or "")
+                                for eid, fail_ts in latest_unavail_ts.items():
+                                    if eid in failed_execs:
+                                        continue
+                                    recovered = self.c.execute(
+                                        """SELECT 1 FROM task_events
+                                           WHERE workspace_id=? AND actor_id=?
+                                             AND kind IN ('deliverable_submitted','checkpoint_saved')
+                                             AND occurred_at>?
+                                           LIMIT 1""",
+                                        (self.ws, eid, fail_ts),
+                                    ).fetchone()
+                                    if recovered is None:
+                                        failed_execs.add(eid)
                                 fb_target = self._pick_fallback_coding_executor(
                                     exclude_principals=failed_execs,
                                     prefer_same_host_as=self.actor.principal_id,
@@ -2398,6 +2414,13 @@ class _Batch:
         )):
             return True, "服务限流或容量耗尽"
         if any(k in blob for k in (
+            "is not supported when using", "not supported with a chatgpt account",
+            "model not supported", "unsupported model", "unsupported_model",
+            "model_not_found", "does not exist or you do not have access",
+            "unsupported by this account",
+        )):
+            return True, "当前账号不支持所配模型"
+        if any(k in blob for k in (
             "command not found", "not recognized as an internal or external command",
             "executable not found", "winerror 2", "enoent",
         )):
@@ -2442,7 +2465,7 @@ class _Batch:
             return None
 
         src_host = ((hbs.get(prefer_same_host_as or "") or {}).get("host_name") or "").strip().lower()
-        online_cands: list[tuple[int, int, str]] = []
+        online_cands: list[tuple[int, int, int, str]] = []
         offline_cands: list[str] = []
         for pid in candidates:
             hb = hbs.get(pid) or {}
@@ -2451,13 +2474,14 @@ class _Batch:
                 continue
             if hb.get("online"):
                 same_host = 0 if (src_host and (hb.get("host_name") or "").strip().lower() == src_host) else 1
+                not_agy = 0 if (pid == "agy" or pid.endswith("-agy")) else 1
                 is_idle = 0 if (hb.get("runner_status") == "idle") else 1
-                online_cands.append((same_host, is_idle, pid))
+                online_cands.append((same_host, not_agy, is_idle, pid))
             else:
                 offline_cands.append(pid)
         if online_cands:
             online_cands.sort()
-            return online_cands[0][2]
+            return online_cands[0][3]
         # For unavailable-executor fallback, prefer only online executors unless caller only passed exclude_principal
         if exclude_principals is None and offline_cands:
             return offline_cands[0]
@@ -4123,8 +4147,10 @@ class _Batch:
             target = ensure_pool_principal(self.c, self.ws, str(raw_target), self.now)
         else:
             target = self.member(raw_target, "to_executor_id")
-        if not self._is_agent(target) or target == self.actor.principal_id:
-            raise InvalidOperation("delegate target must be another active Agent")
+        if not self._is_agent(target):
+            raise InvalidOperation("delegate target must be an active Agent")
+        if target == self.actor.principal_id and op.get("parent_assignment_id"):
+            raise InvalidOperation("cannot delegate a blocking child subtask to yourself (would deadlock)")
         parent_task_id = None
         project_id = op.get("project_id")
         if op.get("parent_assignment_id"):
