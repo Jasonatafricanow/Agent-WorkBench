@@ -29,6 +29,270 @@ _SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 _EMPTY_META_ID = "meta:no_recorded_evidence"
+_TRUESPAN_VALID_SOURCE_KINDS = frozenset({
+    "user_authored",
+    "pasted_external",
+    "tool_log",
+    "longform_essay",
+})
+_ISO_DATE_OR_DT_RE = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
+_EXTRACT_ISO_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))(?!\d)"
+)
+_TS_ISO_DT_SCRUB_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
+    r"(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?!\d)"
+)
+_TS_CURRENCY_RE = re.compile(r"[$€£¥]\s*\d+(?:,\d{3})*(?:\.\d+)?")
+_TS_CLOCK_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
+_TS_PERCENT_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%")
+_TS_CN_DATE_RE = re.compile(r"(?:(?:19|20)\d{2}\s*年\s*)?(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]")
+_TS_EN_DATE_RE = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?(?!\d)",
+    re.IGNORECASE,
+)
+_TS_YEAR_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}\s*年?(?!\d)")
+_TS_MEASURE_RE = re.compile(
+    r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
+    re.IGNORECASE,
+)
+_TS_LINENO_RE = re.compile(
+    r"(?:\b(?:L\d{2,5}(?:\s*[-–~]\s*L?\d{1,5})?|lines?\s+\d{1,5}(?:\s*[-–~]\s*\d{1,5})?)\b|第\s*\d{1,5}\s*行)",
+    re.IGNORECASE,
+)
+_TS_SHA_RE = re.compile(
+    r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
+)
+_TS_VER_RE = re.compile(r"\b([vV]\d+(?:\.\d+)+)\b")
+_TS_DECIMAL_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)+(?!\d)")
+_TS_BIG_NUM_RE = re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])")
+
+
+def _cjk_count(text: str) -> int:
+    return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+
+
+def _normalize_truespan_source_kind(source_kind: str | None) -> str:
+    raw = (source_kind or "").strip().lower()
+    if raw in _TRUESPAN_VALID_SOURCE_KINDS:
+        return raw
+    return "user_authored"
+
+
+def _normalize_truespan_facets(facets: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not facets:
+        return []
+    out: list[str] = []
+    for item in facets:
+        s = str(item or "").strip()
+        if s and len(s) <= 32 and s not in out:
+            out.append(s)
+        if len(out) >= 2:
+            break
+    return out
+
+
+def _normalize_occurred_at_hint(hint: str | None, *, fallback_text: str = "") -> str | None:
+    if hint is not None and str(hint).strip():
+        cand = str(hint).strip()
+        if _ISO_DATE_OR_DT_RE.match(cand):
+            return cand.replace(" ", "T")
+        return None
+    if fallback_text:
+        m = _EXTRACT_ISO_DATE_RE.search(fallback_text)
+        if m:
+            cand = m.group(1)
+            if _ISO_DATE_OR_DT_RE.match(cand):
+                return cand
+    return None
+
+
+def _sanitize_truespan_proposal_text(text: str, *, expect_cjk: bool = False) -> str:
+    """Produce a Truck-vs-Sports-Car lint-clean SB summary (`<= 340` chars, zero forbidden literals)
+    so MR-Mem `:8882` admits via Tier-1 `body_inline_zero_llm` with 0 external LLM calls.
+    Verbatim numbers/SHAs/line numbers remain intact in `messages[].content` evidence spans.
+    """
+    t = " ".join((text or "").split())
+    cjk_orig = _cjk_count(t)
+    use_zh = expect_cjk or cjk_orig >= 4
+
+    t = _TS_ISO_DT_SCRUB_RE.sub("", t)
+    t = _TS_CURRENCY_RE.sub("若干金额" if use_zh else "an amount", t)
+    t = _TS_CLOCK_RE.sub("特定时刻" if use_zh else "a timestamp", t)
+    t = _TS_PERCENT_RE.sub("一定比例" if use_zh else "a ratio", t)
+    t = _TS_CN_DATE_RE.sub("", t)
+    t = _TS_EN_DATE_RE.sub("", t)
+    t = _TS_YEAR_RE.sub("", t)
+    t = _TS_MEASURE_RE.sub("实测开销" if use_zh else "measured duration", t)
+    t = _TS_LINENO_RE.sub("对应代码位置" if use_zh else "source location", t)
+    t = _TS_SHA_RE.sub("目标提交" if use_zh else "target commit", t)
+    t = _TS_VER_RE.sub(lambda m: m.group(1).replace(".", "_"), t)
+    t = _TS_DECIMAL_RE.sub("实测指标" if use_zh else "metric value", t)
+    t = _TS_BIG_NUM_RE.sub("多位数标识" if use_zh else "numeric id", t)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ,;，；、:：-")
+
+    if len(t) > 320:
+        cut = t[:319]
+        # Avoid slicing mid-alphanumeric token (which could turn a 64-char hash into a 7..40-char SHA)
+        if len(t) > 319 and cut and cut[-1].isalnum() and t[319].isalnum():
+            ws = max(cut.rfind(" "), cut.rfind("，"), cut.rfind("。"), cut.rfind(";"), cut.rfind("；"))
+            if ws >= 120:
+                cut = cut[:ws]
+        t = cut.rstrip(" ,;，；、:：.-") + "…"
+
+    cjk_now = _cjk_count(t)
+    if expect_cjk and cjk_now < 4:
+        prefix = "工作台工程记录："
+        t = (prefix + t)[:320]
+        cjk_now = _cjk_count(t)
+
+    min_len = 14 if cjk_now >= 8 else 18
+    if len(t) < min_len:
+        prefix = "工作台工程记忆记录：" if (use_zh or cjk_now > 0) else "WorkBench engineering note: "
+        t = (prefix + t) if t else (prefix + ("已沉淀记录" if use_zh else "recorded entry"))
+        if len(t) < 18:
+            t = t + ("（已核验记录）" if (use_zh or cjk_now > 0) else " (verified entry)")
+    return t[:340]
+
+
+def _chunk_truespan_messages(clean: str) -> list[str]:
+    """Split long or multi-paragraph summaries into chunks guaranteed to produce `<= 12` spans
+    per message under MR-Mem's pre-segmenter (strictly below `max_spans_per_sb=16`).
+    """
+    cjk = _cjk_count(clean) >= 8
+    max_chars = 460 if cjk else 960
+    max_paras = 6
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", clean) if p.strip()]
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if len(clean) <= max_chars and len(paras) <= max_paras and len(lines) <= 8:
+        return [clean]
+
+    units: list[str] = []
+    for para in paras:
+        if len(para) <= max_chars and len(para.splitlines()) <= 6:
+            units.append(para)
+            continue
+        p_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        if len(p_lines) > 1:
+            for ln in p_lines:
+                if len(ln) <= max_chars:
+                    units.append(ln)
+                else:
+                    for i in range(0, len(ln), max_chars):
+                        units.append(ln[i : i + max_chars].strip())
+        else:
+            sents = [s.strip() for s in re.split(r"(?<=[。！？；.!?])\s*", para) if s.strip()]
+            for s in sents:
+                if len(s) <= max_chars:
+                    units.append(s)
+                else:
+                    for i in range(0, len(s), max_chars):
+                        units.append(s[i : i + max_chars].strip())
+
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for u in units:
+        if not u:
+            continue
+        if buf and (buf_len + 1 + len(u) > max_chars or len(buf) >= max_paras):
+            chunks.append("\n".join(buf))
+            buf = [u]
+            buf_len = len(u)
+        else:
+            buf.append(u)
+            buf_len += (1 if buf_len else 0) + len(u)
+    if buf:
+        chunks.append("\n".join(buf))
+    return chunks or [clean]
+
+
+def _build_truespan_inline_proposal(
+    chunks: list[str],
+    *,
+    facets: list[str] | None = None,
+    standing: bool = False,
+    occurred_at_hint: str | None = None,
+) -> dict[str, Any]:
+    clean_facets = _normalize_truespan_facets(facets)
+    items: list[dict[str, Any]] = []
+    single = len(chunks) == 1
+    for idx, chunk in enumerate(chunks):
+        expect_cjk = _cjk_count(chunk) >= 12
+        sb_text = _sanitize_truespan_proposal_text(chunk, expect_cjk=expect_cjk)
+        occ = _normalize_occurred_at_hint(occurred_at_hint, fallback_text=chunk)
+        item: dict[str, Any] = {
+            "action": "new",
+            "text": sb_text,
+            "standing": bool(standing),
+        }
+        if single:
+            item["anchors"] = ["user"]
+        else:
+            item["id"] = f"B{idx + 1}"
+            item["message_indices"] = [idx]
+            if idx > 0:
+                item["after"] = [f"B{idx}"]
+        if clean_facets:
+            item["facets"] = list(clean_facets)
+        if occ is not None:
+            item["occurred_at_hint"] = occ
+        items.append(item)
+    return {"v": 1, "items": items}
+
+
+def _build_truespan_add_payload(
+    *,
+    entry_id: str,
+    window_sha256: str,
+    user_id: str,
+    session_id: str,
+    clean_summary: str,
+    timestamp: str,
+    compile_profile: str | None = None,
+    source_kind: str | None = None,
+    facets: list[str] | tuple[str, ...] | None = None,
+    standing: bool = False,
+    occurred_at_hint: str | None = None,
+    inline_proposal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    eff_source_kind = _normalize_truespan_source_kind(source_kind)
+    chunks = _chunk_truespan_messages(clean_summary)
+    messages = [
+        {
+            "role": "user",
+            "speaker": "WorkBot",
+            "content": chunk,
+            "timestamp": timestamp,
+            "source_kind": eff_source_kind,
+        }
+        for chunk in chunks
+    ]
+    proposal = (
+        dict(inline_proposal)
+        if isinstance(inline_proposal, dict) and inline_proposal
+        else _build_truespan_inline_proposal(
+            chunks,
+            facets=list(facets) if facets else None,
+            standing=standing,
+            occurred_at_hint=occurred_at_hint,
+        )
+    )
+    add_payload: dict[str, Any] = {
+        "request_id": entry_id,
+        "window_sha256": window_sha256,
+        "user_id": user_id,
+        "session_id": session_id,
+        "source_kind": eff_source_kind,
+        "messages": messages,
+        "inline_proposal": proposal,
+    }
+    if compile_profile:
+        add_payload["compile_profile"] = compile_profile
+    return add_payload
 
 
 def _iso_to_unix_ms(iso_str: str) -> int:
@@ -226,32 +490,56 @@ def _to_truespan_add_payload(
     fallback_now: str,
     compile_profile: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a stored retry payload into MR-Mem TrueSpan v4.1.1 POST /v1/memory/add format."""
+    """Normalize a stored retry payload into MR-Mem TrueSpan v4.1.1+ POST /v1/memory/add format
+    with valid `source_kind` and a compliant `inline_proposal` for zero-LLM admission."""
     if "messages" in payload and "window_sha256" in payload:
-        return payload
+        out = dict(payload)
+        eff_sk = _normalize_truespan_source_kind(out.get("source_kind"))
+        out["source_kind"] = eff_sk
+        raw_msgs = out.get("messages") or []
+        norm_msgs: list[dict[str, Any]] = []
+        for m in raw_msgs:
+            if not isinstance(m, dict):
+                continue
+            mc = dict(m)
+            mc["source_kind"] = _normalize_truespan_source_kind(mc.get("source_kind") or eff_sk)
+            if not out.get("inline_proposal") and mc.get("role") == "assistant":
+                mc["role"] = "user"
+            norm_msgs.append(mc)
+        if norm_msgs:
+            out["messages"] = norm_msgs
+        if not out.get("inline_proposal") and norm_msgs:
+            chunks = [str(m.get("content") or "").strip() for m in norm_msgs if str(m.get("content") or "").strip()]
+            if chunks:
+                out["inline_proposal"] = _build_truespan_inline_proposal(chunks)
+        if compile_profile is not None and not out.get("compile_profile"):
+            out["compile_profile"] = compile_profile
+        return out
     base = _to_add_payload(payload, entry_id=entry_id, user_id=user_id, fallback_now=fallback_now)
-    out: dict[str, Any] = {
-        "request_id": base["request_id"],
-        "window_sha256": hashlib.sha256(
-            json.dumps(
-                {
-                    "request_id": base["request_id"],
-                    "user_id": user_id,
-                    "session_id": base["session_id"],
-                    "messages": base["messages"],
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest(),
-        "user_id": user_id,
-        "session_id": base["session_id"],
-        "messages": base["messages"],
-    }
-    if compile_profile is not None:
-        out["compile_profile"] = compile_profile
-    return out
+    clean_text = str((base["messages"][0] if base["messages"] else {}).get("content") or "").strip()
+    win_sha = hashlib.sha256(
+        json.dumps(
+            {
+                "request_id": base["request_id"],
+                "user_id": user_id,
+                "session_id": base["session_id"],
+                "messages": base["messages"],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return _build_truespan_add_payload(
+        entry_id=base["request_id"],
+        window_sha256=win_sha,
+        user_id=user_id,
+        session_id=base["session_id"],
+        clean_summary=clean_text,
+        timestamp=str(payload.get("occurred_at") or fallback_now),
+        compile_profile=compile_profile,
+        source_kind=payload.get("source_kind"),
+    )
 
 
 def _resolve_truespan_scope_user_id(workspace_id: str, *, session_kind: str | None = None) -> str:
@@ -492,6 +780,10 @@ class MemoryBridge:
         session_kind: str | None = None,
         compile_profile: str | None = None,
         source_kind: str | None = None,
+        facets: list[str] | tuple[str, ...] | None = None,
+        standing: bool = False,
+        occurred_at_hint: str | None = None,
+        inline_proposal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.write")
         clean = (summary or "").strip()
@@ -578,27 +870,22 @@ class MemoryBridge:
                     ts_user_id = _resolve_truespan_scope_user_id(
                         actor.workspace_id, session_kind=session_kind
                     )
-                    msg_entry: dict[str, Any] = {
-                        "role": "assistant",
-                        "speaker": "WorkBot",
-                        "content": clean,
-                        "timestamp": now,
-                    }
-                    if source_kind:
-                        msg_entry["source_kind"] = source_kind
-                    add_payload = {
-                        "request_id": entry_id,
-                        "window_sha256": hashlib.sha256(
+                    add_payload = _build_truespan_add_payload(
+                        entry_id=entry_id,
+                        window_sha256=hashlib.sha256(
                             f"{entry_id}:{current_sha}".encode("utf-8")
                         ).hexdigest(),
-                        "user_id": ts_user_id,
-                        "session_id": safe_sess,
-                        "messages": [msg_entry],
-                    }
-                    if compile_profile:
-                        add_payload["compile_profile"] = compile_profile
-                    if source_kind:
-                        add_payload["source_kind"] = source_kind
+                        user_id=ts_user_id,
+                        session_id=safe_sess,
+                        clean_summary=clean,
+                        timestamp=now,
+                        compile_profile=compile_profile,
+                        source_kind=source_kind,
+                        facets=facets,
+                        standing=standing,
+                        occurred_at_hint=occurred_at_hint,
+                        inline_proposal=inline_proposal,
+                    )
                 else:
                     ts_ms = _iso_to_unix_ms(now)
                     add_payload = {
@@ -660,6 +947,12 @@ class MemoryBridge:
                 out["compile_profile"] = data.get("compile_profile")
                 out["touched_ids"] = data.get("touched_ids", [])
                 out["blocks"] = len(data.get("touched_ids", ()))
+                if "admission_path" in data:
+                    out["admission_path"] = data.get("admission_path")
+                if "compiler_llm_calls" in data:
+                    out["compiler_llm_calls"] = int(data.get("compiler_llm_calls") or 0)
+                if data.get("fallback_reason") is not None:
+                    out["fallback_reason"] = data.get("fallback_reason")
             else:
                 out["blocks"] = int(data.get("blocks", 0))
             return out

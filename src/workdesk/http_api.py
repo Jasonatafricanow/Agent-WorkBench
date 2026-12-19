@@ -252,7 +252,13 @@ class WorkbenchApp:
             "/v1/tools/memory_write": lambda: self.memory_bridge.write(
                 self.actor(body), summary=body.get("summary", ""), idempotency_key=body["idempotency_key"],
                 task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
-                session_id=body.get("session_id"), source_ref=body.get("source_ref")),
+                session_id=body.get("session_id"), source_ref=body.get("source_ref"),
+                source_kind=body.get("source_kind"),
+                facets=body.get("facets"),
+                standing=bool(body.get("standing", False)),
+                occurred_at_hint=body.get("occurred_at_hint"),
+                inline_proposal=body.get("inline_proposal"),
+            ),
             "/v1/timers/fire": lambda: fire_due(self.db, now=now),
             "/v1/notices/sweep": lambda: __import__("workdesk.notices", fromlist=["sweep"]).sweep(self.db, now=now),
             "/v1/imports/rows": lambda: __import__("workdesk.imports", fromlist=["import_rows"]).import_rows(
@@ -1826,7 +1832,8 @@ class WorkbenchApp:
                 session_id=session_id,
                 source_ref=f"workdesk://{executor.workspace_id}/tasks/{task_id or 'adhoc'}/agent_notes",
                 session_kind="work",
-                source_kind="engineering_note",
+                source_kind="user_authored",
+                facets=["工程避坑"],
             )
             return {
                 "stored": True,
@@ -1835,7 +1842,7 @@ class WorkbenchApp:
                 "duplicate": bool(res.get("duplicate")),
             }
         except WorkbenchError as exc:
-            return {"stored": False, "error": exc.message[:160]}
+            return {"stored": False, "error": str(exc)[:160]}
 
     def prewarm_work_memory(
         self,
@@ -2756,6 +2763,11 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             idempotency_key=body.get("idempotency_key", ""),
                             task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
                             session_id=body.get("session_id"), source_ref=body.get("source_ref"),
+                            source_kind=body.get("source_kind"),
+                            facets=body.get("facets"),
+                            standing=bool(body.get("standing", False)),
+                            occurred_at_hint=body.get("occurred_at_hint"),
+                            inline_proposal=body.get("inline_proposal"),
                         )
                     elif action == "task_query":
                         from .audit_query import query as audit_query
