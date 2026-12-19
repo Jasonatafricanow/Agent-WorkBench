@@ -783,20 +783,35 @@ def server(agent):
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",
-                          source_ref: str = "", session_id: str = "", note_id: str = "") -> dict:
-        """At wrap-up, write a concise factual handoff note into workspace semantic memory (MR-Mem aml-compiled-v1).
+                          source_ref: str = "", session_id: str = "", note_id: str = "",
+                          facets: list[str] | None = None, standing: bool = False,
+                          occurred_at_hint: str = "", source_kind: str = "",
+                          inline_proposal: dict | None = None) -> dict:
+        """At wrap-up, write a concise factual handoff note into workspace semantic memory
+        (MR-Mem TrueSpan zero-LLM `inline_proposal` fast path).
         Record only verified facts/decisions and their source, never secrets or speculation."""
         config = settings()
         sess = native_session(session_id)
         key = note_id.strip() or digest("mem-write", agent, task_id, assignment_id, summary)[:32]
-        return http_call(config, agent, "memory_write", {
+        payload = {
             "idempotency_key": "mem-" + key,
             "summary": summary,
             "task_id": task_id or None,
             "assignment_id": assignment_id or None,
             "session_id": sess or None,
             "source_ref": source_ref or None,
-        })
+        }
+        if facets:
+            payload["facets"] = [str(f).strip() for f in facets if str(f).strip()][:2]
+        if standing:
+            payload["standing"] = True
+        if occurred_at_hint.strip():
+            payload["occurred_at_hint"] = occurred_at_hint.strip()
+        if source_kind.strip():
+            payload["source_kind"] = source_kind.strip()
+        if isinstance(inline_proposal, dict) and inline_proposal:
+            payload["inline_proposal"] = inline_proposal
+        return http_call(config, agent, "memory_write", payload)
 
     return mcp
 

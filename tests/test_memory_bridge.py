@@ -526,6 +526,168 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertEqual(sr["total_matched_spans"], 5)
         self.assertLess(len(json.dumps(sr_compact, ensure_ascii=False)), len(json.dumps(sr, ensure_ascii=False)))
 
+    def test_truespan_inline_proposal_zero_llm_source_kind_normalization_and_retry_upgrade(self):
+        """TrueSpan v4.1 write wraps summary into compliant inline_proposal, normalizes engineering_note, and upgrades old retries."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge, _to_truespan_add_payload
+
+        seen = []
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8882",
+            mrmem_token="tok",
+            api_mode="truespan_v41",
+            clock=lambda: "2026-12-19T03:00:00Z",
+        )
+
+        def fake_post(path, payload, **kwargs):
+            seen.append((path, payload))
+            if path == "/v1/memory/add":
+                return 200, {
+                    "status": "committed",
+                    "window_sha256": payload["window_sha256"],
+                    "compile_profile": "work",
+                    "touched_ids": ["N99"],
+                    "admission_path": "body_inline_zero_llm",
+                    "compiler_llm_calls": 0,
+                }
+            return 404, {"error": "not_found"}
+
+        bridge._post = fake_post
+        actor = ActorContext("work", "agy", "editor", "test")
+
+        # 1. Legacy invalid source_kind="engineering_note" is normalized to "user_authored"
+        # and summary containing dates/line numbers/SHAs/currency/percentages is sanitized in inline_proposal.text
+        # while verbatim content is preserved in messages[0].content.
+        raw_summary = "2026-12-19 修复 memory_bridge.py L589-601，实现 100% 零 LLM，提交 c286e49，耗时 250ms，费用 $118.82，版本 v4.1.1。"
+        res = bridge.write(
+            actor,
+            summary=raw_summary,
+            idempotency_key="inline-k1",
+            session_id="sess-inline",
+            source_kind="engineering_note",
+            facets=["工程加固"],
+            standing=True,
+        )
+        self.assertFalse(res["queued"])
+        self.assertEqual(res["admission_path"], "body_inline_zero_llm")
+        self.assertEqual(res["compiler_llm_calls"], 0)
+
+        sent_path, sent_body = seen[0]
+        self.assertEqual(sent_path, "/v1/memory/add")
+        self.assertEqual(sent_body["source_kind"], "user_authored")
+        self.assertEqual(sent_body["messages"][0]["role"], "user")
+        self.assertEqual(sent_body["messages"][0]["source_kind"], "user_authored")
+        self.assertEqual(sent_body["messages"][0]["content"], raw_summary)
+
+        prop = sent_body["inline_proposal"]
+        self.assertEqual(prop["v"], 1)
+        self.assertEqual(len(prop["items"]), 1)
+        item = prop["items"][0]
+        self.assertEqual(item["action"], "new")
+        self.assertEqual(item["anchors"], ["user"])
+        self.assertEqual(item["facets"], ["工程加固"])
+        self.assertTrue(item["standing"])
+        self.assertEqual(item["occurred_at_hint"], "2026-12-19")
+        self.assertNotIn("L589", item["text"])
+        self.assertNotIn("100%", item["text"])
+        self.assertNotIn("c286e49", item["text"])
+        self.assertNotIn("$118.82", item["text"])
+        self.assertIn("v4_1_1", item["text"])
+
+        # 2. Long multi-paragraph summary chunks into linked B1..Bn items
+        long_summary = "\n\n".join(
+            f"条目 {i}：排查脚本并补齐预算锁保护与隔离配置说明。" for i in range(1, 15)
+        )
+        bridge.write(actor, summary=long_summary, idempotency_key="inline-long")
+        long_body = seen[1][1]
+        self.assertGreater(len(long_body["messages"]), 1)
+        self.assertEqual(len(long_body["inline_proposal"]["items"]), len(long_body["messages"]))
+        self.assertEqual(long_body["inline_proposal"]["items"][0]["id"], "B1")
+        self.assertEqual(long_body["inline_proposal"]["items"][1]["after"], ["B1"])
+
+        # 3. Pre-fix retry row without inline_proposal and with source_kind='engineering_note' auto-upgrades
+        legacy_row_payload = {
+            "request_id": "wb:work:agy:old",
+            "window_sha256": "old-sha",
+            "user_id": "work:work",
+            "session_id": "s-old",
+            "source_kind": "engineering_note",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "speaker": "WorkBot",
+                    "content": "旧队列里的工程笔记 2026-12-18 100% 复现",
+                    "timestamp": "2026-12-18T00:00:00Z",
+                    "source_kind": "engineering_note",
+                }
+            ],
+        }
+        upgraded = _to_truespan_add_payload(
+            legacy_row_payload,
+            entry_id="wb:work:agy:old",
+            user_id="work:work",
+            fallback_now="2026-12-18T00:00:00Z",
+        )
+        self.assertEqual(upgraded["source_kind"], "user_authored")
+        self.assertEqual(upgraded["messages"][0]["role"], "user")
+        self.assertEqual(upgraded["messages"][0]["source_kind"], "user_authored")
+        self.assertIn("inline_proposal", upgraded)
+        self.assertEqual(upgraded["inline_proposal"]["items"][0]["anchors"], ["user"])
+
+    def test_http_agent_notes_invalid_operation_error_does_not_raise_attribute_error(self):
+        """Regression: _store_agent_notes catches InvalidOperation cleanly via str(exc) without exc.message AttributeError."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        seen_payloads = []
+        ts_bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8882",
+            mrmem_token="tok",
+            api_mode="truespan_v41",
+            clock=lambda: self.now,
+        )
+        fail_400 = {"flag": False}
+
+        def fake_post(path, payload, **kwargs):
+            seen_payloads.append(payload)
+            if fail_400["flag"]:
+                return 400, {"error": "simulated_400_rejection"}
+            return 200, {
+                "status": "committed",
+                "window_sha256": payload["window_sha256"],
+                "touched_ids": ["N1"],
+                "admission_path": "body_inline_zero_llm",
+                "compiler_llm_calls": 0,
+            }
+
+        ts_bridge._post = fake_post
+        self.app.memory_bridge = ts_bridge
+        actor = ActorContext("work", "agy", "editor", "test")
+
+        # Valid write uses source_kind="user_authored" (never "engineering_note") and includes inline_proposal
+        ok_res = self.app.route_agent_notes_to_memory(
+            actor,
+            agent_notes="验证 agent_notes 自动走合法 source_kind 与零 LLM 内联提案。",
+            action="interactive_close",
+            idempotency_key="note-ok-1",
+        )
+        self.assertTrue(ok_res["stored"])
+        self.assertEqual(seen_payloads[-1]["source_kind"], "user_authored")
+        self.assertIn("inline_proposal", seen_payloads[-1])
+
+        # Simulated 400 rejection raises InvalidOperation -> must return stored=False with error string (no AttributeError)
+        fail_400["flag"] = True
+        err_res = self.app.route_agent_notes_to_memory(
+            actor,
+            agent_notes="模拟 400 拒绝分支测试异常字段读取。",
+            action="interactive_close",
+            idempotency_key="note-err-1",
+        )
+        self.assertFalse(err_res["stored"])
+        self.assertIn("simulated_400_rejection", err_res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
