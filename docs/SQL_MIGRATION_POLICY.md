@@ -2,7 +2,7 @@
 
 `db/schema.sql` is the initial bootstrap schema (`v1`), upgraded automatically by
 numbered, immutable SQL migrations tracked in `schema_migrations` (currently
-**Schema v30**, `0002`–`0030`, executed by `workdesk --db <path> migrate` or on
+**Schema v31**, `0002`–`0031`, executed by `workdesk --db <path> migrate` or on
 server startup). `CREATE TABLE IF NOT EXISTS` does not upgrade a deployed table.
 
 **Dual-sync invariant:** Runtime wheel installs load migrations from

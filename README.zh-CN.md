@@ -91,9 +91,9 @@ WorkBench 的 SQL 是任务、截止日、依赖、提醒、承诺、交付物�
 
 ## 当前状态
 
-**v0.3.0+** 已完成打包与端到端验证（**Schema v30**，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
+**v0.3.0+** 已完成打包与端到端验证（**Schema v31**，覆盖 Python 核心、本地唤醒执行器与 Node Host 套件，并在 CI 中通过 Clean Wheel 冷启动门禁）：
 
-- **SQLite WAL 工作台与 HTTP API（Schema v30）**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
+- **SQLite WAL 工作台与 HTTP API（Schema v31）**：任务状态机、渐进式责任委托、定时器与周期任务、派发与结果对账、绑定到单次工具调用的审批、身份与入站、执行器遥测/远程控制（`wrap_up` / `kill`）与周期轮检，以及五视图看板（工作台、日历、时间线、项目池、生活）。
 - **Mobile Hub 与 50 MB 文件直传**：`/api/mobile/hub` 结构化四句老板简报（`boss_why`/`boss_what`/`boss_blocker`/`boss_verify`）、批量体检、批量签收、合并/作废与 `/api/mobile/architecture`；基于磁盘落盘的 50 MB 原始二进制流式投递（`send_file_to_owner` 发 Telegram，`send_file_to_agent` / `list_inbox_files` / `download_inbox_file` 跨设备 SHA-256 校验互传）。
 - **防碎片化交单与 MR-Mem 人机分工**：`find_active_tasks`、`promote_session_task(attach_task_id=...)`、`merge_my_tasks`（同槽位交付物版本号递增合并）、仅限交互态的 `record_interactive_completion`（现场确认直记时间线，老板可一键撤销重开），以及人机记忆分流（`agent_notes` 经零 LLM `inline_proposal` 自动写入 MR-Mem `work:*` 并落盘 `task_memory_links`，支持同任务 `after` 自动串联、同 `artifact_slot` 叠版 `updates`、合单 `after` 桥接、离线 `replay_pending` 映射回填，及认领/接续/升单时自动预热 `memory_hints`）。
 - **自动审核、Telegram 默认折叠与逻辑管线查询**：风险分级审核（`light`/`deep`）、证据门禁、仅阻断项打回返工、`p0_pinned` / `batch_bucket` 双桶验收、Telegram 通知默认折叠（`wb:u:<delivery_id>` 按需展开，重启不失效）、两层角色隔离的 `pipeline_trace`/`pipeline_explain`/`pipeline_export_timeline`（`engineering` vs `full`；支持递归 `merged_from*` SQL 骨架 + MR-Mem `work:*` 血肉双流合流导出 JSON 与 Markdown 复盘稿），以及秘书/差事专员全域 AI 体检（`personal_triage_read`）。

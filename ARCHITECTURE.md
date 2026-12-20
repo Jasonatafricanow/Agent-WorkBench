@@ -5,7 +5,7 @@ other, the contracts the Agent Host relies on, and the mistakes already made onc
 split this way is in [docs/PROJECT_BLUEPRINT.md](docs/PROJECT_BLUEPRINT.md) (Chinese); cross-repo
 ownership is in [docs/CROSS_REPO_INTERFACE_MATRIX.md](docs/CROSS_REPO_INTERFACE_MATRIX.md).
 
-Checked against `main` on 2026-12-20 (`v0.3.0+`, Schema v30). The module table in the older
+Checked against `main` on 2026-12-20 (`v0.3.0+`, Schema v31). The module table in the older
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) uses planning names (identity, domain, agent-tools, …);
 the table below uses the real module files.
 
@@ -29,7 +29,7 @@ flowchart TB
 
 | Module | Owns |
 |---|---|
-| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations (dual-synced [`src/workdesk/_resources/db/`](src/workdesk/_resources/db) & [`db/`](db), currently **Schema v30**) |
+| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations (dual-synced [`src/workdesk/_resources/db/`](src/workdesk/_resources/db) & [`db/`](db), currently **Schema v31**) |
 | [`task_service.py`](src/workdesk/task_service.py) | The one write path for tasks: a batch of operations in one transaction, with idempotency key, `expected_version`, evidence rules, attach/merge, interactive timeline close, and requester isolation |
 | [`delegation.py`](src/workdesk/delegation.py), [`promotion.py`](src/workdesk/promotion.py), [`profiles.py`](src/workdesk/profiles.py) | Progressive delegation levels and their ceilings ([ADR-0003](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)) |
 | [`dispatcher.py`](src/workdesk/dispatcher.py), [`runtime_bridge.py`](src/workdesk/runtime_bridge.py) | Wake-event inbox, one background lane per workspace, lease → settle / `unknown` |

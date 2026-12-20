@@ -1,4 +1,4 @@
--- 0030_task_memory_links.sql: Persist WorkBench task <-> MR-Mem TrueSpan SB (N<k>) provenance,
+-- 0031_task_memory_links.sql: Persist WorkBench task <-> MR-Mem TrueSpan SB (N<k>) provenance,
 -- offline retry task metadata, and cross-merge lineage for causal chaining and dual-stream timeline export.
 ALTER TABLE memory_write_retry ADD COLUMN task_id TEXT;
 ALTER TABLE memory_write_retry ADD COLUMN origin_task_id TEXT;
