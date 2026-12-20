@@ -42,7 +42,7 @@ Codex 从活动 rollout 的已完成文件操作和命令退出码提取进度�
 | `submit_deliverable` / `ask_human` / `request_approval` | 提交交付物（含四句老板简报）、发起人工答复或高危工具审批。 |
 | `send_file_to_owner` / `send_file_to_agent` / `list_inbox_files` / `download_inbox_file` | 最高 50 MB 磁盘流式投递至主人 Telegram，或跨设备 SHA-256 校验互传文件（不碰系统剪贴板）。 |
 | `work_memory_search` / `work_memory_write` / `task_query` | 检索/写入工作区语义记忆（`work:*`）及只读审计查询（需 `audit_read` 授权）。 |
-| `pipeline_trace` / `pipeline_explain` | 因果管线追踪与策略解释（普通开发 Agent 严格隔离在 `engineering` 域）。 |
+| `pipeline_trace` / `pipeline_explain` / `pipeline_export_timeline` | 因果管线追踪、策略解释与双流演进时间线导出（融合递归 `merged_from*` SQL 骨架与 MR-Mem `work:*` 认知弧及原文证据；普通开发 Agent 严格隔离在 `engineering` 域）。 |
 | `submit_review` / `submit_triage` / `full_triage_packet` / `submit_full_triage` | 只读审核员提交审单/批量体检；全域 AI 体检需 `personal_triage_read` 授权。 |
 
 没有绑定正式任务的会话写入该客户端的开发进度卡。工作台改派或收回任务后，旧派单的待发进度保留在本机，可按卡片历史核对。完成正式任务的交付回报须由客户端显式提交。
