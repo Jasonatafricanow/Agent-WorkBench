@@ -1088,7 +1088,16 @@ def pipeline_export_timeline(
             else:
                 mem_unavailable = True
                 mem_source_mode = "unavailable"
-        if not mem_blocks and allow_fuzzy_fallback:
+        # Fuzzy fallback uses untimestamped semantic search; never invoke it on bitemporal/windowed
+        # queries (as_of / start_ts / end_ts) where it would leak future or out-of-window blocks.
+        if (
+            not mem_blocks
+            and allow_fuzzy_fallback
+            and not as_of
+            and not start_ts
+            and not end_ts
+            and (not exact_sb_ids or mem_unavailable)
+        ):
             q_parts = [
                 str(subject.get("project_title") or "").strip(),
                 str(subject.get("title") or "").strip(),

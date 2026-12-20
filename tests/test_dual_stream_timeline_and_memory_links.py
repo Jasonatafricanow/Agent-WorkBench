@@ -621,6 +621,17 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         self.assertEqual(proj_exp["memory_flesh"]["source_mode"], "fuzzy_search_fallback")
         self.assertIn("历史遗留任务的语义回溯记忆", proj_exp["markdown"])
 
+        # 7. Historical as_of MUST suppress untimestamped fuzzy fallback so future blocks cannot leak
+        proj_past = pipeline_export_timeline(
+            self.db,
+            self.app.memory_bridge,
+            self.owner_actor,
+            {"project_id": "proj-wb", "as_of": "2020-01-01T00:00:00Z", "format": "json"},
+            now=self.clock_box["now"],
+        )
+        self.assertEqual(proj_past["memory_flesh"]["blocks"], [])
+        self.assertEqual(proj_past["memory_flesh"]["source_mode"], "empty")
+
 
 if __name__ == "__main__":
     unittest.main()
