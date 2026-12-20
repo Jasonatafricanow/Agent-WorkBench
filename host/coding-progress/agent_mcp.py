@@ -44,6 +44,7 @@ def server(agent):
             "call ask_human or request_approval — keep question to 1 short sentence and details to a concise decision-first list of options + recommendation "
             "(avoid dumping huge raw tables/logs into details; store verbose diagnostics in checkpoints or file artifacts). "
             "When you produce a concrete deliverable (PR, commit, build artifact, doc), call submit_deliverable so the owner/requester can accept or request rework. "
+            "For multi-stage / timeline tasks where the owner asks you to hand in this milestone AND keep the same task as READY (待办) with the next direction, pass keep_open=True and next_action='...' on submit_deliverable and keep_ready=True with next_step='...' on report_progress(final=True): the deliverable enters review & timeline while the task stays READY in the owner's todo list and accepting it will NOT close the task to DONE. "
             "Standing progress cards cannot submit deliverables or trigger Auto-Reviewer: if you worked interactively in a desktop/CLI session without a pre-created business task and the owner asks you to hand in, call promote_session_task(title, goal, child_task_ids=[...]) to promote this session into a standalone business task, bind local collector links, and immediately call submit_deliverable + report_progress(final=True) on the returned assignment_id. "
             "To collaborate with other agents/devices, call list_agents (shows online status, auto-wake readiness, and local git repos per machine), "
             "then handoff_task or delegate_task. Use work_memory_search for historical semantic context (current task truth is always my_assignments) "
@@ -363,6 +364,7 @@ def server(agent):
         def promote_session_task(
             title: str = "",
             goal: str = "",
+            next_action: str = "",
             attach_task_id: str = "",
             child_task_ids: list[str] | None = None,
             session_id: str = "",
@@ -401,6 +403,8 @@ def server(agent):
                 "reason": (reason or "").strip(),
                 "lease_seconds": int(lease_seconds),
             }
+            if (next_action or "").strip():
+                payload["next_action"] = next_action.strip()
             res = http_call(config, agent, "promote_session_task", payload)
             aid = res.get("assignment_id")
             if session and aid:
@@ -463,6 +467,7 @@ def server(agent):
     @mcp.tool()
     def report_progress(checkpoint_id: str, summary: str, next_step: str = "", blocker: str = "",
                         assignment_id: str = "", session_id: str = "", final: bool = False,
+                        keep_ready: bool = False,
                         done: str = "", difficulties: str = "", why: str = "",
                         agent_notes: str = "") -> dict:
         """Hand in a report on this stint of work, the way a team member reports to their lead — once when the task
@@ -472,7 +477,8 @@ def server(agent):
         - summary: concise numbered step-by-step recap of what each step did (e.g. "1) 排查... 2) 修复... 3) 验证...", target <= 300 chars).
         - why: one short sentence, in your own words, on why this work was done (not the request pasted back).
         - decisions: if the human owner made any key decision, tradeoff, scope cut, or hold condition, explicitly include "【主人决策】..." in summary/done so it persists in task state.
-        - difficulties: concrete problems hit (short). blocker: where it is stuck. next_step: one clear next action.
+        - difficulties: concrete problems hit (short). blocker: where it is stuck. next_step: one clear next action (also synced to tasks.next_action).
+        - keep_ready: set True with final=True for a milestone hand-in on a timeline task — marks open deliverables keep_open=1, keeps the task READY (待办) in the owner's todo list with updated next_action, and prevents sign-off from closing the task to DONE.
         Reuse checkpoint_id when retrying. Without assignment_id use the linked session or this client's progress card."""
         fields = (summary, next_step, blocker, done, difficulties, why)
         if not checkpoint_id.strip() or len(checkpoint_id) > 160 or not summary.strip() or max(map(len, fields)) > 2000:
@@ -499,14 +505,17 @@ def server(agent):
                 ("卡在：", blocker), ("下一步：", next_step)) if value.strip()]
             payload = "\n".join(details)
             db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT body,final,sent FROM outbox WHERE id=?", (uid,)).fetchone()
+            old = db.execute("SELECT body,final,sent,next_action,keep_ready FROM outbox WHERE id=?", (uid,)).fetchone()
+            clean_next = next_step.strip() or None
+            kr_int = 1 if keep_ready else 0
             if old:
-                if old["body"].split("\n", 1)[-1] != payload or bool(old["final"]) != final:
+                if (old["body"].split("\n", 1)[-1] != payload or bool(old["final"]) != final
+                        or (old["next_action"] or None) != clean_next or int(old["keep_ready"] or 0) != kr_int):
                     raise ValueError("checkpoint_id already used for different content")
                 return {"state": "delivered" if old["sent"] else "queued", "checkpoint_id": checkpoint_id}
             stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            db.execute("INSERT INTO outbox(id,agent,session,assignment,body,final) VALUES(?,?,?,?,?,?)",
-                       (uid, agent, session, dest, "来源时间 " + stamp + "\n" + payload, int(final)))
+            db.execute("INSERT INTO outbox(id,agent,session,assignment,body,final,next_action,keep_ready) VALUES(?,?,?,?,?,?,?,?)",
+                       (uid, agent, session, dest, "来源时间 " + stamp + "\n" + payload, int(final), clean_next, kr_int))
         out = {"state": "queued", "checkpoint_id": checkpoint_id}
         if (agent_notes or "").strip():
             try:
@@ -708,6 +717,7 @@ def server(agent):
                            boss_why: str = "", boss_what: str = "", boss_blocker: str = "", boss_verify: str = "",
                            boss_summary: str = "", verify_hint: str = "",
                            deliverable_id: str = "", artifact_slot: str = "", risk_tier: str = "",
+                           keep_open: bool = False, next_action: str = "",
                            agent_notes: str = "", submit_id: str = "", attachments: list | None = None,
                            kind: str = "", executor_model: str = "") -> dict:
         """Submit (or resubmit after rework) a concrete deliverable (PR URL, commit, package, doc) for review.
@@ -716,6 +726,9 @@ def server(agent):
         artifact_slot: optional stable slot key (e.g. 'backend', 'android-apk', 'doc') so follow-up revisions
         coalesce onto the same deliverable and supersede stale pending reviews.
         risk_tier: optional 'low' | 'standard' | 'high'.
+        keep_open: set True for a milestone/stage deliverable on a long-running timeline task so the task stays
+        READY (待办) instead of closing to DONE when signed off.
+        next_action: optional next step direction synced directly to tasks.next_action.
         agent_notes: optional Agent-facing engineering pitfalls/workarounds — auto-routed to MR-Mem `work:*`.
         boss_summary / verify_hint are kept as backward-compatible aliases for boss_what / boss_verify."""
         config = settings()
@@ -758,6 +771,10 @@ def server(agent):
             payload["artifact_slot"] = artifact_slot.strip()[:80]
         if risk_tier.strip():
             payload["risk_tier"] = risk_tier.strip().lower()
+        if keep_open:
+            payload["keep_open"] = True
+        if next_action.strip():
+            payload["next_action"] = next_action.strip()
         if agent_notes.strip():
             payload["agent_notes"] = agent_notes.strip()[:2000]
         packed = _pack_attachments(attachments)

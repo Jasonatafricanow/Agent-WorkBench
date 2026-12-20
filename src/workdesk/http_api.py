@@ -740,7 +740,7 @@ class WorkbenchApp:
             done_n = 0
             with closing(connect(self.db)) as conn:
                 rows = [dict(r) for r in conn.execute(
-                    f"""SELECT d.id, d.task_id, d.status, t.version, t.state
+                    f"""SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
                         FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                         WHERE d.workspace_id=? AND d.id IN ({','.join('?' * len(raw_ids))})""",
                     (ws, *raw_ids),
@@ -762,29 +762,31 @@ class WorkbenchApp:
                         }],
                     )
                 else:
+                    bulk_ops: list[dict[str, Any]] = [
+                        {
+                            "op": "update_deliverable",
+                            "deliverable_id": r["id"],
+                            "task_id": r["task_id"],
+                            "expected_version": r["version"],
+                            "status": "ACCEPTED",
+                            "reason": "主人批量验收通过",
+                            "evidence_type": "explicit_user",
+                            "source_ref": f"owner-web:bulk:{nonce}",
+                        },
+                    ]
+                    if int(r.get("keep_open") or 0) == 0:
+                        bulk_ops.append({
+                            "op": "transition",
+                            "task_id": r["task_id"],
+                            "to": "DONE",
+                            "reason": "主人批量签收并结案",
+                            "evidence_type": "explicit_user",
+                            "source_ref": f"owner-web:bulk:{nonce}",
+                        })
                     self.tasks.apply(
                         actor=self.owner_actor,
                         idempotency_key=f"owner:bulk-acc:{r['id']}:{nonce}:{idx}",
-                        operations=[
-                            {
-                                "op": "update_deliverable",
-                                "deliverable_id": r["id"],
-                                "task_id": r["task_id"],
-                                "expected_version": r["version"],
-                                "status": "ACCEPTED",
-                                "reason": "主人批量验收通过",
-                                "evidence_type": "explicit_user",
-                                "source_ref": f"owner-web:bulk:{nonce}",
-                            },
-                            {
-                                "op": "transition",
-                                "task_id": r["task_id"],
-                                "to": "DONE",
-                                "reason": "主人批量签收并结案",
-                                "evidence_type": "explicit_user",
-                                "source_ref": f"owner-web:bulk:{nonce}",
-                            },
-                        ],
+                        operations=bulk_ops,
                     )
                 done_n += 1
             if mode == "supersede":
@@ -1108,6 +1110,7 @@ class WorkbenchApp:
                 "artifact_ref": (d.get("artifact_ref") or "").strip(),
                 "artifact_url": _extract_url(d.get("artifact_ref") or ""),
                 "is_final": (d.get("step_kind") or "final_delivery") != "internal_step",
+                "keep_open": bool(int(d.get("keep_open") or 0) == 1),
                 "boss_why": boss_why,
                 "boss_what": boss_what,
                 "boss_blocker": boss_blocker,
@@ -1291,7 +1294,7 @@ class WorkbenchApp:
                 raise InvalidOperation("deliverable_id is required", field="deliverable_id")
             with closing(connect(self.db)) as conn:
                 drow = conn.execute(
-                    """SELECT d.id, d.task_id, d.status, d.review_status, t.version, t.state
+                    """SELECT d.id, d.task_id, d.status, d.review_status, d.keep_open, t.version, t.state
                        FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                        WHERE d.workspace_id=? AND d.id=?""",
                     (ws, did),
@@ -1306,12 +1309,14 @@ class WorkbenchApp:
             if drow["review_status"] == "passed":
                 res = self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=[{
                     "op": "owner_confirm_and_close", "deliverable_id": did, **base,
-                    "reason": reason or "手机端一键确认收货并结案",
+                    "reason": reason or ("手机端确认阶段交付（保留待办）" if int(drow["keep_open"] or 0) == 1 else "手机端一键确认收货并结案"),
                 }])[0]
                 return {"ok": True, "action": action, "deliverable_id": did,
                         "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
+                        "kept_ready": bool(res.get("kept_ready")),
                         "task_state": res.get("task_state"), "today": self.mobile_today()}
             # Owner direct sign-off for conditional / unreviewed deliverables (parity with Web UI homepage)
+            is_milestone = int(drow["keep_open"] or 0) == 1
             ops_sign: list[dict[str, Any]] = []
             if drow["status"] != "ACCEPTED":
                 ops_sign.append({
@@ -1320,10 +1325,10 @@ class WorkbenchApp:
                     "task_id": drow["task_id"],
                     "expected_version": int(drow["version"]),
                     "status": "ACCEPTED",
-                    "reason": reason or "主人在手机端直接拍板签收",
+                    "reason": reason or ("主人在手机端签收本阶段交付物（保留待办）" if is_milestone else "主人在手机端直接拍板签收"),
                     **base,
                 })
-            will_close = drow["state"] not in ("DONE", "CANCELLED") and int(other_open or 0) == 0
+            will_close = (not is_milestone) and drow["state"] not in ("DONE", "CANCELLED") and int(other_open or 0) == 0
             if will_close:
                 ops_sign.append({
                     "op": "transition",
@@ -1334,9 +1339,11 @@ class WorkbenchApp:
                 })
             if ops_sign:
                 self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops_sign)
+            out_state = "DONE" if will_close else ("READY" if is_milestone and int(other_open or 0) == 0 and drow["state"] not in ("DONE", "CANCELLED") else drow["state"])
             return {"ok": True, "action": action, "deliverable_id": did,
                     "task_id": drow["task_id"], "closed": will_close,
-                    "task_state": "DONE" if will_close else drow["state"], "today": self.mobile_today()}
+                    "kept_ready": bool(is_milestone and not will_close),
+                    "task_state": out_state, "today": self.mobile_today()}
         if action == "reject_deliverable":
             did = str(body.get("deliverable_id") or "").strip()
             if not did:
@@ -3043,6 +3050,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                 for extra_key in (
                                     "exit_code", "stop_reason", "error_summary",
                                     "progress_fingerprint", "git_head", "changed_files_digest", "error_signature",
+                                    "next_action", "next_step", "keep_ready", "milestone",
                                 ):
                                     if extra_key in body and body[extra_key] is not None:
                                         op[extra_key] = body[extra_key]
@@ -3080,6 +3088,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                                           "boss_summary", "verify_hint",
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "deliverable_id", "artifact_slot", "risk_tier",
+                                                          "keep_open", "milestone", "next_action", "next_step",
                                                           "kind", "executor_model") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
@@ -3098,7 +3107,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                   **{k: body[k] for k in ("task_id", "reason", "lease_seconds") if k in body}}
                         elif action == "promote_session_task":
                             op = {"op": "executor_promote_session", "evidence_type": "explicit_user",
-                                  **{k: body[k] for k in ("title", "goal", "session_id", "project_id",
+                                  **{k: body[k] for k in ("title", "goal", "next_action", "session_id", "project_id",
                                                           "attach_task_id", "child_task_ids", "priority",
                                                           "reason", "lease_seconds") if k in body}}
                         elif action == "merge_tasks":

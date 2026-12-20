@@ -34,8 +34,14 @@ def database(path):
         CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS links(agent TEXT, session TEXT, assignment TEXT NOT NULL, PRIMARY KEY(agent,session));
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, agent TEXT NOT NULL, session TEXT, assignment TEXT,
-            body TEXT NOT NULL, sent TEXT, error TEXT, final INTEGER NOT NULL DEFAULT 0);
+            body TEXT NOT NULL, sent TEXT, error TEXT, final INTEGER NOT NULL DEFAULT 0,
+            next_action TEXT, keep_ready INTEGER NOT NULL DEFAULT 0);
         """)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(outbox)").fetchall()}
+        if "next_action" not in cols:
+            db.execute("ALTER TABLE outbox ADD COLUMN next_action TEXT")
+        if "keep_ready" not in cols:
+            db.execute("ALTER TABLE outbox ADD COLUMN keep_ready INTEGER NOT NULL DEFAULT 0")
         with db:
             yield db
 
@@ -512,8 +518,14 @@ def flush(db, config, call=http_call, now=None):
                 continue
             try:
                 _ensure_claimed(assignment)
-                result = call(config, agent, "report", {"assignment_id": assignment, "idempotency_key": "progress-" + item["id"],
-                                                        "text": item["body"], "final": bool(item["final"])})
+                rep_payload = {"assignment_id": assignment, "idempotency_key": "progress-" + item["id"],
+                               "text": item["body"], "final": bool(item["final"])}
+                item_keys = item.keys() if hasattr(item, "keys") else ()
+                if "next_action" in item_keys and (item["next_action"] or "").strip():
+                    rep_payload["next_action"] = str(item["next_action"]).strip()
+                if "keep_ready" in item_keys and item["keep_ready"]:
+                    rep_payload["keep_ready"] = True
+                result = call(config, agent, "report", rep_payload)
                 if result["assignment_id"] != assignment:
                     raise TransportError("assignment mismatch")
                 db.execute("UPDATE outbox SET sent=?,error=NULL WHERE id=?", (result["event_id"], item["id"]))

@@ -122,12 +122,13 @@ def build_telegram_reply_markup(
     else:
         fold_btn = {"text": "折叠", "callback_data": "wb:fold"}
     if did and len(did) <= 55 and owner_decision:
+        keep_open = bool(payload.get("keep_open"))
         if payload.get("one_click_accept") or verdict == "passed":
-            accept_btn = {"text": "确认收货并结案", "callback_data": f"accept:{did}"}
+            accept_btn = {"text": "签收本阶段（保留待办）" if keep_open else "确认收货并结案", "callback_data": f"accept:{did}"}
         elif verdict == "conditional":
-            accept_btn = {"text": "拍板签收", "callback_data": f"accept:{did}"}
+            accept_btn = {"text": "拍板签收（保留待办）" if keep_open else "拍板签收", "callback_data": f"accept:{did}"}
         else:
-            accept_btn = {"text": "强行拍板签收", "callback_data": f"wb:do:{did}"}
+            accept_btn = {"text": "强行拍板签收（保留待办）" if keep_open else "强行拍板签收", "callback_data": f"wb:do:{did}"}
         row1 = [accept_btn]
         if tid_ok:
             row1.append({"text": "打回返工", "callback_data": f"wb:tr:{tid}"})

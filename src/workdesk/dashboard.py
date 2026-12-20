@@ -1504,6 +1504,7 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         act = (deliverable_review_form(owner_csrf, d["id"], d["task_id"], meta["version"], back=back,
                                        task_state=meta.get("state", ""), draft=d["status"] == "DRAFT",
                                        review_status=d.get("review_status") or "none",
+                                       keep_open=bool(int(d.get("keep_open") or 0) == 1),
                                        compact=True, detail_href=url_for(f"/task/{d['task_id']}"),
                                        merge_targets=merge_candidates)
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
@@ -1512,6 +1513,8 @@ def _today_pane(ov, recent, stuck, load, tz, names, *, owner_csrf: str = "", tas
         if not badge:
             lbl, cls = DLV_STATUS_LABELS.get(d["status"], (d["status"], ""))
             badge = f" <span class='wd-chip {cls}'>{e(lbl)}</span>"
+        if int(d.get("keep_open") or 0) == 1:
+            badge += " <span class='wd-chip'>阶段交单 · 保留待办</span>"
         chk = (f"<input type=checkbox class=dlv-chk name=deliverable_ids value='{e(d['id'])}' form=wb-bulk-dlv aria-label='勾选此项'>"
                if owner_csrf and meta and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
         title = f"{chk}<a href='{href}'>{e(clean_title)}</a>{badge}"
@@ -2007,13 +2010,15 @@ def _task_pane(view, actor, names, tz, now, panel, *, owner_csrf: str = "", watc
                         if ref_str.startswith(("http://", "https://")) else e(ref_str))
             act = (deliverable_review_form(owner_csrf, d["id"], t["id"], t["version"], back=back, task_state=t["state"],
                                            draft=d["status"] == "DRAFT", review_status=d.get("review_status") or "none",
+                                           keep_open=bool(int(d.get("keep_open") or 0) == 1),
                                            merge_targets=detail_merge_targets)
                    if owner_csrf and d["status"] in ("SUBMITTED", "ACKNOWLEDGED", "DRAFT") else "")
             atts_html = render_inline_attachments(dlv_atts.get(d["id"]))
             brief_html = _render_boss_deliverable_brief(d, d["title"])
             edit_brief_html = _brief_edit_form(owner_csrf, d, back) if d["status"] != "ACCEPTED" else ""
             rev_html = _review_summary_card(d, names)
-            return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span> "
+            keep_chip = " <span class='chip'>阶段交单 · 保留待办</span>" if int(d.get("keep_open") or 0) == 1 else ""
+            return (f"<div class=dlv-card><b>{e(d['title'])}</b> <span class='chip {cls}'>{e(lbl)}</span>{keep_chip} "
                     f"<span class=meta>v{d['revision']}</span>{_review_badge(d, 'chip')}"
                     f"<div class=meta>{ref_html}</div>{brief_html}{edit_brief_html}{rev_html}{atts_html}{act}</div>")
         dlv_html = f"<h3 class=sub-h>交付物</h3>{''.join(dlv_row(d) for d in deliverables)}"

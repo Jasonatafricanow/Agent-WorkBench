@@ -409,6 +409,7 @@ def watch_cancel_button(csrf: str, watch_id: str, task_id: str | None, version: 
 
 def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, version: int, back: str = "/",
                             *, task_state: str = "", draft: bool = False, review_status: str = "none",
+                            keep_open: bool = False,
                             compact: bool = False, detail_href: str = "",
                             merge_targets: list[tuple[str, str, str]] = ()) -> str:
     if draft:  # the owner's own draft: accept it, or discard it (no Agent to send back to)
@@ -425,28 +426,42 @@ def deliverable_review_form(csrf: str, deliverable_id: str, task_id: str, versio
 
     secondary_forms: list[str] = []
     if review_status == "passed" and task_state != "DONE":
+        confirm_lbl = "签收本阶段（保留待办）" if keep_open else "确认收货并结案"
         primary_accept = (
             f"<form method=post action='{_ops_action()}' class=inline-act>"
             f"{_hidden(csrf, back, action='confirm_deliverable_close', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            "<button class=primary>确认收货并结案</button></form>"
+            f"<button class=primary>{confirm_lbl}</button></form>"
         )
-        secondary_forms.append(
-            f"<form method=post action='{_ops_action()}' class=inline-act>"
-            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
-        )
+        if not keep_open:
+            secondary_forms.append(
+                f"<form method=post action='{_ops_action()}' class=inline-act>"
+                f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, _task_state=task_state)}"
+                "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
+            )
     elif task_state != "DONE":
-        primary_label = "拍板签收并结案" if review_status in ("conditional", "failed") else "验收并完结任务"
-        primary_accept = (
-            f"<form method=post action='{_ops_action()}' class=inline-act>"
-            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            f"<button class=primary name=accept_done value=1>{primary_label}</button></form>"
-        )
-        secondary_forms.append(
-            f"<form method=post action='{_ops_action()}' class=inline-act>"
-            f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version)}"
-            "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
-        )
+        if keep_open:
+            primary_accept = (
+                f"<form method=post action='{_ops_action()}' class=inline-act>"
+                f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, _task_state=task_state)}"
+                "<button class=primary name=status value=ACCEPTED>签收本阶段（保留待办）</button></form>"
+            )
+            secondary_forms.append(
+                f"<form method=post action='{_ops_action()}' class=inline-act>"
+                f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, _task_state=task_state)}"
+                "<button name=accept_done value=1>拍板签收并结案</button></form>"
+            )
+        else:
+            primary_label = "拍板签收并结案" if review_status in ("conditional", "failed") else "验收并完结任务"
+            primary_accept = (
+                f"<form method=post action='{_ops_action()}' class=inline-act>"
+                f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, _task_state=task_state)}"
+                f"<button class=primary name=accept_done value=1>{primary_label}</button></form>"
+            )
+            secondary_forms.append(
+                f"<form method=post action='{_ops_action()}' class=inline-act>"
+                f"{_hidden(csrf, back, action='deliverable_review', deliverable_id=deliverable_id, task_id=task_id, version=version, _task_state=task_state)}"
+                "<button name=status value=ACCEPTED>仅验收通过（不结案）</button></form>"
+            )
     else:
         primary_accept = (
             f"<form method=post action='{_ops_action()}' class=inline-act>"
@@ -975,6 +990,10 @@ def operations(form: dict, tz: ZoneInfo, people: dict[str, str] | None = None,
             ops.append({"op": "transition", "task_id": tid, "to": "DONE", **base, "reason": why})
             return ops, "已验收通过并完结任务"
         if status == "ACCEPTED":
+            if form.get("_task_state") == "WAITING":
+                ops.append({"op": "transition", "task_id": tid, "to": "READY", **base,
+                            "reason": "验收本阶段交付物，任务保留为待办"})
+                return ops, "阶段交付物已验收，任务已切回待办"
             return ops, "交付物已验收通过"
         if status == "REJECTED" and form.get("discard_draft") == "1":
             return ops, "草稿已作废"

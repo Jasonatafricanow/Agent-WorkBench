@@ -191,6 +191,18 @@ def _strip_version_suffix(title: str) -> str:
     return _VERSION_SUFFIX_RE.sub("", title).rstrip()
 
 
+def _extract_next_step_from_report_text(text: str) -> str:
+    """Extract structured `下一步：...` from an agent hand-in report body as a fallback."""
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        for prefix in ("下一步：", "下一步:"):
+            if line.startswith(prefix):
+                val = line[len(prefix):].strip()
+                if val:
+                    return val[:MAX_TEXT]
+    return ""
+
+
 def _delay_problem(op: dict) -> str:
     """Say exactly what a later due date is missing, so the caller fixes it in one retry."""
     kind = op.get("delay_kind")
@@ -556,7 +568,7 @@ class SqliteTaskService:
                               d.title,d.artifact_ref,d.status,d.revision,d.submitted_at,
                               d.kind,d.executor_model,d.review_status,d.review_executor_id,d.rework_count,
                               d.boss_summary,d.verify_hint,d.boss_why,d.boss_what,d.boss_blocker,d.boss_verify,
-                              t.step_kind
+                              d.keep_open,t.step_kind
                        FROM deliverables d
                        JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
                        WHERE d.workspace_id=? AND d.status NOT IN ('ACCEPTED')
@@ -1392,16 +1404,36 @@ class _Batch:
                 "artifact_refs": [row["artifact_ref"]],
                 "source_ref": op.get("source_ref"),
             }, evidence)
-            if self._has_active_agent_executor(task["id"]):
+            if self._has_active_agent_executor(task["id"], include_paused=True):
+                self._reactivate_paused_executor(task["id"])
                 out["wake_event_id"] = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
             if direct_requester:
                 self._enqueue_owner_notice(
                     task["id"], f"🔄 协作方退回交付物「{row['title']}」\n任务：{task['title']}\n意见：{feedback}",
                     dedupe_key=f"dlv-rework:{ev_id}", kind="deliverable_rework")
-        elif status == "ACCEPTED" and direct_requester:
-            self._enqueue_owner_notice(
-                task["id"], f"✅ 协作方已验收交付物「{row['title']}」\n任务：{task['title']}",
-                dedupe_key=f"dlv-accepted:{ev_id}", kind="deliverable_accepted")
+        elif status == "ACCEPTED":
+            if int(row["keep_open"] or 0) == 1 and task["state"] not in ("DONE", "CANCELLED"):
+                still_open = self.c.execute(
+                    f"""SELECT 1 FROM deliverables
+                        WHERE workspace_id=? AND task_id=?
+                          AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})
+                        LIMIT 1""",
+                    (self.ws, task["id"], *self.SETTLED_DELIVERABLES),
+                ).fetchone() is not None
+                if not still_open:
+                    if task["state"] != "READY":
+                        self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                                       (self.ws, task["id"]))
+                        self.event(task["id"], "state_changed",
+                                   dict(op, reason="阶段交付物已验收，任务保留为待办继续下一阶段"),
+                                   evidence, before={"state": task["state"]}, after={"state": "READY"})
+                    self._pause_task_responsibility_for_owner_todo(task["id"], "阶段交付物已验收，保留在待办队列")
+                    out["kept_ready"] = True
+                    out["task_state"] = "READY"
+            if direct_requester:
+                self._enqueue_owner_notice(
+                    task["id"], f"✅ 协作方已验收交付物「{row['title']}」\n任务：{task['title']}",
+                    dedupe_key=f"dlv-accepted:{ev_id}", kind="deliverable_accepted")
         return out
 
     def op_save_checkpoint(self, op: dict, evidence: str) -> dict:
@@ -2150,6 +2182,16 @@ class _Batch:
                 event_id = None
             else:
                 event_id = self.op_append_progress(dict(task_op, text=text), evidence)["event_id"]
+                if not is_standing and not is_triage:
+                    explicit_next = _text(op.get("next_action") or op.get("next_step"), "next_action")
+                    if not explicit_next and op["final"]:
+                        explicit_next = _extract_next_step_from_report_text(text)
+                    if explicit_next:
+                        self.c.execute(
+                            "UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                            (explicit_next, self.ws, job["task_id"]),
+                        )
+                        self.touched.setdefault(job["task_id"], task["version"])
             if op["final"]:
                 self.c.execute("UPDATE wake_events SET status='completed',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
@@ -2157,6 +2199,20 @@ class _Batch:
                     from .policy import load_workspace_policy
                     ws_pol_final = load_workspace_policy(self.c, self.ws)
                     rp_final = ws_pol_final.review_policy
+                    explicit_keep_ready = bool(op.get("keep_ready") or op.get("milestone"))
+                    if explicit_keep_ready:
+                        self.c.execute(
+                            """UPDATE deliverables SET keep_open=1, updated_at=?
+                               WHERE workspace_id=? AND task_id=? AND status IN ('SUBMITTED', 'ACKNOWLEDGED') AND keep_open=0""",
+                            (self.now, self.ws, job["task_id"]),
+                        )
+                    has_keep_open_dlv = self.c.execute(
+                        f"""SELECT 1 FROM deliverables
+                            WHERE workspace_id=? AND task_id=? AND keep_open=1
+                              AND status NOT IN ({','.join('?' * len(self.SETTLED_DELIVERABLES))})
+                            LIMIT 1""",
+                        (self.ws, job["task_id"], *self.SETTLED_DELIVERABLES),
+                    ).fetchone() is not None
                     has_unsettled_dlv = self.c.execute(
                         f"""SELECT 1 FROM deliverables
                             WHERE workspace_id=? AND task_id=?
@@ -2167,6 +2223,7 @@ class _Batch:
                     is_sync_substep = (
                         (task["step_kind"] or "deliverable") == "internal_step"
                         and not has_unsettled_dlv
+                        and not explicit_keep_ready
                         and ws_pol_final.governance_mode == "solo"
                     )
                     if is_sync_substep:
@@ -2180,6 +2237,36 @@ class _Batch:
                             evidence, before={"state": task["state"]}, after={"state": "DONE", "auto_closed_substep": True},
                         )
                         self._resume_delegators(job["task_id"], event_id, evidence)
+                    elif explicit_keep_ready or has_keep_open_dlv:
+                        if task["state"] in ("INBOX", "DOING", "WAITING"):
+                            prev_state = task["state"]
+                            self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                                           (self.ws, job["task_id"]))
+                            self.event(job["task_id"], "state_changed",
+                                       dict(task_op, reason="阶段交单已完成，保留为待办继续下一阶段"),
+                                       evidence, before={"state": prev_state}, after={"state": "READY", "keep_ready": True})
+                        self._pause_task_responsibility_for_owner_todo(
+                            job["task_id"], "阶段交单后交还待办队列，等待主人启动下一阶段",
+                        )
+                        has_in_review = self.c.execute(
+                            """SELECT 1 FROM deliverables
+                               WHERE workspace_id=? AND task_id=? AND review_status='in_review'
+                               LIMIT 1""",
+                            (self.ws, job["task_id"]),
+                        ).fetchone() is not None
+                        if not (has_in_review and rp_final.quiet_rework):
+                            trow = self.c.execute("SELECT title FROM tasks WHERE workspace_id=? AND id=?",
+                                                  (self.ws, job["task_id"])).fetchone()
+                            prow = self.c.execute("SELECT display_name FROM principals WHERE id=?",
+                                                  (self.actor.principal_id,)).fetchone()
+                            who_name = prow["display_name"] if prow else self.actor.principal_id
+                            snippet = text.strip().replace("\n", " ")[:240]
+                            self._enqueue_owner_notice(
+                                job["task_id"],
+                                f"Agent 已完成阶段交单（已保留为待办）\n任务：{trow['title'] if trow else job['task_id']}\n执行：{who_name}\n摘要：{snippet}",
+                                dedupe_key=f"exec-final:{job['id']}", kind="executor_final")
+                        if not (has_in_review and (task["step_kind"] or "deliverable") == "internal_step"):
+                            self._resume_delegators(job["task_id"], event_id, evidence)
                     else:
                         if task["state"] in ("INBOX", "READY", "DOING"):
                             prev_state = task["state"]
@@ -2805,19 +2892,75 @@ class _Batch:
             (self.s._new_id("dlv-out"), self.ws, task_id, self.owner_id, "telegram",
              _dumps(payload), dedupe_key, self.now, self.now))
 
-    def _has_active_agent_executor(self, task_id: str) -> str | None:
+    def _has_active_agent_executor(self, task_id: str, *, include_paused: bool = False) -> str | None:
+        statuses = "('active','paused')" if include_paused else "('active')"
         row = self.c.execute(
-            """SELECT r.current_executor_id FROM task_responsibilities r
-               LEFT JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
-               JOIN memberships m ON m.workspace_id=r.workspace_id AND m.principal_id=r.current_executor_id
-               JOIN principals p ON p.id=r.current_executor_id
-               JOIN tasks t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
-               WHERE r.workspace_id=? AND r.task_id=? AND r.status='active'
-                 AND (b.principal_id IS NOT NULL OR r.current_executor_id LIKE 'pool:%')
-                 AND r.autonomy_level!='human_executes' AND m.active=1 AND p.active=1 AND p.kind='agent'
-                 AND t.state NOT IN ('DONE','CANCELLED')""",
+            f"""SELECT r.current_executor_id FROM task_responsibilities r
+                LEFT JOIN executor_bindings b ON b.workspace_id=r.workspace_id AND b.principal_id=r.current_executor_id
+                JOIN memberships m ON m.workspace_id=r.workspace_id AND m.principal_id=r.current_executor_id
+                JOIN principals p ON p.id=r.current_executor_id
+                JOIN tasks t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
+                WHERE r.workspace_id=? AND r.task_id=? AND r.status IN {statuses}
+                  AND (b.principal_id IS NOT NULL OR r.current_executor_id LIKE 'pool:%')
+                  AND r.autonomy_level!='human_executes' AND m.active=1 AND p.active=1 AND p.kind='agent'
+                  AND t.state NOT IN ('DONE','CANCELLED')""",
             (self.ws, task_id)).fetchone()
         return row["current_executor_id"] if row else None
+
+    def _pause_task_responsibility_for_owner_todo(self, task_id: str, reason: str) -> None:
+        """Pause active agent responsibility after a milestone hand-in so the task surfaces in
+        `next_for_owner` (Web/App/Widgets/Band) while preserving the bound executor for rework/resume."""
+        if self._is_standing_card(task_id):
+            return
+        resp = self.c.execute(
+            "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+            (self.ws, task_id),
+        ).fetchone()
+        if resp is None:
+            return
+        self.c.execute(
+            """UPDATE task_responsibilities
+               SET status='paused', version=version+1, updated_by_principal_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='active'""",
+            (self.actor.principal_id, self.now, self.ws, task_id),
+        )
+        self.c.execute(
+            """INSERT INTO responsibility_events(id,workspace_id,task_id,event_type,from_actor_id,to_actor_id,
+                 from_autonomy_level,to_autonomy_level,profile_id,profile_version,actor_id,reason,occurred_at,recorded_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.s._new_id("resp"), self.ws, task_id, "human_takeover",
+             resp["current_executor_id"], self.owner_id,
+             resp["autonomy_level"], resp["autonomy_level"],
+             resp["profile_id"], resp["profile_version"],
+             self.actor.principal_id, reason[:400], self.now, self.now),
+        )
+
+    def _reactivate_paused_executor(self, task_id: str) -> str | None:
+        """Reactivate a paused agent responsibility when rework or explicit resume wakes it."""
+        resp = self.c.execute(
+            "SELECT current_executor_id, autonomy_level, profile_id, profile_version FROM task_responsibilities "
+            "WHERE workspace_id=? AND task_id=? AND status='paused'",
+            (self.ws, task_id),
+        ).fetchone()
+        if resp is None:
+            return None
+        self.c.execute(
+            """UPDATE task_responsibilities
+               SET status='active', version=version+1, updated_by_principal_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='paused'""",
+            (self.actor.principal_id, self.now, self.ws, task_id),
+        )
+        self.c.execute(
+            """INSERT INTO responsibility_events(id,workspace_id,task_id,event_type,from_actor_id,to_actor_id,
+                 from_autonomy_level,to_autonomy_level,profile_id,profile_version,actor_id,reason,occurred_at,recorded_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.s._new_id("resp"), self.ws, task_id, "agent_resumed",
+             self.owner_id, resp["current_executor_id"],
+             resp["autonomy_level"], resp["autonomy_level"],
+             resp["profile_id"], resp["profile_version"],
+             self.actor.principal_id, "重新激活执行器处理返工或下一阶段", self.now, self.now),
+        )
+        return resp["current_executor_id"]
 
     def op_executor_ask_human(self, op: dict, evidence: str) -> dict:
         """Pause an agent Run to ask the owner (or task requester) for input/decision; auto-resumes on reply."""
@@ -3218,6 +3361,9 @@ class _Batch:
         risk_tier = str(op.get("risk_tier") or "standard").strip().lower()
         if risk_tier not in ("low", "standard", "high"):
             raise InvalidOperation("risk_tier must be low, standard, or high", field="risk_tier")
+        keep_open_specified = ("keep_open" in op) or ("milestone" in op)
+        keep_open = 1 if bool(op.get("keep_open") or op.get("milestone")) else 0
+        next_act_dlv = _text(op.get("next_action") or op.get("next_step"), "next_action")
         did = (op.get("deliverable_id") or "").strip() or None
         auto_revised = False
         if not did:
@@ -3274,15 +3420,17 @@ class _Batch:
                 boss_summary = boss_what[:160] or existing["boss_summary"] or ""
             if not verify_hint and "verify_hint" not in op:
                 verify_hint = boss_verify[:160] or existing["verify_hint"] or ""
+            if not keep_open_specified:
+                keep_open = int(existing["keep_open"] or 0)
             self.c.execute(
                 """UPDATE deliverables SET title=?, artifact_ref=?, revision=?, status='SUBMITTED',
-                     kind=?, executor_model=?, artifact_slot=?, risk_tier=?,
+                     kind=?, executor_model=?, artifact_slot=?, risk_tier=?, keep_open=?,
                      boss_summary=?, verify_hint=?,
                      boss_why=?, boss_what=?, boss_blocker=?, boss_verify=?,
                      review_status='none', review_executor_id=NULL,
                      submit_receipt_ref=?, submitted_at=?, version=version+1, updated_at=?
                    WHERE workspace_id=? AND id=?""",
-                (title, artifact_ref, revision, kind, executor_model, artifact_slot, risk_tier,
+                (title, artifact_ref, revision, kind, executor_model, artifact_slot, risk_tier, keep_open,
                  boss_summary, verify_hint, boss_why, boss_what, boss_blocker, boss_verify,
                  job["id"], self.now, self.now, self.ws, did))
             self._supersede_deliverable_reviews(deliverable_id=did, reset_status=False)
@@ -3291,16 +3439,20 @@ class _Batch:
             revision = 1
             self.c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,revision,status,
-                     kind,executor_model,artifact_slot,risk_tier,
+                     kind,executor_model,artifact_slot,risk_tier,keep_open,
                      boss_summary,verify_hint,boss_why,boss_what,boss_blocker,boss_verify,
                      review_status,review_executor_id,submit_receipt_ref,submitted_at,created_at,updated_at)
-                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,?,?,?,?,?,?,'none',NULL,?,?,?,?)""",
-                (did, self.ws, task["id"], title, artifact_ref, kind, executor_model, artifact_slot, risk_tier,
+                   VALUES(?,?,?,?,?,1,'SUBMITTED',?,?,?,?,?,?,?,?,?,?,?,'none',NULL,?,?,?,?)""",
+                (did, self.ws, task["id"], title, artifact_ref, kind, executor_model, artifact_slot, risk_tier, keep_open,
                  boss_summary, verify_hint, boss_why, boss_what, boss_blocker, boss_verify,
                  job["id"], self.now, self.now, self.now))
+        if next_act_dlv:
+            self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
+                           (next_act_dlv, self.ws, task["id"]))
+            self.touched.setdefault(task["id"], task["version"])
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
-                    "revision": revision, "status": "SUBMITTED", "kind": kind}
+                    "revision": revision, "status": "SUBMITTED", "kind": kind, "keep_open": bool(keep_open)}
         if executor_model:
             ev_after["executor_model"] = executor_model
         if attachments:
@@ -3309,7 +3461,15 @@ class _Batch:
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)
-        if task["state"] in ("INBOX", "READY"):
+        if keep_open:
+            if task["state"] in ("INBOX", "DOING", "WAITING"):
+                prev_state = task["state"]
+                self.c.execute("UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                               (self.ws, task["id"]))
+                self.event(task["id"], "state_changed",
+                           {"reason": f"已提交阶段交付物：{title} (v{revision})，保留为待办继续推进", "source_ref": job["id"]},
+                           evidence, before={"state": prev_state}, after={"state": "READY", "keep_open": True})
+        elif task["state"] in ("INBOX", "READY"):
             prev_state = task["state"]
             self.c.execute("UPDATE tasks SET state='WAITING' WHERE workspace_id=? AND id=?",
                            (self.ws, task["id"]))
@@ -3361,11 +3521,12 @@ class _Batch:
                                        kind="deliverable_submitted", attachments=attachments,
                                        extra={"assignment_id": job["id"], "deliverable_id": did,
                                               "review_tier": review_tier, "risk_tier": risk_tier,
+                                              "keep_open": bool(keep_open),
                                               "review_degraded": review_degraded})
         out = {"task_id": task["id"], "assignment_id": job["id"], "deliverable_id": did,
                "status": "SUBMITTED", "revision": revision, "kind": kind, "event_id": ev_id,
                "auto_revised": auto_revised, "artifact_slot": artifact_slot,
-               "risk_tier": risk_tier, "review_tier": review_tier,
+               "risk_tier": risk_tier, "review_tier": review_tier, "keep_open": bool(keep_open),
                "review_degraded": review_degraded,
                "executor_id": self.actor.principal_id}
         if review_degrade_reason:
@@ -3429,10 +3590,11 @@ class _Batch:
         ws_policy = load_workspace_policy(self.c, self.ws)
         rp = ws_policy.review_policy
         dlv_meta = self.c.execute(
-            "SELECT kind, risk_tier FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
+            "SELECT kind, risk_tier, keep_open FROM deliverables WHERE workspace_id=? AND id=?", (self.ws, did)
         ).fetchone()
         dlv_kind = (dlv_meta["kind"] if dlv_meta and dlv_meta["kind"] else "general")
         dlv_risk = (dlv_meta["risk_tier"] if dlv_meta and dlv_meta["risk_tier"] else "standard")
+        dlv_keep_open = bool(dlv_meta and int(dlv_meta["keep_open"] or 0) == 1)
         raw_tier = str(op.get("review_tier") or "").strip().lower()
         review_tier = raw_tier if raw_tier in REVIEW_TIERS else resolve_review_tier(dlv_kind, dlv_risk)
 
@@ -3479,7 +3641,7 @@ class _Batch:
 
         counts = count_checks(checks)
         new_dlv_status = "REVIEW_REQUIRED" if verdict == "failed" else job["deliverable_status"]
-        has_executor = self._has_active_agent_executor(task["id"])
+        has_executor = self._has_active_agent_executor(task["id"], include_paused=True)
         can_auto_rework = (verdict == "failed") and (current_rework < rp.max_rework_rounds) and has_executor
         escalated = (verdict == "failed") and not can_auto_rework
         new_rework_count = current_rework + 1 if can_auto_rework else current_rework
@@ -3566,6 +3728,7 @@ class _Batch:
                     "artifact_refs": [x for x in (job["artifact_ref"], report_ref) if x],
                     "source_ref": job["id"],
                 }, evidence)
+                self._reactivate_paused_executor(task["id"])
                 rework_wake_id = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.rework")
                 if not rp.quiet_rework:
                     self._enqueue_owner_notice(
@@ -3611,6 +3774,7 @@ class _Batch:
                     dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_review_escalated",
                     extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
                            "escalated": True, "owner_decision_needed": True,
+                           "keep_open": dlv_keep_open,
                            "rework_count": current_rework,
                            "max_rework_rounds": rp.max_rework_rounds},
                 )
@@ -3679,6 +3843,7 @@ class _Batch:
                         dedupe_key=f"dlv-rev:{review_id}", kind="deliverable_reviewed",
                         extra={"deliverable_id": did, "review_id": review_id, "verdict": verdict,
                                "acceptance_bucket": acceptance_bucket, "review_tier": review_tier,
+                               "keep_open": dlv_keep_open,
                                "one_click_accept": one_click,
                                "owner_decision_needed": verdict in ("passed", "conditional")},
                     )
@@ -3762,34 +3927,54 @@ class _Batch:
             (self.ws, task["id"], *self.SETTLED_DELIVERABLES),
         )]
         closed = False
+        kept_ready = False
         close_ev_id = None
         final_state = task["state"]
         unlocked_tasks: list[dict[str, Any]] = []
+        is_milestone = bool(int(row["keep_open"] or 0) == 1) and not bool(op.get("force_close"))
         if not remaining and task["state"] != "DONE":
-            self.c.execute(
-                "UPDATE tasks SET state='DONE', completed_at=? WHERE workspace_id=? AND id=?",
-                (self.now, self.ws, task["id"]),
-            )
-            self._close_task(task["id"], cancel_dependencies=False)
-            close_ev_id = self.event(
-                task["id"], "state_changed", ev_op, evidence,
-                before={"state": task["state"]},
-                after={"state": "DONE", "confirmed_deliverable_id": did},
-            )
-            closed = True
-            final_state = "DONE"
-            unlocked_tasks = self._unlock_dependent_tasks(
-                task["id"],
-                source_ref=source_ref,
-                evidence=evidence,
-                summary=f"前置任务「{task['title']}」已验收结案",
-            )
+            if is_milestone:
+                if task["state"] != "READY":
+                    self.c.execute(
+                        "UPDATE tasks SET state='READY' WHERE workspace_id=? AND id=?",
+                        (self.ws, task["id"]),
+                    )
+                    close_ev_id = self.event(
+                        task["id"], "state_changed",
+                        dict(ev_op, reason="阶段交付物已签收，任务保留为待办继续下一阶段"),
+                        evidence,
+                        before={"state": task["state"]},
+                        after={"state": "READY", "confirmed_deliverable_id": did, "kept_ready": True},
+                    )
+                self._pause_task_responsibility_for_owner_todo(task["id"], "阶段交付物已签收，保留在待办队列")
+                kept_ready = True
+                final_state = "READY"
+            else:
+                self.c.execute(
+                    "UPDATE tasks SET state='DONE', completed_at=? WHERE workspace_id=? AND id=?",
+                    (self.now, self.ws, task["id"]),
+                )
+                self._close_task(task["id"], cancel_dependencies=False)
+                close_ev_id = self.event(
+                    task["id"], "state_changed", ev_op, evidence,
+                    before={"state": task["state"]},
+                    after={"state": "DONE", "confirmed_deliverable_id": did},
+                )
+                closed = True
+                final_state = "DONE"
+                unlocked_tasks = self._unlock_dependent_tasks(
+                    task["id"],
+                    source_ref=source_ref,
+                    evidence=evidence,
+                    summary=f"前置任务「{task['title']}」已验收结案",
+                )
         return {
             "task_id": task["id"],
             "deliverable_id": did,
             "status": "ACCEPTED",
             "task_state": final_state,
             "closed": closed,
+            "kept_ready": kept_ready,
             "remaining_pending": [r["id"] for r in remaining],
             "unlocked_tasks": unlocked_tasks,
             "channel": self.actor.source,
@@ -3831,7 +4016,8 @@ class _Batch:
         ev_id = self.event(task["id"], "rework_requested", dict(op, reason=feedback), evidence,
                            after={"feedback": feedback})
         out: dict[str, Any] = {"task_id": task["id"], "event_id": ev_id}
-        if self._has_active_agent_executor(task["id"]):
+        if self._has_active_agent_executor(task["id"], include_paused=True):
+            self._reactivate_paused_executor(task["id"])
             out["wake_event_id"] = self._notify_executor(task["id"], ev_id, "user_message", origin="workbench.resume")
         return out
 
@@ -3922,7 +4108,7 @@ class _Batch:
             )
 
         resp = self.c.execute(
-            "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+            "SELECT * FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status IN ('active','paused')",
             (self.ws, task_id),
         ).fetchone()
         if resp is None:
@@ -4064,17 +4250,18 @@ class _Batch:
             else ("认领公共池待办任务" if takeover_mode == "pool" else "交互式接手本机待办/失败任务")
         )
         resp_version = int(resp["version"])
-        if assigned != self.actor.principal_id:
+        if assigned != self.actor.principal_id or resp["status"] != "active":
             resp_version += 1
             self.c.execute(
                 """UPDATE task_responsibilities
-                   SET current_executor_id=?, version=?, updated_by_principal_id=?, updated_at=?
+                   SET current_executor_id=?, status='active', version=?, updated_by_principal_id=?, updated_at=?
                    WHERE workspace_id=? AND task_id=?""",
                 (self.actor.principal_id, resp_version, self.actor.principal_id, self.now, self.ws, task_id),
             )
             profile = self.s._profile(self.c, self.ws, resp["profile_id"]) if resp["profile_id"] else None
+            ev_t = "delegated" if assigned != self.actor.principal_id else "agent_resumed"
             self._responsibility_event(
-                task_id, "delegated",
+                task_id, ev_t,
                 {"reason": eff_reason, "source_ref": latest_wake["id"] if latest_wake else task_id},
                 resp, self.actor.principal_id, resp["autonomy_level"], profile,
             )
@@ -4369,9 +4556,9 @@ class _Batch:
             title = title or target_row["title"]
             reused = True
             attached = True
-            # Ensure responsibility exists/transfers cleanly to this executor if unassigned or pool:dev
+            # Ensure responsibility exists/transfers cleanly to this executor if unassigned, paused, revoked, or pool:dev
             resp_row = self.c.execute(
-                "SELECT current_executor_id, version FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
+                "SELECT current_executor_id, version, status FROM task_responsibilities WHERE workspace_id=? AND task_id=?",
                 (self.ws, task_id),
             ).fetchone()
             if resp_row is None:
@@ -4393,6 +4580,18 @@ class _Batch:
                          profile["allowed_actions_json"], profile["reversible_actions_json"],
                          profile["review_actions_json"], profile["mandatory_approval_conditions_json"],
                          profile["version"], self.actor.principal_id, self.now),
+                    )
+            elif resp_row["status"] != "active":
+                from .executors import is_pool_id
+                if resp_row["current_executor_id"] == self.actor.principal_id or is_pool_id(resp_row["current_executor_id"]) or resp_row["status"] == "revoked":
+                    self.c.execute(
+                        """UPDATE task_responsibilities SET current_executor_id=?, status='active', version=version+1,
+                             updated_by_principal_id=?, updated_at=? WHERE workspace_id=? AND task_id=?""",
+                        (self.actor.principal_id, self.actor.principal_id, self.now, self.ws, task_id),
+                    )
+                else:
+                    raise Forbidden(
+                        f"目标任务当前归属 {resp_row['current_executor_id']}，如需接手请先调用 resume_my_task 或请对方 handoff"
                     )
             elif resp_row["current_executor_id"] != self.actor.principal_id:
                 from .executors import is_pool_id
@@ -4448,7 +4647,7 @@ class _Batch:
             create_res = self.op_create_task({
                 "title": title,
                 "goal": full_goal,
-                "next_action": reason or "完成交付物整理并提交审单",
+                "next_action": _text(op.get("next_action"), "next_action") or reason or "完成交付物整理并提交审单",
                 "state": "DOING",
                 "priority": priority,
                 "step_kind": "deliverable",
