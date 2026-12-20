@@ -1999,14 +1999,15 @@ class WorkbenchApp:
             slot = str(cd.get("artifact_slot") or "").strip()
             if not slot:
                 continue
-            prev_slot_sb = self.memory_bridge.latest_task_sb_id(
+            prev_slot_sbs = self.memory_bridge.list_task_slot_sb_ids(
                 executor.workspace_id,
                 tgt_id,
                 memory_user_id=ts_uid,
                 artifact_slot=slot,
                 note_kind="deliverable_summary",
+                limit=8,
             )
-            if not prev_slot_sb:
+            if not prev_slot_sbs:
                 continue
             rev = int(cd.get("new_revision") or 2)
             c_title = str(cd.get("title") or slot).strip()[:80]
@@ -2028,12 +2029,13 @@ class WorkbenchApp:
                     facets=["交付叠版"],
                     note_kind="deliverable_summary",
                     artifact_slot=slot,
-                    updates_sb_ids=[prev_slot_sb],
+                    updates_sb_ids=prev_slot_sbs,
                     auto_chain_task=False,
                 )
                 slot_updates.append({
                     "artifact_slot": slot,
-                    "superseded_sb_id": prev_slot_sb,
+                    "superseded_sb_id": prev_slot_sbs[0],
+                    "superseded_sb_ids": prev_slot_sbs,
                     "touched_ids": list(sres.get("touched_ids") or []),
                 })
             except WorkbenchError as exc:

@@ -4949,21 +4949,14 @@ class _Batch:
             (target_id, self.ws, source_id, target_id),
         ).rowcount
 
-        def _latest_sb_id(tid: str) -> str | None:
-            rows = self.c.execute(
-                """SELECT sb_global_id FROM task_memory_links
-                   WHERE workspace_id=? AND task_id=?
-                   ORDER BY created_at DESC, seq_in_entry DESC, rowid DESC LIMIT 16""",
-                (self.ws, tid),
-            ).fetchall()
-            for r in rows:
-                cand = str(r["sb_global_id"] or "").strip().upper()
-                if len(cand) >= 2 and cand[0] == "N" and cand[1:].isdigit():
-                    return cand
-            return None
+        from .memory_bridge import MemoryBridge
 
-        src_tail_sb = _latest_sb_id(source_id)
-        tgt_tail_sb = _latest_sb_id(target_id)
+        src_tail_sb = MemoryBridge._latest_task_sb_id_conn(
+            self.c, workspace_id=self.ws, task_id=source_id
+        )
+        tgt_tail_sb = MemoryBridge._latest_task_sb_id_conn(
+            self.c, workspace_id=self.ws, task_id=target_id
+        )
         moved["memory_links"] = self.c.execute(
             "UPDATE task_memory_links SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
             (target_id, self.now, self.ws, source_id),

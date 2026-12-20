@@ -545,6 +545,18 @@ def _scrub_export_text(text: str) -> str:
     return _SECRET_RE.sub("[REDACTED_SECRET]", str(text or ""))
 
 
+def _timeline_sort_occurred(occurred_at: str | None, recorded_at: str | None) -> str:
+    """Normalize date-only ISO hints (`YYYY-MM-DD`) so same-day notes never sort ahead of
+    earlier timestamped events on that day (`'2026-12-18' < '2026-12-18T08:00:00Z'`)."""
+    occ = str(occurred_at or "").strip()
+    rec = str(recorded_at or "").strip()
+    if len(occ) == 10 and occ[4] == "-" and occ[7] == "-":
+        if rec.startswith(occ) and len(rec) > 10:
+            return rec
+        return f"{occ}T23:59:59Z"
+    return occ or rec or "9999-99-99"
+
+
 def _collect_task_lineage_family(
     conn,
     ws: str,
@@ -557,7 +569,7 @@ def _collect_task_lineage_family(
     seen_roots: set[str] = set()
     for tid in seed_task_ids:
         cur = tid
-        if follow_merged_into and len(seed_task_ids) == 1:
+        if follow_merged_into:
             visited_fwd = {cur}
             while True:
                 ev = conn.execute(
@@ -616,6 +628,10 @@ def _collect_task_lineage_family(
                 family_ids.append(src_id)
                 queue.append(src_id)
 
+    merged_source_ids = {me["from_task_id"] for me in merge_edges}
+    canonical_roots = [r for r in canonical_roots if r not in merged_source_ids]
+    root_set = set(canonical_roots)
+
     tasks_by_id: dict[str, dict[str, Any]] = {}
     if family_ids:
         ph = ",".join("?" for _ in family_ids)
@@ -629,8 +645,8 @@ def _collect_task_lineage_family(
             (ws, *family_ids),
         ):
             d = dict(r)
-            d["is_root"] = d["id"] in seen_roots
-            d["is_merged_source"] = d["id"] not in seen_roots
+            d["is_root"] = d["id"] in root_set
+            d["is_merged_source"] = d["id"] not in root_set
             tasks_by_id[d["id"]] = d
     return canonical_roots, family_ids, merge_edges, tasks_by_id
 
@@ -883,7 +899,7 @@ def pipeline_export_timeline(
 
         if family_ids:
             ph = ",".join("?" for _ in family_ids)
-            ev_clauses = [f"workspace_id=?", f"task_id IN ({ph})", "redacted_at IS NULL"]
+            ev_clauses = ["workspace_id=?", f"task_id IN ({ph})", "redacted_at IS NULL"]
             ev_params: list[Any] = [ws, *family_ids]
             if start_ts:
                 ev_clauses.append("occurred_at >= ?")
@@ -919,15 +935,20 @@ def pipeline_export_timeline(
                     "recorded_at": r["recorded_at"],
                 })
 
+            dlv_clauses = ["workspace_id=?", f"task_id IN ({ph})"]
+            dlv_params: list[Any] = [ws, *family_ids]
+            if as_of:
+                dlv_clauses.append("created_at <= ?")
+                dlv_params.append(as_of)
             for r in conn.execute(
                 f"""SELECT id, task_id, title, artifact_ref, artifact_slot, revision, status, kind,
                            risk_tier, acceptance_bucket, acceptance_source_ref, review_status,
                            rework_count, boss_why, boss_what, boss_blocker, boss_verify,
                            submitted_at, created_at, updated_at
                     FROM deliverables
-                    WHERE workspace_id=? AND task_id IN ({ph})
+                    WHERE {' AND '.join(dlv_clauses)}
                     ORDER BY created_at ASC, revision ASC""",
-                (ws, *family_ids),
+                tuple(dlv_params),
             ):
                 d = dict(r)
                 for field in ("title", "artifact_ref", "boss_why", "boss_what", "boss_blocker", "boss_verify"):
@@ -935,26 +956,48 @@ def pipeline_export_timeline(
                         d[field] = _scrub_export_text(d[field])
                 deliverables.append(d)
 
+            rev_clauses = ["r.workspace_id=?", f"r.task_id IN ({ph})"]
+            rev_params: list[Any] = [ws, *family_ids]
+            if start_ts:
+                rev_clauses.append("r.created_at >= ?")
+                rev_params.append(start_ts)
+            if end_ts:
+                rev_clauses.append("r.created_at <= ?")
+                rev_params.append(end_ts)
+            if as_of:
+                rev_clauses.append("r.created_at <= ?")
+                rev_params.append(as_of)
             for r in conn.execute(
                 f"""SELECT r.*, p.display_name AS reviewer_name
                     FROM deliverable_reviews r
                     LEFT JOIN principals p ON p.id=r.reviewer_principal_id
-                    WHERE r.workspace_id=? AND r.task_id IN ({ph})
+                    WHERE {' AND '.join(rev_clauses)}
                     ORDER BY r.created_at ASC""",
-                (ws, *family_ids),
+                tuple(rev_params),
             ):
                 pr = parse_review_row(r)
                 if pr.get("summary"):
                     pr["summary"] = _scrub_export_text(pr["summary"])
                 reviews.append(pr)
 
+            cp_clauses = ["workspace_id=?", f"task_id IN ({ph})"]
+            cp_params: list[Any] = [ws, *family_ids]
+            if start_ts:
+                cp_clauses.append("created_at >= ?")
+                cp_params.append(start_ts)
+            if end_ts:
+                cp_clauses.append("created_at <= ?")
+                cp_params.append(end_ts)
+            if as_of:
+                cp_clauses.append("created_at <= ?")
+                cp_params.append(as_of)
             for r in conn.execute(
                 f"""SELECT id, task_id, author_id, next_action, completed_steps_json,
                            blockers_json, repo_ref, created_at
                     FROM work_checkpoints
-                    WHERE workspace_id=? AND task_id IN ({ph})
+                    WHERE {' AND '.join(cp_clauses)}
                     ORDER BY created_at ASC""",
-                (ws, *family_ids),
+                tuple(cp_params),
             ):
                 checkpoints.append({
                     "id": r["id"],
@@ -971,14 +1014,21 @@ def pipeline_export_timeline(
                     "created_at": r["created_at"],
                 })
 
+            ml_clauses = [
+                "workspace_id=?",
+                f"(task_id IN ({ph}) OR origin_task_id IN ({ph}))",
+            ]
+            ml_params: list[Any] = [ws, *family_ids, *family_ids]
+            if as_of:
+                ml_clauses.append("created_at <= ?")
+                ml_params.append(as_of)
             for r in conn.execute(
                 f"""SELECT id, task_id, origin_task_id, entry_id, memory_user_id,
                            sb_global_id, seq_in_entry, note_kind, artifact_slot, created_at
                     FROM task_memory_links
-                    WHERE workspace_id=?
-                      AND (task_id IN ({ph}) OR origin_task_id IN ({ph}))
+                    WHERE {' AND '.join(ml_clauses)}
                     ORDER BY created_at ASC, seq_in_entry ASC, rowid ASC""",
-                (ws, *family_ids, *family_ids),
+                tuple(ml_params),
             ):
                 memory_links.append(dict(r))
 
@@ -1023,7 +1073,9 @@ def pipeline_export_timeline(
                     expand_hops=expand_hops,
                     timeout_seconds=5.0,
                 )
-            except Exception:  # noqa: BLE001
+            except Forbidden:
+                raise
+            except (OSError, TimeoutError, ValueError):
                 exp = {"unavailable": True}
             if not exp.get("unavailable"):
                 mem_source_mode = "exact_export_timeline"
@@ -1118,10 +1170,14 @@ def pipeline_export_timeline(
                     if sid in span_by_id and sid not in seen_sp:
                         seen_sp.add(sid)
                         st_spans.append(span_by_id[sid])
+            st_rec = str(st.get("known_at") or st.get("occurred_end") or "")
+            st_raw_occ = str(st.get("occurred_start") or st_rec)
+            st_norm_occ = _timeline_sort_occurred(st_raw_occ, st_rec)
             merged_timeline.append({
                 "entry_type": "memory_stretch",
-                "occurred_at": st.get("occurred_start") or st.get("known_at") or "",
-                "recorded_at": st.get("known_at") or st.get("occurred_end") or "",
+                "occurred_at": st_norm_occ if st_norm_occ != "9999-99-99" else st_raw_occ,
+                "occurred_start": st.get("occurred_start"),
+                "recorded_at": st_rec,
                 "stretch_id": st.get("stretch_id"),
                 "arc_type": st.get("arc_type") or "",
                 "operator_tags": list(st.get("operator_tags") or []),
@@ -1139,12 +1195,17 @@ def pipeline_export_timeline(
         if gid in covered_by_stretch:
             continue
         b_spans = [span_by_id[sid] for sid in (blk.get("spans") or []) if sid in span_by_id]
+        rec_ts = str(
+            blk.get("timestamp")
+            or ((blk.get("workbench_link") or {}).get("created_at") or "")
+        )
+        raw_occ = str(blk.get("occurred_at_hint") or rec_ts)
+        norm_occ = _timeline_sort_occurred(raw_occ, rec_ts)
         merged_timeline.append({
             "entry_type": "memory_block",
-            "occurred_at": blk.get("occurred_at_hint") or blk.get("timestamp") or (
-                (blk.get("workbench_link") or {}).get("created_at") or ""
-            ),
-            "recorded_at": blk.get("timestamp") or "",
+            "occurred_at": norm_occ if norm_occ != "9999-99-99" else raw_occ,
+            "occurred_at_hint": blk.get("occurred_at_hint"),
+            "recorded_at": rec_ts,
             "global_id": gid,
             "text": blk.get("text") or "",
             "facets": list(blk.get("facets") or []),
@@ -1157,7 +1218,7 @@ def pipeline_export_timeline(
 
     merged_timeline.sort(
         key=lambda item: (
-            str(item.get("occurred_at") or "9999-99-99"),
+            _timeline_sort_occurred(item.get("occurred_at"), item.get("recorded_at")),
             str(item.get("recorded_at") or "9999-99-99"),
             _ENTRY_SORT_RANK.get(str(item.get("entry_type") or ""), 9),
         )

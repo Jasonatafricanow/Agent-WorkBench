@@ -713,6 +713,48 @@ class MemoryBridge:
                 note_kind=note_kind,
             )
 
+    def list_task_slot_sb_ids(
+        self,
+        workspace_id: str,
+        task_id: str,
+        *,
+        artifact_slot: str,
+        memory_user_id: str | None = None,
+        note_kind: str = "deliverable_summary",
+        limit: int = 8,
+    ) -> list[str]:
+        """Return up to `limit` distinct valid `N<k>` SB IDs bound to `(task_id, artifact_slot, note_kind)`
+        newest-first, so cross-task merge coalescing can supersede ALL prior slot conclusions together."""
+        clean_slot = (artifact_slot or "").strip()
+        if not clean_slot:
+            return []
+        clauses = ["workspace_id=?", "task_id=?", "artifact_slot=?"]
+        params: list[Any] = [workspace_id, task_id, clean_slot]
+        if memory_user_id:
+            clauses.append("memory_user_id=?")
+            params.append(memory_user_id)
+        if note_kind:
+            clauses.append("note_kind=?")
+            params.append(note_kind)
+        cap = max(1, min(32, int(limit)))
+        with read_snapshot(self._db) as conn:
+            rows = conn.execute(
+                f"""SELECT sb_global_id FROM task_memory_links
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at DESC, seq_in_entry DESC, rowid DESC LIMIT ?""",
+                (*params, cap * 2),
+            ).fetchall()
+        out: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            cand = str(r["sb_global_id"] or "").strip().upper()
+            if _GLOBAL_SB_ID_RE.match(cand) and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+                if len(out) >= cap:
+                    break
+        return out
+
     def list_task_memory_links(
         self,
         workspace_id: str,

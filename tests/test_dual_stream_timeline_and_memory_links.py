@@ -297,6 +297,7 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         self.assertEqual(d2["result"]["revision"], 2)
         self.assertEqual(d2["result"]["deliverable_slot_memory"]["action"], "updates")
         self.assertEqual(d2["result"]["deliverable_slot_memory"]["superseded_sb_id"], n_slot_v1)
+        n_slot_v2 = d2["result"]["deliverable_slot_memory"]["touched_ids"][0]
         slot_v2_item = self.ts_state.adds[-1]["inline_proposal"]["items"][0]
         self.assertEqual(slot_v2_item["action"], "updates")
         self.assertEqual(slot_v2_item["target_id"], n_slot_v1)
@@ -323,6 +324,18 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         self.assertEqual(st, 200, rep_src)
         n_src = rep_src["result"]["agent_notes_memory"]["touched_ids"][0]
 
+        self.clock_box["now"] = "2026-12-18T13:30:00Z"
+        st, d_src = self._exec_post("/v1/executor/submit_deliverable", {
+            "idempotency_key": "d-src-slot-1",
+            "assignment_id": src_asg,
+            "title": "记忆桥接模块",
+            "artifact_ref": "commit:333cccc",
+            "artifact_slot": "memory-bridge",
+            "summary": "草稿单同槽位交付：补齐离线补发映射回填。",
+        })
+        self.assertEqual(st, 200, d_src)
+        n_src_slot = d_src["result"]["deliverable_slot_memory"]["touched_ids"][0]
+
         self.clock_box["now"] = "2026-12-18T14:00:00Z"
         adds_before_merge = len(self.ts_state.adds)
         st, merged = self._exec_post("/v1/executor/merge_tasks", {
@@ -333,15 +346,26 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         })
         self.assertEqual(st, 200, merged)
         self.assertTrue(merged["result"]["merged"])
-        self.assertEqual(merged["result"]["moved"]["memory_links"], 1)
+        self.assertEqual(merged["result"]["moved"]["memory_links"], 2)
         self.assertTrue(merged["result"]["merge_memory"]["bridged"])
 
         # Verify MR-Mem received a causal `after` merge_bridge (NOT destructive `updates` hiding n_src!)
         merge_add = self.ts_state.adds[adds_before_merge]
         merge_item = merge_add["inline_proposal"]["items"][0]
         self.assertEqual(merge_item["action"], "new")
-        self.assertIn(n_src, merge_item["after"])
+        self.assertIn(n_src_slot, merge_item["after"])
         self.assertEqual(len(merge_item["after"]), 2)
+
+        # Verify coalesced same-slot deliverable supersedes ALL prior slot SBs (both target's AND source's!)
+        slot_upd = merged["result"]["merge_memory"]["coalesced_slot_updates"]
+        self.assertEqual(len(slot_upd), 1)
+        sup_ids = slot_upd[0]["superseded_sb_ids"]
+        self.assertIn(n_slot_v2, sup_ids)
+        self.assertIn(n_src_slot, sup_ids)
+        slot_merge_item = self.ts_state.adds[adds_before_merge + 1]["inline_proposal"]["items"][0]
+        self.assertEqual(slot_merge_item["action"], "updates")
+        self.assertIn(n_slot_v2, slot_merge_item["updates"])
+        self.assertIn(n_src_slot, slot_merge_item["updates"])
 
         # Verify SQL task_memory_links moved n_src to tgt_id while preserving origin_task_id=src_id
         with closing(sqlite3.connect(self.db)) as c:
@@ -400,7 +424,7 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
 
     def test_dual_stream_pipeline_export_timeline_recursive_lineage_redaction_and_markdown(self) -> None:
         # Build a 2-level merge chain: T0 -> T1 -> T2 (main), with notes, slot coalesce, checkpoint & redacted event
-        st, r0 = self._exec_post("/v1/executor/promote_session_task", {
+        _, r0 = self._exec_post("/v1/executor/promote_session_task", {
             "idempotency_key": "exp-p0",
             "title": "草稿 0：早期验证",
             "project_id": "proj-wb",
@@ -417,13 +441,13 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         sb_t0 = r0_rep["result"]["agent_notes_memory"]["touched_ids"][0]
 
         self.clock_box["now"] = "2026-12-18T10:00:00Z"
-        st, r1 = self._exec_post("/v1/executor/promote_session_task", {
+        _, r1 = self._exec_post("/v1/executor/promote_session_task", {
             "idempotency_key": "exp-p1",
             "title": "草稿 1：中期整合",
             "project_id": "proj-wb",
             "session_id": "exp-s1",
         })
-        t1, a1 = r1["result"]["task_id"], r1["result"]["assignment_id"]
+        t1 = r1["result"]["task_id"]
         self.clock_box["now"] = "2026-12-18T10:20:00Z"
         self._exec_post("/v1/executor/merge_tasks", {
             "idempotency_key": "exp-m01",
@@ -440,7 +464,7 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
             )
 
         self.clock_box["now"] = "2026-12-18T11:00:00Z"
-        st, r2 = self._exec_post("/v1/executor/promote_session_task", {
+        _, r2 = self._exec_post("/v1/executor/promote_session_task", {
             "idempotency_key": "exp-p2",
             "title": "主单：全周期合流导出",
             "project_id": "proj-wb",
@@ -448,14 +472,15 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         })
         t2, a2 = r2["result"]["task_id"], r2["result"]["assignment_id"]
         self.clock_box["now"] = "2026-12-18T11:30:00Z"
-        self._exec_post("/v1/executor/checkpoint", {
+        cp_res = self._exec_post("/v1/executor/checkpoint", {
             "idempotency_key": "exp-cp2",
             "assignment_id": a2,
             "next_action": "合入草稿 1 并运行双流导出",
             "completed_steps": ["完成 task_memory_links 迁移"],
             "blockers": [],
-            "agent_notes": "交接避坑：必须递归展开 merged_from* 才能找回二级合流源单事件。",
-        })
+            "agent_notes": "2026-12-18 交接避坑：必须递归展开 merged_from* 才能找回二级合流源单事件。",
+        })[1]
+        sb_cp2 = cp_res["result"]["agent_notes_memory"]["touched_ids"][0]
         self.clock_box["now"] = "2026-12-18T12:00:00Z"
         self._exec_post("/v1/executor/merge_tasks", {
             "idempotency_key": "exp-m12",
@@ -532,7 +557,54 @@ class DualStreamTimelineAndMemoryLinksTests(unittest.TestCase):
         self.assertIn("PT01", md)
         self.assertIn("L_AN_99", md)
 
-        # 3. Project-level export also works for owner actor & historical fuzzy fallback works when no links exist
+        # Verify date-only occurred_at_hint ('2026-12-18') on 11:30 note does NOT jump before 08:00 task creation!
+        tl = res["merged_timeline"]
+        first_created_idx = next(i for i, e in enumerate(tl) if e["entry_type"] == "sql_event" and e["kind"] == "created")
+        cp_note_idx = next(i for i, e in enumerate(tl) if e["entry_type"] == "memory_block" and e["global_id"] == sb_cp2)
+        self.assertGreater(cp_note_idx, first_created_idx)
+        self.assertEqual(tl[cp_note_idx]["occurred_at"], "2026-12-18T11:30:00Z")
+
+        # 3. Historical `as_of` symmetrically filters checkpoints (11:30 checkpoint hidden at 10:30 as_of)
+        st_past, past_resp = self._exec_post("/v1/executor/pipeline_export_timeline", {
+            "task_id": t2,
+            "as_of": "2026-12-18T10:30:00Z",
+            "format": "json",
+        })
+        self.assertEqual(st_past, 200, past_resp)
+        self.assertEqual(past_resp["result"]["sql_skeleton"]["checkpoints"], [])
+
+        # 4. Project-level export resolves merged drafts out of canonical_root_ids & reports merged_source_count=2
+        proj_exact = pipeline_export_timeline(
+            self.db,
+            self.app.memory_bridge,
+            self.owner_actor,
+            {"project_id": "proj-wb", "format": "json"},
+            now=self.clock_box["now"],
+        )
+        self.assertEqual(proj_exact["lineage"]["canonical_root_ids"], [t2])
+        self.assertEqual(proj_exact["stats"]["merged_source_count"], 2)
+
+        # 5. Revoked memory.read grant MUST raise Forbidden (never silently swallowed into unavailable/fuzzy!)
+        from workdesk.errors import Forbidden
+        with write_transaction(self.db) as c:
+            c.execute(
+                "UPDATE memory_context_grants SET revoked_at=? WHERE workspace_id='ws' AND actor_principal_id='owner'",
+                (self.clock_box["now"],),
+            )
+        with self.assertRaises(Forbidden):
+            pipeline_export_timeline(
+                self.db,
+                self.app.memory_bridge,
+                self.owner_actor,
+                {"task_id": t2, "format": "json"},
+                now=self.clock_box["now"],
+            )
+        with write_transaction(self.db) as c:
+            c.execute(
+                "UPDATE memory_context_grants SET revoked_at=NULL WHERE workspace_id='ws' AND actor_principal_id='owner'"
+            )
+
+        # 6. Historical fuzzy fallback works cleanly when no task_memory_links exist
         self.ts_state.fuzzy_search_items = [
             {"global_id": "N888", "z_score": 3.5, "text": "历史遗留任务的语义回溯记忆"}
         ]

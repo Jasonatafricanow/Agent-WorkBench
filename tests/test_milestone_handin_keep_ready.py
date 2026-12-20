@@ -264,7 +264,6 @@ class MilestoneHandinKeepReadyTests(unittest.TestCase):
                 "evidence_type": "reported_third_party",
             }],
         )[0]
-        did = sub["deliverable_id"]
         self.svc.apply(
             actor=self.dev1,
             idempotency_key="rep-rw",
