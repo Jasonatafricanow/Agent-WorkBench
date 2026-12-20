@@ -510,3 +510,720 @@ def pipeline_explain(
             "conclusion": f"任务 {subject_id} 当前状态 {trow['state']}（{trow['close_mode']}），执行器 {cur_exec or '未分配'}（{'在线' if exec_online else '离线/未注册'}）",
             "generated_at": now_ts,
         }
+
+
+_EVENT_KIND_LABELS: dict[str, str] = {
+    "created": "建单",
+    "session_promoted": "会话晋升建单",
+    "task_merged": "合流归档",
+    "task_merged_in": "合入重复单",
+    "state_changed": "状态流转",
+    "progress": "进展汇报",
+    "deliverable_submitted": "提交交付物",
+    "deliverable_registered": "登记交付物",
+    "deliverable_accepted": "签收交付物",
+    "deliverable_rejected": "驳回交付物",
+    "deliverable_rework": "交付物返工",
+    "interactive_confirmed_close": "现场确认直结",
+    "reopen_interactive_close": "老板撤销直结",
+    "handoff": "任务交接",
+    "responsibility_changed": "责任转移",
+}
+
+_ENTRY_SORT_RANK: dict[str, int] = {
+    "sql_event": 0,
+    "checkpoint": 1,
+    "review": 2,
+    "memory_stretch": 3,
+    "memory_block": 4,
+}
+
+
+def _scrub_export_text(text: str) -> str:
+    from .memory_bridge import _SECRET_RE
+
+    return _SECRET_RE.sub("[REDACTED_SECRET]", str(text or ""))
+
+
+def _collect_task_lineage_family(
+    conn,
+    ws: str,
+    seed_task_ids: list[str],
+    *,
+    follow_merged_into: bool = True,
+) -> tuple[list[str], list[str], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Resolve canonical root task(s) and recursively expand all `merged_from*` lineage tasks."""
+    canonical_roots: list[str] = []
+    seen_roots: set[str] = set()
+    for tid in seed_task_ids:
+        cur = tid
+        if follow_merged_into and len(seed_task_ids) == 1:
+            visited_fwd = {cur}
+            while True:
+                ev = conn.execute(
+                    """SELECT after_json FROM task_events
+                       WHERE workspace_id=? AND task_id=? AND kind='task_merged'
+                       ORDER BY recorded_at DESC LIMIT 1""",
+                    (ws, cur),
+                ).fetchone()
+                if ev is None:
+                    break
+                after = _parse_json(ev["after_json"], {})
+                nxt = str(after.get("merged_into") or "").strip() if isinstance(after, dict) else ""
+                if not nxt or nxt in visited_fwd:
+                    break
+                visited_fwd.add(nxt)
+                cur = nxt
+        if cur not in seen_roots:
+            seen_roots.add(cur)
+            canonical_roots.append(cur)
+
+    family_ids: list[str] = list(canonical_roots)
+    seen_family: set[str] = set(canonical_roots)
+    merge_edges: list[dict[str, Any]] = []
+    seen_edge_keys: set[tuple[str, str]] = set()
+    queue = list(canonical_roots)
+    while queue:
+        cur_id = queue.pop(0)
+        rows = conn.execute(
+            """SELECT id, actor_id, reason, after_json, occurred_at, recorded_at
+               FROM task_events
+               WHERE workspace_id=? AND task_id=? AND kind='task_merged_in' AND redacted_at IS NULL
+               ORDER BY recorded_at ASC, rowid ASC""",
+            (ws, cur_id),
+        ).fetchall()
+        for r in rows:
+            after = _parse_json(r["after_json"], {})
+            if not isinstance(after, dict):
+                continue
+            src_id = str(after.get("merged_from") or "").strip()
+            if not src_id:
+                continue
+            ek = (src_id, cur_id)
+            if ek not in seen_edge_keys:
+                seen_edge_keys.add(ek)
+                merge_edges.append({
+                    "from_task_id": src_id,
+                    "to_task_id": cur_id,
+                    "source_title": str(after.get("source_title") or ""),
+                    "at": r["occurred_at"] or r["recorded_at"],
+                    "actor_id": r["actor_id"],
+                    "reason": _scrub_export_text(r["reason"] or ""),
+                    "coalesced_deliverables": list(after.get("coalesced_deliverables") or []),
+                })
+            if src_id not in seen_family:
+                seen_family.add(src_id)
+                family_ids.append(src_id)
+                queue.append(src_id)
+
+    tasks_by_id: dict[str, dict[str, Any]] = {}
+    if family_ids:
+        ph = ",".join("?" for _ in family_ids)
+        for r in conn.execute(
+            f"""SELECT t.id, t.title, t.goal, t.state, t.priority, t.project_id,
+                       p.title AS project_title, t.close_mode, t.step_kind,
+                       t.created_at, t.updated_at, t.completed_at
+                FROM tasks t
+                LEFT JOIN projects p ON p.workspace_id=t.workspace_id AND p.id=t.project_id
+                WHERE t.workspace_id=? AND t.id IN ({ph})""",
+            (ws, *family_ids),
+        ):
+            d = dict(r)
+            d["is_root"] = d["id"] in seen_roots
+            d["is_merged_source"] = d["id"] not in seen_roots
+            tasks_by_id[d["id"]] = d
+    return canonical_roots, family_ids, merge_edges, tasks_by_id
+
+
+def render_timeline_markdown(bundle: dict[str, Any]) -> str:
+    """Render a merged WorkBench SQL + MR-Mem timeline bundle into readable Markdown postmortem."""
+    subj = bundle.get("subject") or {}
+    title = _scrub_export_text(subj.get("title") or subj.get("id") or "开发演进时间线")
+    kind_lbl = "项目全周期开发演进史" if bundle.get("kind") == "project" else "任务开发演进时间线"
+    lines: list[str] = [
+        f"# {kind_lbl}：{title}",
+        "",
+        f"- **标识**：`{subj.get('id', '')}` | **状态**：`{subj.get('state', '')}` | **域隔离**：`{bundle.get('memory_scope', 'work')}`",
+    ]
+    tr = bundle.get("time_range") or {}
+    if tr.get("start") or tr.get("end"):
+        lines.append(f"- **时间跨度**：`{tr.get('start') or '?'}` → `{tr.get('end') or '?'}`")
+    stats = bundle.get("stats") or {}
+    lines.append(
+        f"- **合流统计**：任务族 `{stats.get('family_task_count', 0)}` 单（含合流源单 `{stats.get('merged_source_count', 0)}`）"
+        f" · SQL 事件 `{stats.get('sql_event_count', 0)}` · 交付物 `{stats.get('deliverable_count', 0)}`"
+        f" · MR-Mem 认知段 `{stats.get('stretch_count', 0)}` · 记忆块 `{stats.get('memory_block_count', 0)}`"
+        f"（精确匹配 `{stats.get('exact_memory_links', 0)}`）"
+    )
+
+    lineage = bundle.get("lineage") or {}
+    merge_edges = lineage.get("merge_edges") or []
+    if merge_edges:
+        lines.extend(["", "## 1. 合流溯源链（Merged Lineage）", ""])
+        for me in merge_edges:
+            lines.append(
+                f"- `{me.get('at', '')}`：`{me.get('from_task_id', '')}`（{_scrub_export_text(me.get('source_title', ''))}）"
+                f" → 合入 `{me.get('to_task_id', '')}`"
+                + (f" — {_scrub_export_text(me.get('reason', ''))}" if me.get("reason") else "")
+            )
+
+    dlvs = (bundle.get("sql_skeleton") or {}).get("deliverables") or []
+    if dlvs:
+        lines.extend(["", "## 2. 交付物与槽位叠版史（Deliverables & Revisions）", ""])
+        for d in dlvs:
+            slot_tag = f"槽位 `{d['artifact_slot']}` · " if d.get("artifact_slot") else ""
+            coal = ""
+            acc_ref = str(d.get("acceptance_source_ref") or "")
+            if acc_ref.startswith("coalesced_into:"):
+                coal = f" → `{acc_ref}`"
+            lines.append(
+                f"- **{slot_tag}`v{d.get('revision', 1)}`《{_scrub_export_text(d.get('title', ''))}》** "
+                f"(`{d.get('status', '')}` / `{d.get('task_id', '')}`{coal})"
+                + (f" — `{_scrub_export_text(d.get('artifact_ref', ''))}`" if d.get("artifact_ref") else "")
+            )
+
+    merged = bundle.get("merged_timeline") or []
+    lines.extend(["", "## 3. 双流合流时间线（SQL 骨架 × MR-Mem 血肉）", ""])
+    if not merged:
+        lines.append("_暂无可展示的时间线事件。_")
+    for entry in merged:
+        at = entry.get("occurred_at") or entry.get("recorded_at") or ""
+        etype = entry.get("entry_type")
+        if etype == "sql_event":
+            k = str(entry.get("kind") or "")
+            klbl = _EVENT_KIND_LABELS.get(k, k)
+            actor_s = entry.get("actor_id") or "system"
+            tid = entry.get("task_id") or ""
+            reason = _scrub_export_text(entry.get("reason") or "").strip()
+            lines.append(
+                f"- **`{at}`** · **[SQL · {klbl}]** (`{tid}` / `{actor_s}`)"
+                + (f"：{reason}" if reason else "")
+            )
+        elif etype == "checkpoint":
+            actor_s = entry.get("author_id") or ""
+            nxt = _scrub_export_text(entry.get("next_action") or "").strip()
+            done_steps = entry.get("completed_steps") or []
+            blockers = entry.get("blockers") or []
+            detail = f"下一步：{nxt}" if nxt else ""
+            if done_steps:
+                detail = f"已完成 {len(done_steps)} 项；{detail}".strip("；")
+            if blockers:
+                detail = f"{detail}；阻塞：{', '.join(_scrub_export_text(str(b)) for b in blockers[:3])}".strip("；")
+            lines.append(f"- **`{at}`** · **[SQL · 交接点]** (`{entry.get('task_id', '')}` / `{actor_s}`)：{detail}")
+        elif etype == "review":
+            verdict = entry.get("verdict") or ""
+            tier = entry.get("review_tier") or ""
+            rname = entry.get("reviewer_name") or entry.get("reviewer_principal_id") or "Auto-Reviewer"
+            rsum = _scrub_export_text(entry.get("summary") or "").strip()
+            lines.append(
+                f"- **`{at}`** · **[SQL · 审单 {verdict}/{tier}]** (`{rname}`)"
+                + (f"：{rsum}" if rsum else "")
+            )
+        elif etype == "memory_stretch":
+            arc = entry.get("arc_type") or "STRETCH"
+            sid = entry.get("stretch_id") or ""
+            tags = ", ".join(entry.get("operator_tags") or [])
+            hdr = f"- **`{at}`** · **[MR-Mem 认知弧 `{sid}` · `{arc}`]**"
+            if tags:
+                hdr += f" (`{tags}`)"
+            lines.append(hdr)
+            if entry.get("stretch_summary"):
+                lines.append(f"  - 摘要：{_scrub_export_text(entry['stretch_summary'])}")
+            for lbl, key in (
+                ("Expectation", "slot_expectation"),
+                ("Rupture", "slot_rupture"),
+                ("Diagnosis", "slot_diagnosis"),
+                ("Operator", "slot_operator"),
+            ):
+                val = _scrub_export_text(entry.get(key) or "").strip()
+                if val:
+                    lines.append(f"  - **{lbl}**：{val}")
+            for sp in (entry.get("spans") or [])[:4]:
+                sp_txt = _scrub_export_text(sp.get("full_text") or "").replace("\n", " ").strip()[:240]
+                if sp_txt:
+                    lines.append(f"  - 原始证据 `{sp.get('span_id', '')}`：{sp_txt}")
+        elif etype == "memory_block":
+            gid = entry.get("global_id") or ""
+            conf = entry.get("match_confidence") or "exact"
+            wb_link = entry.get("workbench_link") or {}
+            nk = wb_link.get("note_kind") or "memory"
+            txt = _scrub_export_text(entry.get("text") or "").strip()
+            lines.append(f"- **`{at}`** · **[MR-Mem `{gid}` · `{nk}`/{conf}]**：{txt}")
+            for sp in (entry.get("spans") or [])[:3]:
+                sp_txt = _scrub_export_text(sp.get("full_text") or "").replace("\n", " ").strip()[:240]
+                if sp_txt:
+                    lines.append(f"  - 原始证据 `{sp.get('span_id', '')}`：{sp_txt}")
+
+    mem_flesh = bundle.get("memory_flesh") or {}
+    trees = mem_flesh.get("project_trees") or []
+    if trees:
+        lines.extend(["", "## 4. 关联 MR-Mem 涌现项目树（Project Trees）", ""])
+        for tr_node in trees[:8]:
+            st_cnt = len(tr_node.get("stretch_ids") or [])
+            br_cnt = len(tr_node.get("bridge_link_ids") or [])
+            lines.append(
+                f"- **`{tr_node.get('tree_id', '')}`** {_scrub_export_text(tr_node.get('root_signature', ''))} "
+                f"（{tr_node.get('active_sb_count', 0)} SBs · {st_cnt} 认知段 · {br_cnt} 跨场桥接）"
+            )
+
+    analogies = mem_flesh.get("cross_tree_analogies") or []
+    if not analogies:
+        analogies = [
+            lk for lk in (mem_flesh.get("stretch_links") or [])
+            if lk.get("link_kind") == "SURFACE2_ANALOGY"
+        ]
+    if analogies:
+        lines.extend(["", "## 5. 跨项目结构同构教训（Surface-2 Analogies）", ""])
+        for an in analogies[:8]:
+            rat = _scrub_export_text(an.get("rationale") or "").strip()
+            lid = f"[{an['link_id']}] " if an.get("link_id") else ""
+            lines.append(
+                f"- {lid}`{an.get('stretch_a_id', '')}` ↔ `{an.get('stretch_b_id', '')}` "
+                f"(conf={an.get('confidence', 0)}){'：' + rat if rat else ''}"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def pipeline_export_timeline(
+    database: str | Path,
+    memory_bridge,
+    actor: ActorContext,
+    body: dict[str, Any],
+    *,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Dual-stream development timeline exporter joining WorkBench SQL skeleton (recursive
+    `merged_from*` lineage, `task_events`, `deliverables` with `coalesced_into`, `reviews`,
+    `work_checkpoints`) with MR-Mem `work:*` cognitive flesh (exact `task_memory_links` ->
+    `POST /v1/memory/export_timeline` SBs, raw spans, 4-slot Stretches, ProjectTrees, and
+    cross-project `SURFACE2_ANALOGY` insights)."""
+    now_ts = now or utc_now()
+    ws = actor.workspace_id
+    task_id = str(body.get("task_id") or "").strip()
+    project_id = str(body.get("project_id") or "").strip()
+    if not task_id and not project_id:
+        raise InvalidOperation("task_id or project_id is required", field="task_id")
+
+    fmt = str(body.get("format") or "both").strip().lower()
+    if fmt not in ("json", "markdown", "both"):
+        raise InvalidOperation("format must be json, markdown, or both", field="format")
+
+    include_memory = bool(body.get("include_memory", True))
+    include_spans = bool(body.get("include_spans", True))
+    allow_fuzzy_fallback = bool(body.get("allow_fuzzy_fallback", True))
+    follow_merged_into = bool(body.get("follow_merged_into", True))
+    start_ts = str(body.get("start_ts") or "").strip() or None
+    end_ts = str(body.get("end_ts") or "").strip() or None
+    as_of = str(body.get("as_of") or "").strip() or None
+    expand_hops = max(0, min(2, int(body.get("expand_hops", 1))))
+
+    with closing(connect(database)) as conn:
+        scope = resolve_pipeline_scope(conn, actor, body.get("scope"))
+
+        if task_id:
+            trow = conn.execute(
+                "SELECT id FROM tasks WHERE workspace_id=? AND id=?", (ws, task_id)
+            ).fetchone()
+            if trow is None:
+                raise NotFound("task_id not found")
+            export_kind = "task"
+            seed_ids = [task_id]
+            project_meta = None
+        else:
+            prow = conn.execute(
+                "SELECT id, title, goal, state, created_at, updated_at FROM projects WHERE workspace_id=? AND id=?",
+                (ws, project_id),
+            ).fetchone()
+            if prow is None:
+                raise NotFound("project_id not found")
+            export_kind = "project"
+            project_meta = dict(prow)
+            seed_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM tasks WHERE workspace_id=? AND project_id=? ORDER BY created_at ASC LIMIT 200",
+                    (ws, project_id),
+                )
+            ]
+
+        canonical_roots, family_ids, merge_edges, tasks_by_id = _collect_task_lineage_family(
+            conn, ws, seed_ids, follow_merged_into=follow_merged_into
+        )
+
+        if export_kind == "task":
+            root_task = tasks_by_id.get(canonical_roots[0]) or {}
+            subject = {
+                "id": root_task.get("id", task_id),
+                "requested_task_id": task_id,
+                "title": root_task.get("title", ""),
+                "goal": root_task.get("goal", ""),
+                "state": root_task.get("state", ""),
+                "project_id": root_task.get("project_id"),
+                "project_title": root_task.get("project_title") or "",
+                "close_mode": root_task.get("close_mode") or "standard",
+                "created_at": root_task.get("created_at"),
+                "completed_at": root_task.get("completed_at"),
+            }
+        else:
+            subject = {
+                "id": project_meta["id"],
+                "title": project_meta["title"],
+                "goal": project_meta.get("goal") or "",
+                "state": project_meta.get("state") or "ACTIVE",
+                "created_at": project_meta.get("created_at"),
+                "updated_at": project_meta.get("updated_at"),
+            }
+
+        sql_events: list[dict[str, Any]] = []
+        deliverables: list[dict[str, Any]] = []
+        reviews: list[dict[str, Any]] = []
+        checkpoints: list[dict[str, Any]] = []
+        memory_links: list[dict[str, Any]] = []
+
+        if family_ids:
+            ph = ",".join("?" for _ in family_ids)
+            ev_clauses = [f"workspace_id=?", f"task_id IN ({ph})", "redacted_at IS NULL"]
+            ev_params: list[Any] = [ws, *family_ids]
+            if start_ts:
+                ev_clauses.append("occurred_at >= ?")
+                ev_params.append(start_ts)
+            if end_ts:
+                ev_clauses.append("occurred_at <= ?")
+                ev_params.append(end_ts)
+            if as_of:
+                ev_clauses.append("recorded_at <= ?")
+                ev_params.append(as_of)
+
+            for r in conn.execute(
+                f"""SELECT id, task_id, actor_id, kind, evidence_type, source_ref, channel,
+                           reason, after_json, occurred_at, recorded_at
+                    FROM task_events
+                    WHERE {' AND '.join(ev_clauses)}
+                    ORDER BY occurred_at ASC, recorded_at ASC, rowid ASC LIMIT 1000""",
+                tuple(ev_params),
+            ):
+                tmeta = tasks_by_id.get(r["task_id"]) or {}
+                sql_events.append({
+                    "id": r["id"],
+                    "task_id": r["task_id"],
+                    "task_title": tmeta.get("title") or "",
+                    "actor_id": r["actor_id"],
+                    "kind": r["kind"],
+                    "evidence_type": r["evidence_type"],
+                    "source_ref": r["source_ref"],
+                    "channel": r["channel"],
+                    "reason": _scrub_export_text(r["reason"] or ""),
+                    "after": _parse_json(r["after_json"], {}),
+                    "occurred_at": r["occurred_at"],
+                    "recorded_at": r["recorded_at"],
+                })
+
+            for r in conn.execute(
+                f"""SELECT id, task_id, title, artifact_ref, artifact_slot, revision, status, kind,
+                           risk_tier, acceptance_bucket, acceptance_source_ref, review_status,
+                           rework_count, boss_why, boss_what, boss_blocker, boss_verify,
+                           submitted_at, created_at, updated_at
+                    FROM deliverables
+                    WHERE workspace_id=? AND task_id IN ({ph})
+                    ORDER BY created_at ASC, revision ASC""",
+                (ws, *family_ids),
+            ):
+                d = dict(r)
+                for field in ("title", "artifact_ref", "boss_why", "boss_what", "boss_blocker", "boss_verify"):
+                    if d.get(field):
+                        d[field] = _scrub_export_text(d[field])
+                deliverables.append(d)
+
+            for r in conn.execute(
+                f"""SELECT r.*, p.display_name AS reviewer_name
+                    FROM deliverable_reviews r
+                    LEFT JOIN principals p ON p.id=r.reviewer_principal_id
+                    WHERE r.workspace_id=? AND r.task_id IN ({ph})
+                    ORDER BY r.created_at ASC""",
+                (ws, *family_ids),
+            ):
+                pr = parse_review_row(r)
+                if pr.get("summary"):
+                    pr["summary"] = _scrub_export_text(pr["summary"])
+                reviews.append(pr)
+
+            for r in conn.execute(
+                f"""SELECT id, task_id, author_id, next_action, completed_steps_json,
+                           blockers_json, repo_ref, created_at
+                    FROM work_checkpoints
+                    WHERE workspace_id=? AND task_id IN ({ph})
+                    ORDER BY created_at ASC""",
+                (ws, *family_ids),
+            ):
+                checkpoints.append({
+                    "id": r["id"],
+                    "task_id": r["task_id"],
+                    "author_id": r["author_id"],
+                    "next_action": _scrub_export_text(r["next_action"] or ""),
+                    "completed_steps": [
+                        _scrub_export_text(str(s)) for s in (_parse_json(r["completed_steps_json"], []) or [])
+                    ],
+                    "blockers": [
+                        _scrub_export_text(str(b)) for b in (_parse_json(r["blockers_json"], []) or [])
+                    ],
+                    "repo_ref": r["repo_ref"],
+                    "created_at": r["created_at"],
+                })
+
+            for r in conn.execute(
+                f"""SELECT id, task_id, origin_task_id, entry_id, memory_user_id,
+                           sb_global_id, seq_in_entry, note_kind, artifact_slot, created_at
+                    FROM task_memory_links
+                    WHERE workspace_id=?
+                      AND (task_id IN ({ph}) OR origin_task_id IN ({ph}))
+                    ORDER BY created_at ASC, seq_in_entry ASC, rowid ASC""",
+                (ws, *family_ids, *family_ids),
+            ):
+                memory_links.append(dict(r))
+
+    # Retrieve MR-Mem work:* cognitive flesh (strictly locked to work:* by default)
+    exact_sb_ids: list[str] = []
+    sb_link_meta: dict[str, dict[str, Any]] = {}
+    for ml in memory_links:
+        gid = str(ml.get("sb_global_id") or "").strip().upper()
+        if gid and gid not in sb_link_meta:
+            sb_link_meta[gid] = {
+                "task_id": ml["task_id"],
+                "origin_task_id": ml["origin_task_id"],
+                "note_kind": ml["note_kind"],
+                "artifact_slot": ml["artifact_slot"],
+                "created_at": ml["created_at"],
+            }
+            exact_sb_ids.append(gid)
+
+    mem_blocks: list[dict[str, Any]] = []
+    mem_spans: list[dict[str, Any]] = []
+    mem_stretches: list[dict[str, Any]] = []
+    mem_links_out: list[dict[str, Any]] = []
+    mem_trees: list[dict[str, Any]] = []
+    mem_analogies: list[dict[str, Any]] = []
+    mem_source_mode = "disabled"
+    mem_unavailable = False
+
+    if include_memory and memory_bridge is not None:
+        mem_source_mode = "empty"
+        if exact_sb_ids:
+            try:
+                exp = memory_bridge.export_timeline(
+                    actor,
+                    sb_ids=exact_sb_ids,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    as_of=as_of,
+                    session_kind="work",
+                    include_spans=include_spans,
+                    include_stretches=True,
+                    include_project_tree=True,
+                    expand_hops=expand_hops,
+                    timeout_seconds=5.0,
+                )
+            except Exception:  # noqa: BLE001
+                exp = {"unavailable": True}
+            if not exp.get("unavailable"):
+                mem_source_mode = "exact_export_timeline"
+                mem_blocks = list(exp.get("blocks") or [])
+                mem_spans = list(exp.get("spans") or [])
+                mem_stretches = list(exp.get("stretches") or [])
+                mem_links_out = list(exp.get("stretch_links") or [])
+                mem_trees = list(exp.get("project_trees") or [])
+                mem_analogies = list(exp.get("cross_tree_analogies") or [])
+            else:
+                mem_unavailable = True
+                mem_source_mode = "unavailable"
+        if not mem_blocks and allow_fuzzy_fallback:
+            q_parts = [
+                str(subject.get("project_title") or "").strip(),
+                str(subject.get("title") or "").strip(),
+            ]
+            fuzzy_q = " ".join(p for p in q_parts if p).strip()
+            if fuzzy_q:
+                fuzzy_hits = _search_memory_safe(
+                    memory_bridge, actor, query=fuzzy_q, session_kind="work", limit=8
+                )
+                if fuzzy_hits:
+                    mem_source_mode = "fuzzy_search_fallback"
+                    for it in fuzzy_hits:
+                        raw_gid = str(it.get("id") or "")
+                        clean_gid = raw_gid.split(":", 1)[1] if ":" in raw_gid else raw_gid
+                        mem_blocks.append({
+                            "global_id": clean_gid,
+                            "text": _scrub_export_text(it.get("text") or ""),
+                            "timestamp": "",
+                            "occurred_at_hint": None,
+                            "spans": [],
+                            "facets": [],
+                            "match_confidence": "fuzzy",
+                        })
+
+    span_by_id = {str(sp.get("span_id") or ""): sp for sp in mem_spans if isinstance(sp, dict)}
+    exact_sb_set = set(exact_sb_ids)
+    for blk in mem_blocks:
+        gid = str(blk.get("global_id") or "").upper()
+        if "match_confidence" not in blk:
+            blk["match_confidence"] = "exact" if gid in exact_sb_set else "expanded_1hop"
+        if gid in sb_link_meta:
+            blk["workbench_link"] = sb_link_meta[gid]
+        if blk.get("text"):
+            blk["text"] = _scrub_export_text(blk["text"])
+
+    # Merge SQL skeleton + MR-Mem flesh onto unified dual-time axis
+    merged_timeline: list[dict[str, Any]] = []
+    for ev in sql_events:
+        merged_timeline.append({
+            "entry_type": "sql_event",
+            "occurred_at": ev["occurred_at"] or ev["recorded_at"] or "",
+            "recorded_at": ev["recorded_at"] or "",
+            **ev,
+        })
+    for cp in checkpoints:
+        merged_timeline.append({
+            "entry_type": "checkpoint",
+            "occurred_at": cp["created_at"] or "",
+            "recorded_at": cp["created_at"] or "",
+            **cp,
+        })
+    for rv in reviews:
+        merged_timeline.append({
+            "entry_type": "review",
+            "occurred_at": rv.get("created_at") or "",
+            "recorded_at": rv.get("created_at") or "",
+            **rv,
+        })
+
+    # Multi-SB stretches (or card-bearing stretches) render as rich cognitive arcs; uncovered SBs render directly
+    covered_by_stretch: set[str] = set()
+    blk_by_id = {str(b.get("global_id") or "").upper(): b for b in mem_blocks}
+    for st in mem_stretches:
+        mids = [str(m).upper() for m in (st.get("member_sb_ids") or [])]
+        has_card = bool(
+            (st.get("slot_rupture") or "").strip()
+            or (st.get("slot_operator") or "").strip()
+            or (st.get("stretch_summary") or "").strip()
+        )
+        if len(mids) >= 2 or has_card:
+            covered_by_stretch.update(mids)
+            st_spans: list[dict[str, Any]] = []
+            seen_sp: set[str] = set()
+            for mid in mids:
+                b = blk_by_id.get(mid)
+                if not b:
+                    continue
+                for sid in (b.get("spans") or []):
+                    if sid in span_by_id and sid not in seen_sp:
+                        seen_sp.add(sid)
+                        st_spans.append(span_by_id[sid])
+            merged_timeline.append({
+                "entry_type": "memory_stretch",
+                "occurred_at": st.get("occurred_start") or st.get("known_at") or "",
+                "recorded_at": st.get("known_at") or st.get("occurred_end") or "",
+                "stretch_id": st.get("stretch_id"),
+                "arc_type": st.get("arc_type") or "",
+                "operator_tags": list(st.get("operator_tags") or []),
+                "stretch_summary": _scrub_export_text(st.get("stretch_summary") or ""),
+                "slot_expectation": _scrub_export_text(st.get("slot_expectation") or ""),
+                "slot_rupture": _scrub_export_text(st.get("slot_rupture") or ""),
+                "slot_diagnosis": _scrub_export_text(st.get("slot_diagnosis") or ""),
+                "slot_operator": _scrub_export_text(st.get("slot_operator") or ""),
+                "member_sb_ids": mids,
+                "spans": st_spans,
+            })
+
+    for blk in mem_blocks:
+        gid = str(blk.get("global_id") or "").upper()
+        if gid in covered_by_stretch:
+            continue
+        b_spans = [span_by_id[sid] for sid in (blk.get("spans") or []) if sid in span_by_id]
+        merged_timeline.append({
+            "entry_type": "memory_block",
+            "occurred_at": blk.get("occurred_at_hint") or blk.get("timestamp") or (
+                (blk.get("workbench_link") or {}).get("created_at") or ""
+            ),
+            "recorded_at": blk.get("timestamp") or "",
+            "global_id": gid,
+            "text": blk.get("text") or "",
+            "facets": list(blk.get("facets") or []),
+            "after": list(blk.get("after") or []),
+            "updates": list(blk.get("updates") or []),
+            "match_confidence": blk.get("match_confidence") or "exact",
+            "workbench_link": blk.get("workbench_link"),
+            "spans": b_spans,
+        })
+
+    merged_timeline.sort(
+        key=lambda item: (
+            str(item.get("occurred_at") or "9999-99-99"),
+            str(item.get("recorded_at") or "9999-99-99"),
+            _ENTRY_SORT_RANK.get(str(item.get("entry_type") or ""), 9),
+        )
+    )
+
+    occ_times = [str(it.get("occurred_at") or "") for it in merged_timeline if it.get("occurred_at")]
+    bundle: dict[str, Any] = {
+        "scope": scope,
+        "memory_scope": "work",
+        "kind": export_kind,
+        "subject": subject,
+        "time_range": {
+            "start": min(occ_times) if occ_times else None,
+            "end": max(occ_times) if occ_times else None,
+            "filter_start_ts": start_ts,
+            "filter_end_ts": end_ts,
+            "as_of": as_of,
+        },
+        "lineage": {
+            "canonical_root_ids": canonical_roots,
+            "family_task_ids": family_ids,
+            "merge_edges": merge_edges,
+            "tasks": list(tasks_by_id.values()),
+        },
+        "sql_skeleton": {
+            "events": sql_events,
+            "deliverables": deliverables,
+            "reviews": reviews,
+            "checkpoints": checkpoints,
+        },
+        "memory_flesh": {
+            "source_mode": mem_source_mode,
+            "unavailable": mem_unavailable,
+            "exact_sb_ids": exact_sb_ids,
+            "blocks": mem_blocks,
+            "spans": mem_spans,
+            "stretches": mem_stretches,
+            "stretch_links": mem_links_out,
+            "project_trees": mem_trees,
+            "cross_tree_analogies": mem_analogies,
+        },
+        "merged_timeline": merged_timeline,
+        "stats": {
+            "family_task_count": len(family_ids),
+            "merged_source_count": max(0, len(family_ids) - len(canonical_roots)),
+            "sql_event_count": len(sql_events),
+            "deliverable_count": len(deliverables),
+            "review_count": len(reviews),
+            "checkpoint_count": len(checkpoints),
+            "exact_memory_links": len(exact_sb_ids),
+            "memory_block_count": len(mem_blocks),
+            "stretch_count": len(mem_stretches),
+            "merged_entry_count": len(merged_timeline),
+        },
+        "generated_at": now_ts,
+    }
+    if fmt in ("markdown", "both"):
+        bundle["markdown"] = render_timeline_markdown(bundle)
+    if fmt == "markdown":
+        return {
+            "scope": scope,
+            "memory_scope": "work",
+            "kind": export_kind,
+            "subject": subject,
+            "stats": bundle["stats"],
+            "markdown": bundle["markdown"],
+            "generated_at": now_ts,
+        }
+    return bundle

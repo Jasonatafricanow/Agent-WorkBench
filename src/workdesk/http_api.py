@@ -305,6 +305,13 @@ class WorkbenchApp:
                 ),
                 now=now,
             ),
+            "/v1/pipeline/export_timeline": lambda: __import__("workdesk.pipeline_query", fromlist=["pipeline_export_timeline"]).pipeline_export_timeline(
+                self.db,
+                self.memory_bridge,
+                self.actor(body),
+                body,
+                now=now,
+            ),
             "/v1/statebar/push": lambda: self.statebar_bridge.set_pushed_snapshot(
                 body.get("snapshot") if isinstance(body.get("snapshot"), dict) else body,
                 ttl_seconds=float(body.get("ttl_seconds", 180)),
@@ -446,6 +453,7 @@ class WorkbenchApp:
                                   "/v1/tools/record_credential_use", "/v1/approvals/decide",
                                   "/v1/tools/memory_search", "/v1/tools/memory_write",
                                   "/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
+                                  "/v1/pipeline/export_timeline",
                                   "/v1/triage/full_packet", "/v1/triage/full_submit",
                                   "/v1/executor/runs", "/v1/executor/control"})
 
@@ -510,6 +518,7 @@ class WorkbenchApp:
         if not hmac.compare_digest(header, f"Bearer {self.companion_token}"):
             return False
         if path in ("/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
+                    "/v1/pipeline/export_timeline",
                     "/v1/triage/full_packet", "/v1/triage/full_submit"):
             bot = (body.get("identity") or {}).get("bot_id") or body.get("bot_id")
         elif path.startswith("/v1/tools/") or path in ("/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control"):
@@ -1802,6 +1811,11 @@ class WorkbenchApp:
         task_id: str | None = None,
         assignment_id: str | None = None,
         session_id: str | None = None,
+        note_kind: str = "agent_note",
+        artifact_slot: str | None = None,
+        after_sb_ids: list[str] | tuple[str, ...] | None = None,
+        updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+        auto_chain_task: bool = True,
     ) -> dict[str, Any] | None:
         """Auto-route Agent-facing engineering notes (pitfalls, workarounds, verified commands)
         to MR-Mem `work:*` without polluting owner-facing WorkBench views (Phase 2)."""
@@ -1834,15 +1848,192 @@ class WorkbenchApp:
                 session_kind="work",
                 source_kind="user_authored",
                 facets=["工程避坑"],
+                note_kind=note_kind,
+                artifact_slot=artifact_slot,
+                after_sb_ids=after_sb_ids,
+                updates_sb_ids=updates_sb_ids,
+                auto_chain_task=auto_chain_task,
             )
-            return {
+            out: dict[str, Any] = {
                 "stored": True,
                 "queued": bool(res.get("queued")),
                 "id": res.get("id", ""),
                 "duplicate": bool(res.get("duplicate")),
             }
+            if res.get("touched_ids"):
+                out["touched_ids"] = list(res["touched_ids"])
+            return out
         except WorkbenchError as exc:
             return {"stored": False, "error": str(exc)[:160]}
+
+    def sync_deliverable_slot_memory(
+        self,
+        executor: ActorContext,
+        *,
+        result: dict[str, Any],
+        body: dict[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        """Record or supersede a deliverable slot conclusion in MR-Mem (`updates` on same artifact_slot)."""
+        if not self.memory_bridge.configured or self.memory_bridge.api_mode != "truespan_v41":
+            return None
+        slot = str(result.get("artifact_slot") or "").strip()
+        task_id = str(result.get("task_id") or body.get("task_id") or "").strip()
+        if not slot or not task_id:
+            return None
+        desc = str(
+            body.get("boss_what") or body.get("summary") or result.get("title") or ""
+        ).strip()
+        ref = str(result.get("artifact_ref") or body.get("artifact_ref") or "").strip()
+        rev = int(result.get("revision") or 1)
+        if not desc and not ref:
+            return None
+        from .memory_bridge import _resolve_truespan_scope_user_id
+
+        ts_uid = _resolve_truespan_scope_user_id(executor.workspace_id, session_kind="work")
+        prev_slot_sb = self.memory_bridge.latest_task_sb_id(
+            executor.workspace_id,
+            task_id,
+            memory_user_id=ts_uid,
+            artifact_slot=slot,
+            note_kind="deliverable_summary",
+        )
+        title = str(result.get("title") or body.get("title") or slot).strip()
+        text = f"[交付槽位 {slot} · v{rev} · {title[:80]}] {desc[:900]}"
+        if ref:
+            text = f"{text}（产物引用：{ref[:240]}）"
+        try:
+            res = self.memory_bridge.write(
+                executor,
+                summary=text[:2000],
+                idempotency_key=f"slot:{task_id}:{slot}:v{rev}:{idempotency_key}"[:180],
+                task_id=task_id,
+                assignment_id=result.get("assignment_id") or body.get("assignment_id"),
+                session_id=body.get("session_id"),
+                session_kind="work",
+                source_kind="user_authored",
+                facets=["交付叠版" if prev_slot_sb else "交付结论"],
+                note_kind="deliverable_summary",
+                artifact_slot=slot,
+                updates_sb_ids=[prev_slot_sb] if prev_slot_sb else None,
+                auto_chain_task=not bool(prev_slot_sb),
+            )
+            return {
+                "stored": True,
+                "action": "updates" if prev_slot_sb else "new",
+                "superseded_sb_id": prev_slot_sb,
+                "touched_ids": list(res.get("touched_ids") or []),
+                "queued": bool(res.get("queued")),
+            }
+        except WorkbenchError as exc:
+            return {"stored": False, "error": str(exc)[:160]}
+
+    def sync_merge_memory(
+        self,
+        executor: ActorContext,
+        *,
+        merge_result: dict[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        """Bridge merged task memory lineages in MR-Mem via causal `after` (never destructively
+        hiding source pitfalls via `updates`), plus slot-level `updates` for coalesced deliverables."""
+        if not self.memory_bridge.configured or self.memory_bridge.api_mode != "truespan_v41":
+            return None
+        ctx = merge_result.get("memory_merge_context") or {}
+        src_id = str(merge_result.get("source_task_id") or "").strip()
+        tgt_id = str(merge_result.get("target_task_id") or "").strip()
+        if not src_id or not tgt_id:
+            return None
+        src_sb = ctx.get("src_tail_sb")
+        tgt_sb = ctx.get("tgt_tail_sb")
+        moved_links = int(ctx.get("moved_memory_links") or 0)
+        after_ids: list[str] = []
+        for cand in (src_sb, tgt_sb):
+            if cand and cand not in after_ids:
+                after_ids.append(cand)
+        if not after_ids and moved_links <= 0:
+            return {"bridged": False, "reason": "no_source_memory_links"}
+
+        src_title = str(ctx.get("source_title") or src_id).strip()[:100]
+        tgt_title = str(ctx.get("target_title") or tgt_id).strip()[:100]
+        reason = str(ctx.get("reason") or "重复单合流").strip()[:300]
+        bridge_text = (
+            f"[任务合流桥接] 将任务《{src_title}》({src_id}) 合入主任务《{tgt_title}》({tgt_id})，"
+            f"原任务工程记忆已并入主线保留溯源。合流原因：{reason}"
+        )
+        out: dict[str, Any] = {"bridged": False, "after_sb_ids": list(after_ids)}
+        try:
+            res = self.memory_bridge.write(
+                executor,
+                summary=bridge_text[:2000],
+                idempotency_key=f"merge:{src_id}:{tgt_id}:{idempotency_key}"[:180],
+                task_id=tgt_id,
+                origin_task_id=src_id,
+                session_id=f"merge-{tgt_id}",
+                session_kind="work",
+                source_kind="user_authored",
+                facets=["任务合流"],
+                note_kind="merge_bridge",
+                after_sb_ids=after_ids or None,
+                auto_chain_task=False,
+            )
+            out["bridged"] = True
+            out["queued"] = bool(res.get("queued"))
+            out["touched_ids"] = list(res.get("touched_ids") or [])
+        except WorkbenchError as exc:
+            out["error"] = str(exc)[:160]
+
+        # If merge coalesced any deliverable slots that already had a deliverable_summary SB, supersede cleanly
+        from .memory_bridge import _resolve_truespan_scope_user_id
+
+        ts_uid = _resolve_truespan_scope_user_id(executor.workspace_id, session_kind="work")
+        slot_updates: list[dict[str, Any]] = []
+        for idx, cd in enumerate(merge_result.get("coalesced_deliverables") or []):
+            slot = str(cd.get("artifact_slot") or "").strip()
+            if not slot:
+                continue
+            prev_slot_sb = self.memory_bridge.latest_task_sb_id(
+                executor.workspace_id,
+                tgt_id,
+                memory_user_id=ts_uid,
+                artifact_slot=slot,
+                note_kind="deliverable_summary",
+            )
+            if not prev_slot_sb:
+                continue
+            rev = int(cd.get("new_revision") or 2)
+            c_title = str(cd.get("title") or slot).strip()[:80]
+            c_sum = str(cd.get("summary") or "").strip()[:800]
+            c_ref = str(cd.get("artifact_ref") or "").strip()[:240]
+            stext = f"[合单叠版槽位 {slot} · v{rev} · {c_title}] {c_sum or '已由合入草稿单刷新版本'}"
+            if c_ref:
+                stext = f"{stext}（产物引用：{c_ref}）"
+            try:
+                sres = self.memory_bridge.write(
+                    executor,
+                    summary=stext[:2000],
+                    idempotency_key=f"merge-slot:{tgt_id}:{slot}:v{rev}:{idx}:{idempotency_key}"[:180],
+                    task_id=tgt_id,
+                    origin_task_id=src_id,
+                    session_id=f"merge-{tgt_id}",
+                    session_kind="work",
+                    source_kind="user_authored",
+                    facets=["交付叠版"],
+                    note_kind="deliverable_summary",
+                    artifact_slot=slot,
+                    updates_sb_ids=[prev_slot_sb],
+                    auto_chain_task=False,
+                )
+                slot_updates.append({
+                    "artifact_slot": slot,
+                    "superseded_sb_id": prev_slot_sb,
+                    "touched_ids": list(sres.get("touched_ids") or []),
+                })
+            except WorkbenchError as exc:
+                slot_updates.append({"artifact_slot": slot, "error": str(exc)[:160]})
+        if slot_updates:
+            out["coalesced_slot_updates"] = slot_updates
+        return out
 
     def prewarm_work_memory(
         self,
@@ -2726,6 +2917,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
                 "/v1/executor/find_active_tasks", "/v1/executor/merge_tasks", "/v1/executor/interactive_close",
                 "/v1/executor/pipeline_trace", "/v1/executor/pipeline_explain",
+                "/v1/executor/pipeline_export_timeline",
                 "/v1/executor/full_triage_packet", "/v1/executor/submit_full_triage",
                 "/v1/executor/list_agent_files",
             )
@@ -2808,6 +3000,15 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                 if str(body.get("subject_kind") or "").strip().lower() == "notice"
                                 else None
                             ),
+                            now=app.clock(),
+                        )
+                    elif action == "pipeline_export_timeline":
+                        from .pipeline_query import pipeline_export_timeline
+                        result = pipeline_export_timeline(
+                            app.db,
+                            app.memory_bridge,
+                            executor,
+                            body,
                             now=app.clock(),
                         )
                     elif action == "full_triage_packet":
@@ -2923,9 +3124,29 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                         task_id=result.get("task_id") or body.get("task_id"),
                                         assignment_id=result.get("assignment_id") or body.get("assignment_id"),
                                         session_id=body.get("session_id"),
+                                        note_kind="agent_note",
+                                        artifact_slot=result.get("artifact_slot") or body.get("artifact_slot"),
+                                        auto_chain_task=True,
                                     )
                                     if mem_note is not None:
                                         result["agent_notes_memory"] = mem_note
+                            if action == "submit_deliverable":
+                                slot_mem = app.sync_deliverable_slot_memory(
+                                    executor,
+                                    result=result,
+                                    body=body,
+                                    idempotency_key=key,
+                                )
+                                if slot_mem is not None:
+                                    result["deliverable_slot_memory"] = slot_mem
+                            if action == "merge_tasks":
+                                merge_mem = app.sync_merge_memory(
+                                    executor,
+                                    merge_result=result,
+                                    idempotency_key=key,
+                                )
+                                if merge_mem is not None:
+                                    result["merge_memory"] = merge_mem
                             if action == "submit_review":
                                 rev_issues = result.get("issues") or []
                                 if rev_issues:
@@ -2945,6 +3166,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                         agent_notes=lesson_note,
                                         task_id=result.get("task_id"),
                                         assignment_id=result.get("assignment_id"),
+                                        note_kind="review_lesson",
+                                        auto_chain_task=True,
                                     )
                                     if mem_lesson is not None:
                                         result["review_lesson_memory"] = mem_lesson

@@ -179,6 +179,38 @@ def server(agent):
         return http_call(settings(), agent, "pipeline_explain", payload)
 
     @mcp.tool()
+    def pipeline_export_timeline(
+        task_id: str = "",
+        project_id: str = "",
+        format: str = "both",
+        include_memory: bool = True,
+        include_spans: bool = True,
+        expand_hops: int = 1,
+        start_ts: str = "",
+        end_ts: str = "",
+        as_of: str = "",
+    ) -> dict:
+        """Export a dual-stream development timeline joining WorkBench SQL skeleton (recursive
+        merged_from lineage, events, deliverable slot revisions, reviews, checkpoints) with
+        MR-Mem work:* cognitive flesh (exact task_memory_links -> SBs, raw spans, 4-slot Stretches,
+        ProjectTrees, and cross-project analogies) in JSON and/or Markdown postmortem format."""
+        payload: dict = {
+            "task_id": (task_id or "").strip(),
+            "project_id": (project_id or "").strip(),
+            "format": (format or "both").strip().lower(),
+            "include_memory": bool(include_memory),
+            "include_spans": bool(include_spans),
+            "expand_hops": int(expand_hops),
+        }
+        if (start_ts or "").strip():
+            payload["start_ts"] = start_ts.strip()
+        if (end_ts or "").strip():
+            payload["end_ts"] = end_ts.strip()
+        if (as_of or "").strip():
+            payload["as_of"] = as_of.strip()
+        return http_call(settings(), agent, "pipeline_export_timeline", payload)
+
+    @mcp.tool()
     def full_triage_packet(stale_days: int = 2, limit: int = 25) -> dict:
         """Fetch a full-domain triage packet combining WorkBench open tasks/deliverables + MR-Mem personal:* + Statebar.
         Strictly restricted to owner/secretary or executors granted personal_triage_read (ordinary coding Agents get 403)."""

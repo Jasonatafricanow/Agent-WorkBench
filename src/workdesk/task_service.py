@@ -4719,6 +4719,10 @@ class _Batch:
                     "from_deliverable_id": sd["id"],
                     "into_deliverable_id": tgt_match["id"],
                     "new_revision": new_rev,
+                    "artifact_slot": tgt_match["artifact_slot"] or sd["artifact_slot"],
+                    "title": tgt_match["title"],
+                    "artifact_ref": sd["artifact_ref"],
+                    "summary": sd["boss_what"] or sd["boss_summary"] or tgt_match["boss_what"] or tgt_match["boss_summary"] or "",
                 })
             else:
                 self.c.execute(
@@ -4744,6 +4748,31 @@ class _Batch:
             """UPDATE dependencies SET task_id=? WHERE workspace_id=? AND task_id=?
                  AND COALESCE(related_task_id,'')<>?""",
             (target_id, self.ws, source_id, target_id),
+        ).rowcount
+
+        def _latest_sb_id(tid: str) -> str | None:
+            rows = self.c.execute(
+                """SELECT sb_global_id FROM task_memory_links
+                   WHERE workspace_id=? AND task_id=?
+                   ORDER BY created_at DESC, seq_in_entry DESC, rowid DESC LIMIT 16""",
+                (self.ws, tid),
+            ).fetchall()
+            for r in rows:
+                cand = str(r["sb_global_id"] or "").strip().upper()
+                if len(cand) >= 2 and cand[0] == "N" and cand[1:].isdigit():
+                    return cand
+            return None
+
+        src_tail_sb = _latest_sb_id(source_id)
+        tgt_tail_sb = _latest_sb_id(target_id)
+        moved["memory_links"] = self.c.execute(
+            "UPDATE task_memory_links SET task_id=?, updated_at=? WHERE workspace_id=? AND task_id=?",
+            (target_id, self.now, self.ws, source_id),
+        ).rowcount
+        moved["pending_memory_writes"] = self.c.execute(
+            """UPDATE memory_write_retry SET task_id=?, updated_at=?
+               WHERE workspace_id=? AND task_id=? AND status='pending'""",
+            (target_id, self.now, self.ws, source_id),
         ).rowcount
 
         # Close open wake events and active responsibility on source task
@@ -4787,6 +4816,14 @@ class _Batch:
             "target_task_id": target_id,
             "moved": moved,
             "coalesced_deliverables": coalesced_deliverables,
+            "memory_merge_context": {
+                "source_title": source["title"],
+                "target_title": target["title"],
+                "reason": reason,
+                "src_tail_sb": src_tail_sb,
+                "tgt_tail_sb": tgt_tail_sb,
+                "moved_memory_links": moved["memory_links"],
+            },
             "executor_id": self.actor.principal_id,
         }
 

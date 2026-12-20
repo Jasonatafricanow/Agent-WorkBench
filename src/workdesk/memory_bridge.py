@@ -26,9 +26,10 @@ from .storage import read_snapshot, utc_now, write_transaction
 from .user_context import SqlMemoryGrantChecker
 
 _SECRET_RE = re.compile(
-    r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    r"((?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}|(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}|(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 _EMPTY_META_ID = "meta:no_recorded_evidence"
+_GLOBAL_SB_ID_RE = re.compile(r"^N\d+$", re.IGNORECASE)
 _TRUESPAN_VALID_SOURCE_KINDS = frozenset({
     "user_authored",
     "pasted_external",
@@ -210,25 +211,57 @@ def _chunk_truespan_messages(clean: str) -> list[str]:
     return chunks or [clean]
 
 
+def _normalize_sb_ids(ids: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Normalize and deduplicate valid TrueSpan global SB identifiers (`N<k>`)."""
+    if not ids:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in ids:
+        s = str(raw or "").strip().upper()
+        if s and _GLOBAL_SB_ID_RE.match(s) and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 def _build_truespan_inline_proposal(
     chunks: list[str],
     *,
     facets: list[str] | None = None,
     standing: bool = False,
     occurred_at_hint: str | None = None,
+    after_sb_ids: list[str] | tuple[str, ...] | None = None,
+    updates_sb_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     clean_facets = _normalize_truespan_facets(facets)
+    clean_after = _normalize_sb_ids(after_sb_ids)
+    clean_updates = _normalize_sb_ids(updates_sb_ids)
     items: list[dict[str, Any]] = []
     single = len(chunks) == 1
     for idx, chunk in enumerate(chunks):
         expect_cjk = _cjk_count(chunk) >= 12
         sb_text = _sanitize_truespan_proposal_text(chunk, expect_cjk=expect_cjk)
         occ = _normalize_occurred_at_hint(occurred_at_hint, fallback_text=chunk)
-        item: dict[str, Any] = {
-            "action": "new",
-            "text": sb_text,
-            "standing": bool(standing),
-        }
+        if idx == 0 and clean_updates:
+            item: dict[str, Any] = {
+                "action": "updates",
+                "target_id": clean_updates[0],
+                "updates": list(clean_updates),
+                "text": sb_text,
+                "standing": bool(standing),
+            }
+            extra_after = [aid for aid in clean_after if aid not in clean_updates]
+            if extra_after:
+                item["after"] = extra_after
+        else:
+            item = {
+                "action": "new",
+                "text": sb_text,
+                "standing": bool(standing),
+            }
+            if idx == 0 and clean_after:
+                item["after"] = list(clean_after)
         if single:
             item["anchors"] = ["user"]
         else:
@@ -258,6 +291,8 @@ def _build_truespan_add_payload(
     standing: bool = False,
     occurred_at_hint: str | None = None,
     inline_proposal: dict[str, Any] | None = None,
+    after_sb_ids: list[str] | tuple[str, ...] | None = None,
+    updates_sb_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     eff_source_kind = _normalize_truespan_source_kind(source_kind)
     chunks = _chunk_truespan_messages(clean_summary)
@@ -279,6 +314,8 @@ def _build_truespan_add_payload(
             facets=list(facets) if facets else None,
             standing=standing,
             occurred_at_hint=occurred_at_hint,
+            after_sb_ids=after_sb_ids,
+            updates_sb_ids=updates_sb_ids,
         )
     )
     add_payload: dict[str, Any] = {
@@ -616,6 +653,159 @@ class MemoryBridge:
         self._grants = SqlMemoryGrantChecker(self._db)
         self._writes_since_sleep = 0
 
+    @property
+    def configured(self) -> bool:
+        return bool(self._url and self._token)
+
+    @property
+    def api_mode(self) -> str:
+        return self._api_mode
+
+    @staticmethod
+    def _latest_task_sb_id_conn(
+        conn,
+        *,
+        workspace_id: str,
+        task_id: str,
+        memory_user_id: str | None = None,
+        artifact_slot: str | None = None,
+        note_kind: str | None = None,
+    ) -> str | None:
+        clauses = ["workspace_id=?", "task_id=?"]
+        params: list[Any] = [workspace_id, task_id]
+        if memory_user_id:
+            clauses.append("memory_user_id=?")
+            params.append(memory_user_id)
+        if artifact_slot:
+            clauses.append("artifact_slot=?")
+            params.append(artifact_slot)
+        if note_kind:
+            clauses.append("note_kind=?")
+            params.append(note_kind)
+        rows = conn.execute(
+            f"""SELECT sb_global_id FROM task_memory_links
+                WHERE {' AND '.join(clauses)}
+                ORDER BY created_at DESC, seq_in_entry DESC, rowid DESC LIMIT 16""",
+            tuple(params),
+        ).fetchall()
+        for r in rows:
+            cand = str(r["sb_global_id"] or "").strip().upper()
+            if _GLOBAL_SB_ID_RE.match(cand):
+                return cand
+        return None
+
+    def latest_task_sb_id(
+        self,
+        workspace_id: str,
+        task_id: str,
+        *,
+        memory_user_id: str | None = None,
+        artifact_slot: str | None = None,
+        note_kind: str | None = None,
+    ) -> str | None:
+        with read_snapshot(self._db) as conn:
+            return self._latest_task_sb_id_conn(
+                conn,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                memory_user_id=memory_user_id,
+                artifact_slot=artifact_slot,
+                note_kind=note_kind,
+            )
+
+    def list_task_memory_links(
+        self,
+        workspace_id: str,
+        task_ids: list[str] | tuple[str, ...],
+        *,
+        memory_user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_ids = [str(t or "").strip() for t in task_ids if str(t or "").strip()]
+        if not clean_ids:
+            return []
+        placeholders = ",".join("?" for _ in clean_ids)
+        params: list[Any] = [workspace_id, *clean_ids, *clean_ids]
+        extra = ""
+        if memory_user_id:
+            extra = " AND memory_user_id=?"
+            params.append(memory_user_id)
+        with read_snapshot(self._db) as conn:
+            rows = conn.execute(
+                f"""SELECT id, workspace_id, task_id, origin_task_id, entry_id, memory_user_id,
+                           sb_global_id, seq_in_entry, note_kind, artifact_slot, created_at, updated_at
+                    FROM task_memory_links
+                    WHERE workspace_id=?
+                      AND (task_id IN ({placeholders}) OR origin_task_id IN ({placeholders}))
+                      {extra}
+                    ORDER BY created_at ASC, seq_in_entry ASC, rowid ASC""",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _record_task_memory_links(
+        conn,
+        *,
+        workspace_id: str,
+        task_id: str | None,
+        origin_task_id: str | None,
+        entry_id: str,
+        memory_user_id: str,
+        touched_ids: Any,
+        note_kind: str,
+        artifact_slot: str | None,
+        now: str,
+    ) -> list[str]:
+        clean_tid = (task_id or "").strip()
+        if not clean_tid or not isinstance(touched_ids, (list, tuple)):
+            return []
+        clean_origin = (origin_task_id or clean_tid).strip() or clean_tid
+        clean_kind = (note_kind or "agent_note").strip() or "agent_note"
+        clean_slot = (artifact_slot or "").strip() or None
+        recorded: list[str] = []
+        seen: set[str] = set()
+        for seq, raw_sb in enumerate(touched_ids):
+            sb = str(raw_sb or "").strip()
+            if not sb:
+                continue
+            if _GLOBAL_SB_ID_RE.match(sb):
+                sb = sb.upper()
+            if sb in seen:
+                continue
+            seen.add(sb)
+            link_id = hashlib.sha256(
+                f"{workspace_id}:{memory_user_id}:{sb}".encode("utf-8")
+            ).hexdigest()[:24]
+            conn.execute(
+                """INSERT INTO task_memory_links(
+                     id, workspace_id, task_id, origin_task_id, entry_id, memory_user_id,
+                     sb_global_id, seq_in_entry, note_kind, artifact_slot, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(workspace_id, memory_user_id, sb_global_id) DO UPDATE SET
+                     task_id=excluded.task_id,
+                     entry_id=excluded.entry_id,
+                     seq_in_entry=excluded.seq_in_entry,
+                     note_kind=excluded.note_kind,
+                     artifact_slot=COALESCE(excluded.artifact_slot, task_memory_links.artifact_slot),
+                     updated_at=excluded.updated_at""",
+                (
+                    link_id,
+                    workspace_id,
+                    clean_tid,
+                    clean_origin,
+                    entry_id,
+                    memory_user_id,
+                    sb,
+                    seq,
+                    clean_kind,
+                    clean_slot,
+                    now,
+                    now,
+                ),
+            )
+            recorded.append(sb)
+        return recorded
+
     def _authorize(self, actor: ActorContext, action: str) -> str:
         user_id = f"workbench:{actor.workspace_id}"
         try:
@@ -784,6 +974,12 @@ class MemoryBridge:
         standing: bool = False,
         occurred_at_hint: str | None = None,
         inline_proposal: dict[str, Any] | None = None,
+        note_kind: str = "agent_note",
+        artifact_slot: str | None = None,
+        origin_task_id: str | None = None,
+        after_sb_ids: list[str] | tuple[str, ...] | None = None,
+        updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+        auto_chain_task: bool = False,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.write")
         clean = (summary or "").strip()
@@ -795,6 +991,15 @@ class MemoryBridge:
             raise InvalidOperation("idempotency_key is required (1..180 characters)", field="idempotency_key")
 
         now = self._clock()
+        clean_task_id = (task_id or "").strip() or None
+        clean_origin_task_id = (origin_task_id or clean_task_id or "").strip() or None
+        clean_note_kind = (note_kind or "agent_note").strip() or "agent_note"
+        clean_slot = (artifact_slot or "").strip() or None
+        ts_user_id_for_write = (
+            _resolve_truespan_scope_user_id(actor.workspace_id, session_kind=session_kind)
+            if self._api_mode == "truespan_v41"
+            else user_id
+        )
         digest_id = hashlib.sha256(
             f"{actor.workspace_id}:{actor.principal_id}:{idempotency_key.strip()}".encode("utf-8")
         ).hexdigest()[:24]
@@ -807,7 +1012,8 @@ class MemoryBridge:
         # and reuse stored payload_json on retries so timestamps never drift across retries.
         with write_transaction(self._db) as conn:
             existing = conn.execute(
-                "SELECT status, payload_sha256, payload_json, memory_user_id, created_at "
+                "SELECT status, payload_sha256, payload_json, memory_user_id, created_at, "
+                "task_id, origin_task_id, note_kind, artifact_slot "
                 "FROM memory_write_retry WHERE id=?",
                 (entry_id,),
             ).fetchone()
@@ -826,12 +1032,18 @@ class MemoryBridge:
                         "queued": False,
                         "duplicate": True,
                     }
+                if existing["task_id"] and not clean_task_id:
+                    clean_task_id = existing["task_id"]
+                if existing["origin_task_id"]:
+                    clean_origin_task_id = existing["origin_task_id"]
+                if existing["note_kind"]:
+                    clean_note_kind = existing["note_kind"]
+                if existing["artifact_slot"] and not clean_slot:
+                    clean_slot = existing["artifact_slot"]
                 if self._api_mode == "legacy":
                     add_payload = json.loads(existing["payload_json"])
                 elif self._api_mode == "truespan_v41":
-                    ts_user_id = _resolve_truespan_scope_user_id(
-                        actor.workspace_id, session_kind=session_kind
-                    )
+                    ts_user_id = ts_user_id_for_write
                     add_payload = _to_truespan_add_payload(
                         json.loads(existing["payload_json"]),
                         entry_id=entry_id,
@@ -867,9 +1079,24 @@ class MemoryBridge:
                         }],
                     }
                 elif self._api_mode == "truespan_v41":
-                    ts_user_id = _resolve_truespan_scope_user_id(
-                        actor.workspace_id, session_kind=session_kind
-                    )
+                    ts_user_id = ts_user_id_for_write
+                    eff_after = _normalize_sb_ids(after_sb_ids)
+                    eff_updates = _normalize_sb_ids(updates_sb_ids)
+                    if (
+                        auto_chain_task
+                        and clean_task_id
+                        and not inline_proposal
+                        and not eff_after
+                        and not eff_updates
+                    ):
+                        prev_sb = self._latest_task_sb_id_conn(
+                            conn,
+                            workspace_id=actor.workspace_id,
+                            task_id=clean_task_id,
+                            memory_user_id=ts_user_id,
+                        )
+                        if prev_sb:
+                            eff_after = [prev_sb]
                     add_payload = _build_truespan_add_payload(
                         entry_id=entry_id,
                         window_sha256=hashlib.sha256(
@@ -885,6 +1112,8 @@ class MemoryBridge:
                         standing=standing,
                         occurred_at_hint=occurred_at_hint,
                         inline_proposal=inline_proposal,
+                        after_sb_ids=eff_after or None,
+                        updates_sb_ids=eff_updates or None,
                     )
                 else:
                     ts_ms = _iso_to_unix_ms(now)
@@ -904,8 +1133,9 @@ class MemoryBridge:
                 conn.execute(
                     """INSERT INTO memory_write_retry(
                          id, workspace_id, actor_principal_id, memory_user_id,
-                         payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at
-                       ) VALUES(?,?,?,?,?,?,'pending',0,NULL,?,?)""",
+                         payload_json, payload_sha256, status, attempts, last_error, created_at, updated_at,
+                         task_id, origin_task_id, note_kind, artifact_slot
+                       ) VALUES(?,?,?,?,?,?,'pending',0,NULL,?,?,?,?,?,?)""",
                     (
                         entry_id,
                         actor.workspace_id,
@@ -915,6 +1145,10 @@ class MemoryBridge:
                         current_sha,
                         now,
                         now,
+                        clean_task_id,
+                        clean_origin_task_id,
+                        clean_note_kind,
+                        clean_slot,
                     ),
                 )
 
@@ -926,6 +1160,7 @@ class MemoryBridge:
         status, data = self._post(endpoint, add_payload)
         if status == 200 and data.get("success") is not False:
             self._writes_since_sleep += 1
+            linked_sbs: list[str] = []
             with write_transaction(self._db) as conn:
                 conn.execute(
                     """UPDATE memory_write_retry
@@ -933,6 +1168,19 @@ class MemoryBridge:
                        WHERE id=?""",
                     (now, entry_id),
                 )
+                if self._api_mode == "truespan_v41" and clean_task_id:
+                    linked_sbs = self._record_task_memory_links(
+                        conn,
+                        workspace_id=actor.workspace_id,
+                        task_id=clean_task_id,
+                        origin_task_id=clean_origin_task_id,
+                        entry_id=entry_id,
+                        memory_user_id=str(add_payload.get("user_id") or ts_user_id_for_write),
+                        touched_ids=data.get("touched_ids"),
+                        note_kind=clean_note_kind,
+                        artifact_slot=clean_slot,
+                        now=now,
+                    )
             out = {
                 "executor_id": actor.principal_id,
                 "id": entry_id,
@@ -947,6 +1195,8 @@ class MemoryBridge:
                 out["compile_profile"] = data.get("compile_profile")
                 out["touched_ids"] = data.get("touched_ids", [])
                 out["blocks"] = len(data.get("touched_ids", ()))
+                if linked_sbs:
+                    out["linked_sb_ids"] = linked_sbs
                 if "admission_path" in data:
                     out["admission_path"] = data.get("admission_path")
                 if "compiler_llm_calls" in data:
@@ -1047,6 +1297,22 @@ class MemoryBridge:
                         "UPDATE memory_write_retry SET status='sent', attempts=attempts+1, last_error=NULL, updated_at=? WHERE id=?",
                         (now, rid),
                     )
+                    if self._api_mode == "truespan_v41" and row.get("task_id"):
+                        self._record_task_memory_links(
+                            conn,
+                            workspace_id=row["workspace_id"],
+                            task_id=row.get("task_id"),
+                            origin_task_id=row.get("origin_task_id") or row.get("task_id"),
+                            entry_id=rid,
+                            memory_user_id=str(
+                                add_payload.get("user_id")
+                                or _resolve_truespan_scope_user_id(row["workspace_id"])
+                            ),
+                            touched_ids=data.get("touched_ids"),
+                            note_kind=row.get("note_kind") or "agent_note",
+                            artifact_slot=row.get("artifact_slot"),
+                            now=now,
+                        )
                     sent.append(rid)
                 elif (400 <= status < 500) or (row["attempts"] + 1 >= 20):
                     conn.execute(
@@ -1089,4 +1355,82 @@ class MemoryBridge:
             "unavailable": True,
             "status": status,
             "error": data.get("error", status),
+        }
+
+    def export_timeline(
+        self,
+        actor: ActorContext,
+        *,
+        sb_ids: list[str] | tuple[str, ...] | None = None,
+        tree_id: str | None = None,
+        start_ts: str | None = None,
+        end_ts: str | None = None,
+        as_of: str | None = None,
+        session_kind: str | None = "work",
+        include_spans: bool = True,
+        include_stretches: bool = True,
+        include_project_tree: bool = True,
+        expand_hops: int = 1,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Direct zero-LLM read-only lookup of exact SB blocks, raw spans, stretches, and project trees
+        via MR-Mem `POST /v1/memory/export_timeline` (fail-soft when offline or unsupported)."""
+        user_id = self._authorize(actor, "memory.read")
+        if self._api_mode != "truespan_v41":
+            return {
+                "executor_id": actor.principal_id,
+                "memory_user_id": user_id,
+                "unavailable": True,
+                "reason": "mode_not_truespan_v41",
+                "blocks": [],
+                "spans": [],
+                "stretches": [],
+                "stretch_links": [],
+                "project_trees": [],
+            }
+        ts_user_id = _resolve_truespan_scope_user_id(
+            actor.workspace_id, session_kind=session_kind
+        )
+        req_body: dict[str, Any] = {
+            "user_id": ts_user_id,
+            "include_spans": bool(include_spans),
+            "include_stretches": bool(include_stretches),
+            "include_project_tree": bool(include_project_tree),
+            "expand_hops": max(0, min(2, int(expand_hops))),
+        }
+        clean_sbs = _normalize_sb_ids(sb_ids)
+        if clean_sbs:
+            req_body["sb_ids"] = clean_sbs
+        if tree_id and str(tree_id).strip():
+            req_body["tree_id"] = str(tree_id).strip()
+        if start_ts and str(start_ts).strip():
+            req_body["start_ts"] = str(start_ts).strip()
+        if end_ts and str(end_ts).strip():
+            req_body["end_ts"] = str(end_ts).strip()
+        if as_of and str(as_of).strip():
+            req_body["as_of"] = str(as_of).strip()
+        status, data = self._post(
+            "/v1/memory/export_timeline",
+            req_body,
+            timeout_seconds=timeout_seconds,
+        )
+        if status == 200 and isinstance(data, dict):
+            return {
+                "executor_id": actor.principal_id,
+                "memory_user_id": ts_user_id,
+                "engine_mode": "truespan_v41",
+                "unavailable": False,
+                **data,
+            }
+        return {
+            "executor_id": actor.principal_id,
+            "memory_user_id": ts_user_id,
+            "unavailable": True,
+            "status": status,
+            "error": data.get("error", status) if isinstance(data, dict) else status,
+            "blocks": [],
+            "spans": [],
+            "stretches": [],
+            "stretch_links": [],
+            "project_trees": [],
         }
