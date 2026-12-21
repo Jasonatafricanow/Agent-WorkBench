@@ -249,6 +249,21 @@ class WorkbenchApp:
                 self.actor(body), query=body.get("query", ""), limit=int(body.get("limit", 5)),
                 mode=body.get("mode", "auto"),
                 include_spans=bool(body.get("include_spans", False))),
+            "/v1/tools/memory_tree": lambda: self.memory_bridge.tree_mount(
+                self.actor(body),
+                scope=body.get("scope"),
+                profile_mode=str(body.get("profile_mode") or "work"),
+                stable_key=body.get("stable_key"),
+                module_hints=body.get("module_hints"),
+                query=str(body.get("query") or ""),
+                include_analogies=bool(body.get("include_analogies", True)),
+                include_frontier=bool(body.get("include_frontier", True)),
+                include_tentative_run_id=body.get("include_tentative_run_id"),
+                max_contracts=int(body.get("max_contracts", 12)),
+                max_scars=int(body.get("max_scars", 8)),
+                max_frontier=int(body.get("max_frontier", 6)),
+                as_of=body.get("as_of"),
+            ),
             "/v1/tools/memory_write": lambda: self.memory_bridge.write(
                 self.actor(body), summary=body.get("summary", ""), idempotency_key=body["idempotency_key"],
                 task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
@@ -258,6 +273,9 @@ class WorkbenchApp:
                 standing=bool(body.get("standing", False)),
                 occurred_at_hint=body.get("occurred_at_hint"),
                 inline_proposal=body.get("inline_proposal"),
+                after_sb_ids=body.get("after_sb_ids"),
+                updates_sb_ids=body.get("updates_sb_ids"),
+                contradicts_sb_ids=body.get("contradicts_sb_ids"),
             ),
             "/v1/timers/fire": lambda: fire_due(self.db, now=now),
             "/v1/notices/sweep": lambda: __import__("workdesk.notices", fromlist=["sweep"]).sweep(self.db, now=now),
@@ -660,6 +678,13 @@ class WorkbenchApp:
                     "feedback": feedback, "evidence_type": "explicit_user",
                     "source_ref": f"owner-web:{form.get('nonce', '')}", "reason": feedback,
                 }])
+                self.sync_deliverable_decision_memory(
+                    self.owner_actor,
+                    task_id=row["task_id"],
+                    decision="rejected",
+                    reason=feedback,
+                    idempotency_key=f"owner-rewake:{form.get('nonce', '')}",
+                )
                 return "已标记旧运行异常并重新唤醒 Agent"
             self.dispatcher.settle(ws, event_id, HostOutcome(status, f"owner-web:{form.get('nonce', '')}"))
             return "已核实完成" if status == "completed" else "已核实失败"
@@ -788,6 +813,14 @@ class WorkbenchApp:
                         idempotency_key=f"owner:bulk-acc:{r['id']}:{nonce}:{idx}",
                         operations=bulk_ops,
                     )
+                    self.sync_deliverable_decision_memory(
+                        self.owner_actor,
+                        deliverable_id=r["id"],
+                        task_id=r["task_id"],
+                        decision="approved",
+                        reason="主人批量验收通过",
+                        idempotency_key=f"owner:bulk-acc:{r['id']}:{nonce}:{idx}",
+                    )
                 done_n += 1
             if mode == "supersede":
                 return f"已批量归档 {done_n} 条待验收单（未拉起 Agent）"
@@ -881,6 +914,14 @@ class WorkbenchApp:
                                     "source_ref": f"owner-web:triage-apply:{rid}",
                                 },
                             ],
+                        )
+                        self.sync_deliverable_decision_memory(
+                            self.owner_actor,
+                            deliverable_id=row["id"],
+                            task_id=row["task_id"],
+                            decision="approved",
+                            reason=why,
+                            idempotency_key=f"owner:trg-acc:{rid}:{did}:{nonce}:{idx}",
                         )
                     applied_n += 1
                 except WorkbenchError:
@@ -1311,6 +1352,14 @@ class WorkbenchApp:
                     "op": "owner_confirm_and_close", "deliverable_id": did, **base,
                     "reason": reason or ("手机端确认阶段交付（保留待办）" if int(drow["keep_open"] or 0) == 1 else "手机端一键确认收货并结案"),
                 }])[0]
+                self.sync_deliverable_decision_memory(
+                    self.owner_actor,
+                    deliverable_id=did,
+                    task_id=drow["task_id"],
+                    decision="approved",
+                    reason=reason or "验收通过并晋升项目契约",
+                    idempotency_key=f"mobile-approve:{did}:{key}",
+                )
                 return {"ok": True, "action": action, "deliverable_id": did,
                         "task_id": res.get("task_id"), "closed": bool(res.get("closed")),
                         "kept_ready": bool(res.get("kept_ready")),
@@ -1339,6 +1388,14 @@ class WorkbenchApp:
                 })
             if ops_sign:
                 self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops_sign)
+            self.sync_deliverable_decision_memory(
+                self.owner_actor,
+                deliverable_id=did,
+                task_id=drow["task_id"],
+                decision="approved",
+                reason=reason or "主人拍板签收并晋升项目契约",
+                idempotency_key=f"mobile-signoff:{did}:{key}",
+            )
             out_state = "DONE" if will_close else ("READY" if is_milestone and int(other_open or 0) == 0 and drow["state"] not in ("DONE", "CANCELLED") else drow["state"])
             return {"ok": True, "action": action, "deliverable_id": did,
                     "task_id": drow["task_id"], "closed": will_close,
@@ -1377,6 +1434,14 @@ class WorkbenchApp:
                 },
             ]
             self.tasks.apply(actor=self.owner_actor, idempotency_key=key, operations=ops_rej)
+            self.sync_deliverable_decision_memory(
+                self.owner_actor,
+                deliverable_id=did,
+                task_id=drow["task_id"],
+                decision="rejected",
+                reason=feedback,
+                idempotency_key=f"mobile-reject:{did}:{key}",
+            )
             return {"ok": True, "action": action, "deliverable_id": did,
                     "task_id": drow["task_id"], "today": self.mobile_today()}
         if action == "supersede_task":
@@ -1822,10 +1887,19 @@ class WorkbenchApp:
         artifact_slot: str | None = None,
         after_sb_ids: list[str] | tuple[str, ...] | None = None,
         updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+        contradicts_sb_ids: list[str] | tuple[str, ...] | None = None,
         auto_chain_task: bool = True,
+        tentative: bool | None = None,
+        standing: bool = False,
+        facets: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         """Auto-route Agent-facing engineering notes (pitfalls, workarounds, verified commands)
-        to MR-Mem `work:*` without polluting owner-facing WorkBench views (Phase 2)."""
+        to MR-Mem `work:*` without polluting owner-facing WorkBench views (Phase 2 / PT-6).
+
+        Mid-flight subagent notes (`report`/`checkpoint`/`handoff`/`submit_deliverable`) default to
+        `source_kind="tool_log"` with a `br:t:<run_key>` tentative branch tag so parallel subagents
+        never contaminate each other's trunk contracts before review/approval.
+        """
         clean_notes = str(agent_notes or "").strip()
         if not clean_notes:
             return None
@@ -1843,6 +1917,26 @@ class WorkbenchApp:
                     head = f"{proj} / {row['title']}" if proj else str(row["title"])
                     prefix = f"[工程避坑记忆 · {head[:120]}]\n"
         body_text = (prefix + clean_notes)[:2000]
+        is_tentative = (
+            bool(tentative)
+            if tentative is not None
+            else (action in ("report", "checkpoint", "handoff", "submit_deliverable"))
+        )
+        if is_tentative and not updates_sb_ids and not contradicts_sb_ids:
+            from .memory_bridge import format_tentative_branch_facet
+
+            eff_source_kind = "tool_log"
+            run_seed = str(assignment_id or session_id or task_id or idempotency_key or "").strip()
+            br_tag = format_tentative_branch_facet(run_seed)
+            base_facets = list(facets) if facets else ["工程避坑"]
+            eff_facets = [*base_facets, br_tag] if br_tag else base_facets
+        else:
+            eff_source_kind = "user_authored"
+            eff_facets = (
+                list(facets)
+                if facets
+                else (["审单避坑"] if note_kind == "review_lesson" else ["工程避坑"])
+            )
         try:
             res = self.memory_bridge.write(
                 executor,
@@ -1853,12 +1947,14 @@ class WorkbenchApp:
                 session_id=session_id,
                 source_ref=f"workdesk://{executor.workspace_id}/tasks/{task_id or 'adhoc'}/agent_notes",
                 session_kind="work",
-                source_kind="user_authored",
-                facets=["工程避坑"],
+                source_kind=eff_source_kind,
+                facets=eff_facets,
+                standing=standing,
                 note_kind=note_kind,
                 artifact_slot=artifact_slot,
                 after_sb_ids=after_sb_ids,
                 updates_sb_ids=updates_sb_ids,
+                contradicts_sb_ids=contradicts_sb_ids,
                 auto_chain_task=auto_chain_task,
             )
             out: dict[str, Any] = {
@@ -1866,12 +1962,133 @@ class WorkbenchApp:
                 "queued": bool(res.get("queued")),
                 "id": res.get("id", ""),
                 "duplicate": bool(res.get("duplicate")),
+                "tentative": bool(eff_source_kind == "tool_log"),
             }
             if res.get("touched_ids"):
                 out["touched_ids"] = list(res["touched_ids"])
             return out
         except WorkbenchError as exc:
             return {"stored": False, "error": str(exc)[:160]}
+
+    def sync_deliverable_decision_memory(
+        self,
+        actor: ActorContext,
+        *,
+        task_id: str | None,
+        decision: str,
+        deliverable_id: str | None = None,
+        reason: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any] | None:
+        """Promote approved drafts into MR-Mem `contracts` via `updates`, or turn rejected/reworked
+        attempts into `scars` via `contradicts` (fail-soft, never blocks approval/rejection)."""
+        if not self.memory_bridge.configured or self.memory_bridge.api_mode != "truespan_v41":
+            return None
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid or decision not in ("approved", "rejected"):
+            return None
+        try:
+            with closing(connect(self.db)) as conn:
+                trow = conn.execute(
+                    """SELECT t.title, p.title AS project_name FROM tasks t
+                       LEFT JOIN projects p ON p.workspace_id=t.workspace_id AND p.id=t.project_id
+                       WHERE t.workspace_id=? AND t.id=?""",
+                    (actor.workspace_id, clean_tid),
+                ).fetchone()
+                drow = None
+                if deliverable_id:
+                    drow = conn.execute(
+                        "SELECT * FROM deliverables WHERE workspace_id=? AND id=?",
+                        (actor.workspace_id, str(deliverable_id).strip()),
+                    ).fetchone()
+        except sqlite3.Error as exc:
+            return {"stored": False, "error": str(exc)[:160]}
+        if trow is None:
+            return None
+
+        from .memory_bridge import _resolve_truespan_scope_user_id
+
+        ts_uid = _resolve_truespan_scope_user_id(actor.workspace_id, session_kind="work")
+        dmap = dict(drow) if drow is not None else {}
+        slot = str(dmap.get("artifact_slot") or "").strip() or None
+        draft_sbs = self.memory_bridge.list_task_sb_ids(
+            actor.workspace_id,
+            clean_tid,
+            memory_user_id=ts_uid,
+            note_kinds=("agent_note", "deliverable_summary"),
+            limit=8,
+        )
+        proj = str(trow["project_name"] or "").strip()
+        head = f"{proj} / {trow['title']}" if proj else str(trow["title"])
+        d_title = str(dmap.get("title") or "").strip()
+        d_sum = str(dmap.get("boss_what") or dmap.get("boss_summary") or dmap.get("summary") or "").strip()
+        d_ref = str(dmap.get("artifact_ref") or "").strip()
+        clean_reason = str(reason or "").strip()
+
+        if decision == "approved":
+            detail = d_sum or d_title or clean_reason or "交付验收通过"
+            if d_ref:
+                detail = f"{detail}（产物引用：{d_ref[:200]}）"
+            text = f"[验收契约 · {head[:100]}] {detail[:1200]}"
+            try:
+                res = self.memory_bridge.write(
+                    actor,
+                    summary=text[:2000],
+                    idempotency_key=f"decision:approved:{clean_tid}:{deliverable_id or 'task'}:{idempotency_key}"[:180],
+                    task_id=clean_tid,
+                    session_id=f"decision-{clean_tid}",
+                    session_kind="work",
+                    source_kind="user_authored",
+                    facets=["验收契约"],
+                    standing=True,
+                    note_kind="approved_contract",
+                    artifact_slot=slot,
+                    updates_sb_ids=draft_sbs or None,
+                    auto_chain_task=False,
+                )
+                return {
+                    "stored": True,
+                    "decision": "approved",
+                    "action": "updates" if draft_sbs else "new",
+                    "promoted_sb_ids": draft_sbs,
+                    "touched_ids": list(res.get("touched_ids") or []),
+                    "queued": bool(res.get("queued")),
+                }
+            except WorkbenchError as exc:
+                return {"stored": False, "decision": "approved", "error": str(exc)[:160]}
+
+        # decision == "rejected": emit `contradicts` against draft SBs (or `br:x` when no draft SB exists)
+        detail = clean_reason or d_sum or "交付被打回返工"
+        if d_title:
+            detail = f"{d_title}：{detail}"
+        text = f"[打回教训 · {head[:100]}] {detail[:1200]}"
+        rej_facets = ["打回教训"] if draft_sbs else ["打回教训", "br:x"]
+        try:
+            res = self.memory_bridge.write(
+                actor,
+                summary=text[:2000],
+                idempotency_key=f"decision:rejected:{clean_tid}:{deliverable_id or 'task'}:{idempotency_key}"[:180],
+                task_id=clean_tid,
+                session_id=f"decision-{clean_tid}",
+                session_kind="work",
+                source_kind="user_authored",
+                facets=rej_facets,
+                standing=False,
+                note_kind="review_lesson",
+                artifact_slot=slot,
+                contradicts_sb_ids=draft_sbs or None,
+                auto_chain_task=False,
+            )
+            return {
+                "stored": True,
+                "decision": "rejected",
+                "action": "contradicts" if draft_sbs else "abandoned",
+                "falsified_sb_ids": draft_sbs,
+                "touched_ids": list(res.get("touched_ids") or []),
+                "queued": bool(res.get("queued")),
+            }
+        except WorkbenchError as exc:
+            return {"stored": False, "decision": "rejected", "error": str(exc)[:160]}
 
     def sync_deliverable_slot_memory(
         self,
@@ -2044,17 +2261,75 @@ class WorkbenchApp:
             out["coalesced_slot_updates"] = slot_updates
         return out
 
-    def prewarm_work_memory(
+    @staticmethod
+    def _extract_module_hints_from_text(text: str) -> list[str]:
+        """Extract code path & module identifier hints from task title/goal/project text."""
+        if not text:
+            return []
+        found: list[str] = []
+        for pat in (
+            r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8}",
+            r"\b[A-Za-z_][A-Za-z0-9_]{2,}\.(?:py|ts|tsx|js|mjs|go|rs|sql|md)\b",
+        ):
+            for m in re.findall(pat, text):
+                if m not in found:
+                    found.append(m)
+        return found[:12]
+
+    @staticmethod
+    def _format_tree_mount_hints(tree_res: dict[str, Any], *, limit: int) -> list[dict[str, Any]]:
+        """Project a matched `/v1/memory/tree` response into prioritized `memory_hints`."""
+        hints: list[dict[str, Any]] = []
+        mg = tree_res.get("module_guardrails") or {}
+        rga = tree_res.get("repo_guardrails_and_analogies") or {}
+        for sop in mg.get("sops") or ():
+            if not isinstance(sop, dict):
+                continue
+            rtag = " [RATCHET]" if sop.get("ratchet_candidate") else ""
+            txt = f"[SOP{rtag}] avoid={sop.get('anti_pattern', '')} -> guard={sop.get('required_guard', '')}"
+            hints.append({"id": str(sop.get("sop_id") or ""), "text": txt[:400], "score": 5.0, "slot": "module_sop"})
+        for sc in mg.get("scars") or ():
+            if not isinstance(sc, dict):
+                continue
+            txt = f"[SCAR] 避坑={sc.get('rupture_summary', '')} -> 守卫={sc.get('guard_summary', '')}"
+            hints.append({"id": str(sc.get("scar_id") or ""), "text": txt[:400], "score": 4.5, "slot": "scar"})
+        for sop in rga.get("repo_sops") or ():
+            if not isinstance(sop, dict):
+                continue
+            rtag = " [RATCHET]" if sop.get("ratchet_candidate") else ""
+            txt = f"[REPO_SOP{rtag}] avoid={sop.get('anti_pattern', '')} -> guard={sop.get('required_guard', '')}"
+            hints.append({"id": str(sop.get("sop_id") or ""), "text": txt[:400], "score": 4.0, "slot": "repo_sop"})
+        for an in rga.get("cross_tree_analogies") or ():
+            if not isinstance(an, dict):
+                continue
+            txt = f"[ANALOGY] {an.get('rationale', '')}"
+            hints.append({"id": str(an.get("link_id") or ""), "text": txt[:400], "score": 3.5, "slot": "analogy"})
+        for c in tree_res.get("trunk_contracts") or ():
+            if not isinstance(c, dict):
+                continue
+            tag = "STANDING" if c.get("standing") else "CONTRACT"
+            txt = f"[{tag}] {c.get('text', '')}"
+            hints.append({"id": str(c.get("global_id") or ""), "text": txt[:400], "score": 3.0, "slot": "contract"})
+        for fr in tree_res.get("active_frontier") or ():
+            if not isinstance(fr, dict):
+                continue
+            txt = f"[FRONTIER] {fr.get('text', '')}"
+            hints.append({"id": str(fr.get("global_id") or ""), "text": txt[:400], "score": 2.0, "slot": "frontier"})
+        return hints[:limit]
+
+    def prewarm_work_memory_bundle(
         self,
         executor: ActorContext,
         *,
         task_id: str | None,
         limit: int = 4,
-    ) -> list[dict[str, Any]]:
-        """Auto-recall Top-K project/task engineering pitfalls from MR-Mem `work:*` on claim/resume.
-        Never blocks or raises when MR-Mem is offline, slow, or ungranted."""
+        module_hints: list[str] | tuple[str, ...] | None = None,
+        include_tentative_run_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Auto-mount ProjectTree v2 (`/v1/memory/tree`) on claim/resume with fail-soft fallback
+        to `/v1/memory/search`. Never blocks or raises when MR-Mem is offline, slow, or ungranted."""
         if not task_id:
-            return []
+            return [], None
         try:
             with closing(connect(self.db)) as conn:
                 row = conn.execute(
@@ -2064,30 +2339,53 @@ class WorkbenchApp:
                     (executor.workspace_id, task_id),
                 ).fetchone()
         except Exception:  # noqa: BLE001
-            return []
+            return [], None
         if row is None:
-            return []
+            return [], None
         parts = [str(row["project_name"] or "").strip(), str(row["title"] or "").strip()]
         goal_snip = " ".join(str(row["goal"] or "").split())[:120]
         if goal_snip:
             parts.append(goal_snip)
         query = " ".join(p for p in parts if p).strip()[:400]
         if not query:
-            return []
+            return [], None
+
+        eff_limit = max(1, min(12, int(limit)))
+        if self.memory_bridge.api_mode == "truespan_v41":
+            inferred_hints = list(module_hints) if module_hints else self._extract_module_hints_from_text(
+                f"{row['project_name'] or ''} {row['title'] or ''} {row['goal'] or ''}"
+            )
+            try:
+                tree_res = self.memory_bridge.tree_mount(
+                    executor,
+                    profile_mode="work",
+                    module_hints=inferred_hints or None,
+                    query=query,
+                    include_tentative_run_id=include_tentative_run_id,
+                    session_kind="work",
+                    timeout_seconds=2.5,
+                )
+            except Exception:  # noqa: BLE001
+                tree_res = {"unavailable": True, "matched": False}
+            if not tree_res.get("unavailable") and tree_res.get("matched"):
+                tree_hints = self._format_tree_mount_hints(tree_res, limit=eff_limit)
+                if tree_hints:
+                    return tree_hints, tree_res
+
         try:
             res = self.memory_bridge.search(
                 executor,
                 query=query,
-                limit=max(1, min(6, int(limit))),
+                limit=max(1, min(6, eff_limit)),
                 session_kind="work",
                 timeout_seconds=2.5,
             )
         except Exception:  # noqa: BLE001
-            return []
+            return [], None
         if res.get("unavailable"):
-            return []
+            return [], None
         hints: list[dict[str, Any]] = []
-        for item in (res.get("items") or [])[:limit]:
+        for item in (res.get("items") or [])[:eff_limit]:
             if not isinstance(item, dict):
                 continue
             txt = str(item.get("text") or item.get("summary") or "").strip()
@@ -2098,6 +2396,18 @@ class WorkbenchApp:
                 "text": txt[:400],
                 "score": item.get("z_score", item.get("score", 0.0)),
             })
+        return hints, None
+
+    def prewarm_work_memory(
+        self,
+        executor: ActorContext,
+        *,
+        task_id: str | None,
+        limit: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Auto-recall Top-K project/task engineering guardrails via `/v1/memory/tree` (with fail-soft
+        fallback to `/v1/memory/search`). Never blocks or raises when MR-Mem is offline or slow."""
+        hints, _ = self.prewarm_work_memory_bundle(executor, task_id=task_id, limit=limit)
         return hints
 
     def mobile_architecture(self) -> dict[str, Any]:
@@ -2921,7 +3231,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/roster", "/v1/executor/handoff", "/v1/executor/delegate", "/v1/executor/checkpoint",
                 "/v1/executor/heartbeat", "/v1/executor/ask_human", "/v1/executor/request_approval",
                 "/v1/executor/submit_deliverable", "/v1/executor/submit_review", "/v1/executor/submit_triage",
-                "/v1/executor/memory_search", "/v1/executor/memory_write",
+                "/v1/executor/memory_search", "/v1/executor/memory_tree", "/v1/executor/memory_write",
                 "/v1/executor/task_query", "/v1/executor/apply_approved_ops",
                 "/v1/executor/resume_task", "/v1/executor/promote_session_task",
                 "/v1/executor/find_active_tasks", "/v1/executor/merge_tasks", "/v1/executor/interactive_close",
@@ -2958,6 +3268,22 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             limit=int(body.get("limit", 5)), mode=body.get("mode", "auto"),
                             include_spans=bool(body.get("include_spans", False)),
                         )
+                    elif action == "memory_tree":
+                        result = app.memory_bridge.tree_mount(
+                            executor,
+                            scope=body.get("scope"),
+                            profile_mode=str(body.get("profile_mode") or "work"),
+                            stable_key=body.get("stable_key"),
+                            module_hints=body.get("module_hints"),
+                            query=str(body.get("query") or ""),
+                            include_analogies=bool(body.get("include_analogies", True)),
+                            include_frontier=bool(body.get("include_frontier", True)),
+                            include_tentative_run_id=body.get("include_tentative_run_id"),
+                            max_contracts=int(body.get("max_contracts", 12)),
+                            max_scars=int(body.get("max_scars", 8)),
+                            max_frontier=int(body.get("max_frontier", 6)),
+                            as_of=body.get("as_of"),
+                        )
                     elif action == "memory_write":
                         result = app.memory_bridge.write(
                             executor, summary=body.get("summary", ""),
@@ -2969,6 +3295,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             standing=bool(body.get("standing", False)),
                             occurred_at_hint=body.get("occurred_at_hint"),
                             inline_proposal=body.get("inline_proposal"),
+                            after_sb_ids=body.get("after_sb_ids"),
+                            updates_sb_ids=body.get("updates_sb_ids"),
+                            contradicts_sb_ids=body.get("contradicts_sb_ids"),
                         )
                     elif action == "task_query":
                         from .audit_query import query as audit_query
@@ -3159,17 +3488,29 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                 if merge_mem is not None:
                                     result["merge_memory"] = merge_mem
                             if action == "submit_review":
+                                rev_verdict = str(result.get("verdict") or body.get("verdict") or "").strip().lower()
                                 rev_issues = result.get("issues") or []
-                                if rev_issues:
-                                    lesson_lines = [
-                                        f"- [{it.get('severity','medium')}] {it.get('title','')}"
-                                        + (f"：{it.get('detail','')}" if it.get("detail") else "")
-                                        for it in rev_issues[:8]
-                                    ]
-                                    lesson_note = (
-                                        f"审单教训（{result.get('verdict','')} · {result.get('review_tier','deep')}）：\n"
-                                        + "\n".join(lesson_lines)
+                                lesson_lines = [
+                                    f"- [{it.get('severity','medium')}] {it.get('title','')}"
+                                    + (f"：{it.get('detail','')}" if it.get("detail") else "")
+                                    for it in rev_issues[:8]
+                                ]
+                                lesson_note = (
+                                    f"审单教训（{result.get('verdict','')} · {result.get('review_tier','deep')}）：\n"
+                                    + ("\n".join(lesson_lines) if lesson_lines else str(body.get("summary") or result.get("summary") or ""))
+                                ).strip()
+                                if rev_verdict in ("fail", "failed", "rejected", "rework", "changes_requested"):
+                                    mem_lesson = app.sync_deliverable_decision_memory(
+                                        executor,
+                                        deliverable_id=result.get("deliverable_id"),
+                                        task_id=result.get("task_id"),
+                                        decision="rejected",
+                                        reason=lesson_note,
+                                        idempotency_key=f"rev:{result.get('review_id') or key}",
                                     )
+                                    if mem_lesson is not None:
+                                        result["review_lesson_memory"] = mem_lesson
+                                elif rev_issues:
                                     mem_lesson = app.route_agent_notes_to_memory(
                                         executor,
                                         action="review_lesson",
@@ -3183,9 +3524,15 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                     if mem_lesson is not None:
                                         result["review_lesson_memory"] = mem_lesson
                             if action in ("claim", "resume_task", "promote_session_task"):
-                                result["memory_hints"] = app.prewarm_work_memory(
-                                    executor, task_id=result.get("task_id") or body.get("task_id")
+                                prewarm_hints, prewarm_tree = app.prewarm_work_memory_bundle(
+                                    executor,
+                                    task_id=result.get("task_id") or body.get("task_id"),
+                                    module_hints=body.get("module_hints"),
+                                    include_tentative_run_id=body.get("include_tentative_run_id"),
                                 )
+                                result["memory_hints"] = prewarm_hints
+                                if prewarm_tree is not None:
+                                    result["memory_tree"] = prewarm_tree
                             if action in ("promote_session_task", "interactive_close") and not bool(body.get("is_headless")):
                                 app._emit_human_presence(
                                     event_id=f"exec:{action}:{key}",
