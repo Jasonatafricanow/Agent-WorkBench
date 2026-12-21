@@ -5,7 +5,7 @@ other, the contracts the Agent Host relies on, and the mistakes already made onc
 split this way is in [docs/PROJECT_BLUEPRINT.md](docs/PROJECT_BLUEPRINT.md) (Chinese); cross-repo
 ownership is in [docs/CROSS_REPO_INTERFACE_MATRIX.md](docs/CROSS_REPO_INTERFACE_MATRIX.md).
 
-Checked against `main` on 2026-12-20 (`v0.3.0+`, Schema v31). The module table in the older
+Checked against `main` on 2026-12-21 (`v0.3.1`, Schema v31). The module table in the older
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) uses planning names (identity, domain, agent-tools, …);
 the table below uses the real module files.
 

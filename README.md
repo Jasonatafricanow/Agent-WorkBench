@@ -91,7 +91,7 @@ WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, 
 
 ## Status
 
-Production-packaged in **v0.3.0+** (**Schema v31**, offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
+Production-packaged in **v0.3.1** (**Schema v31**, offline tests across Python core, local wake-runner, and Node host suites, plus clean-wheel cold-start verification in CI):
 
 - **Core SQLite WAL workbench & HTTP API (Schema v31)**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
 - **Mobile Hub & 50 MB file delivery**: `/api/mobile/hub` structured boss briefs (4-sentence `boss_why`/`boss_what`/`boss_blocker`/`boss_verify`), batch triage, bulk accept, merge/supersede, and `/api/mobile/architecture`; disk-backed 50 MB binary streaming via `send_file_to_owner` (Telegram delivery) and `send_file_to_agent` / `list_inbox_files` / `download_inbox_file` (SHA-256 verified peer transfer).
