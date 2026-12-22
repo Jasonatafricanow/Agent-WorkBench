@@ -25,6 +25,13 @@ FORBIDDEN_BRAND_PATTERNS = (
     "kayla",
 )
 
+FORBIDDEN_PERSONAL_DATA_PATTERNS = (
+    "涨停板",
+    "注册的两个小号",
+    '"Jason"',
+    "'Jason'",
+)
+
 TEXT_SUFFIXES = {
     "",
     ".py",
@@ -47,12 +54,12 @@ TEXT_SUFFIXES = {
 }
 
 
-def _iter_scan_files() -> list[Path]:
+def _iter_scan_files(roots: tuple[str, ...] = ("deploy", "src", "host", "docs", "design-demos", "db", "dev", "scripts")) -> list[Path]:
     files: list[Path] = []
     for p in sorted(ROOT.glob("Dockerfile*")):
         if p.is_file():
             files.append(p)
-    for rel in ("deploy", "src", "host", "docs", "design-demos", "db"):
+    for rel in roots:
         base = ROOT / rel
         if not base.exists():
             continue
@@ -85,6 +92,18 @@ class DeployPackagingHygieneTests(unittest.TestCase):
 
     def test_deprecated_mrmem_docker_relay_removed(self) -> None:
         self.assertFalse((ROOT / "deploy" / "mrmem_docker_relay.py").exists())
+
+    def test_no_unscrubbed_personal_preview_artifacts(self) -> None:
+        hits: list[str] = []
+        for path in _iter_scan_files(("deploy", "src", "host", "docs", "db", "dev", "scripts")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for idx, line in enumerate(text.splitlines(), start=1):
+                for needle in FORBIDDEN_PERSONAL_DATA_PATTERNS:
+                    if needle in line:
+                        rel = path.relative_to(ROOT).as_posix()
+                        hits.append(f"{rel}:{idx}: matched personal data {needle!r}")
+        self.assertEqual(hits, [], "Unscrubbed personal data found:\n" + "\n".join(hits))
+        self.assertFalse((ROOT / "dev" / "preview_dashboard.py").exists())
 
     def test_root_and_deploy_dockerfiles_in_sync_and_hardened(self) -> None:
         root_df = (ROOT / "Dockerfile").read_text(encoding="utf-8")

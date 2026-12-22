@@ -25,6 +25,7 @@ from .storage import utc_now
 
 TG_CHUNK = 3900
 _TG_CAPTION = 1000
+DEFAULT_OUTBOX_MAX_AGE_SECONDS = 86400
 
 
 def classify_telegram_error(exc: Exception) -> tuple[str, str, int]:
@@ -235,34 +236,47 @@ def _safe_outbox_file(relpath: str, outbox_files_dir: Path | None) -> Path | Non
         return None
 
 
-def cleanup_outbox_files(attachments: list[dict], outbox_files_dir: Path | None, *, max_age_seconds: int = 86400) -> int:
-    """Remove delivered/failed disk-backed attachment files and opportunistically sweep stale >24h files."""
-    if outbox_files_dir is None:
+def _resolve_outbox_files_dir(outbox_files_dir: Path | str | None = None) -> Path | None:
+    raw = outbox_files_dir or os.environ.get("WORKBENCH_OUTBOX_FILES_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    db_env = os.environ.get("WORKBENCH_DB", "").strip()
+    return (Path(db_env).resolve().parent / "outbox_files") if db_env else None
+
+
+def cleanup_outbox_files(
+    attachments: list[dict],
+    outbox_files_dir: Path | str | None,
+    *,
+    max_age_seconds: int = DEFAULT_OUTBOX_MAX_AGE_SECONDS,
+) -> int:
+    """Remove delivered/failed disk-backed attachment files and opportunistically sweep stale files."""
+    if not outbox_files_dir:
         return 0
+    outbox_dir = Path(outbox_files_dir)
     removed = 0
     for att in attachments or []:
         if not isinstance(att, dict):
             continue
-        p = _safe_outbox_file(str(att.get("disk_relpath") or ""), outbox_files_dir)
+        p = _safe_outbox_file(str(att.get("disk_relpath") or ""), outbox_dir)
         if p is not None:
             try:
                 p.unlink(missing_ok=True)
                 removed += 1
-            except OSError:
-                pass
+            except OSError as exc:
+                print(f"outbox file cleanup failed ({p}): {exc}", file=sys.stderr)
     try:
-        if outbox_files_dir.is_dir():
-            cutoff = time.time() - max_age_seconds
-            for entry in outbox_files_dir.iterdir():
-                if entry.is_file():
-                    try:
-                        if entry.stat().st_mtime < cutoff:
-                            entry.unlink(missing_ok=True)
-                            removed += 1
-                    except OSError:
-                        pass
-    except OSError:
-        pass
+        if outbox_dir.is_dir():
+            cutoff = time.time() - max(0, int(max_age_seconds))
+            for entry in outbox_dir.iterdir():
+                try:
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                except OSError as exc:
+                    print(f"outbox file sweep failed ({entry}): {exc}", file=sys.stderr)
+    except OSError as exc:
+        print(f"outbox dir sweep failed ({outbox_dir}): {exc}", file=sys.stderr)
     return removed
 
 
@@ -592,6 +606,11 @@ def _wb_post(wb_url: str, token: str, path: str, payload: dict) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _filter_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    params = inspect.signature(fn).parameters
+    return {k: v for k, v in candidates.items() if k in params}
+
+
 def dispatch_once(
     *,
     wb_url: str,
@@ -603,7 +622,11 @@ def dispatch_once(
     proxy: str = "",
     limit: int = 10,
     statebar_bridge: Any | None = None,
+    outbox_files_dir: Path | str | None = None,
+    outbox_max_age_seconds: int = DEFAULT_OUTBOX_MAX_AGE_SECONDS,
 ) -> dict[str, Any]:
+    eff_outbox_dir = _resolve_outbox_files_dir(outbox_files_dir)
+    settled_attachments: list[dict] = []
     claimed = (
         _wb_post(wb_url, wb_token, "/v1/delivery/claim", {"workspace_id": workspace, "limit": limit}).get("result") or []
         if bot_tokens
@@ -636,11 +659,13 @@ def dispatch_once(
     for item in claimed:
         did = item["delivery_id"]
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else json.loads(item.get("payload_json") or "{}")
+        attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
         if item.get("channel") != "telegram":
             _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
                 "workspace_id": workspace, "delivery_id": did, "status": "failed",
                 "fail_reason": "unsupported_channel",
             })
+            settled_attachments.extend(attachments)
             failed += 1
             continue
         text = (payload.get("text") or "").strip() if isinstance(payload, dict) else ""
@@ -649,6 +674,7 @@ def dispatch_once(
                 "workspace_id": workspace, "delivery_id": did, "status": "failed",
                 "fail_reason": "empty_text",
             })
+            settled_attachments.extend(attachments)
             failed += 1
             continue
         if dnd_state is not None:
@@ -671,6 +697,7 @@ def dispatch_once(
                 "workspace_id": workspace, "delivery_id": did, "status": "cancelled",
                 "provider_message_id": "web-portal-only", "fail_reason": "no_telegram_identity",
             })
+            settled_attachments.extend(attachments)
             continue
         bot_id = str(binding.get("bot_id") or "")
         chat_id = str(binding["external_user_id"])
@@ -679,7 +706,6 @@ def dispatch_once(
         if not token:
             deferred += 1
             continue
-        attachments = payload.get("attachments") if isinstance(payload, dict) and isinstance(payload.get("attachments"), list) else []
         try:
             collapse_default = should_collapse_telegram_notice(payload, text)
             full_text = (
@@ -694,23 +720,20 @@ def dispatch_once(
                 collapsed=collapse_default,
             )
             sent_ids: list[str] = []
-            send_params = inspect.signature(tg_send).parameters
-            supports_sent_ids = "sent_ids" in send_params
-            supports_markup = "reply_markup" in send_params
             if attachments:
-                att_params = inspect.signature(tg_send_with_attachments).parameters
-                att_kwargs: dict[str, Any] = {"proxy": proxy}
-                if "reply_markup" in att_params:
-                    att_kwargs["reply_markup"] = reply_markup
-                if "sent_ids" in att_params:
-                    att_kwargs["sent_ids"] = sent_ids
+                att_kwargs: dict[str, Any] = {
+                    "proxy": proxy,
+                    **_filter_kwargs(
+                        tg_send_with_attachments,
+                        {"reply_markup": reply_markup, "sent_ids": sent_ids, "outbox_files_dir": eff_outbox_dir},
+                    ),
+                }
                 msg_id = tg_send_with_attachments(token, chat_id, full_text, attachments, **att_kwargs)
             else:
-                send_kwargs: dict[str, Any] = {"proxy": proxy}
-                if reply_markup and supports_markup:
-                    send_kwargs["reply_markup"] = reply_markup
-                if supports_sent_ids:
-                    send_kwargs["sent_ids"] = sent_ids
+                send_kwargs: dict[str, Any] = {
+                    "proxy": proxy,
+                    **_filter_kwargs(tg_send, {"reply_markup": reply_markup, "sent_ids": sent_ids}),
+                }
                 msg_id = tg_send(token, chat_id, full_text, **send_kwargs)
             delivered_at = utc_now()
             if not is_proactive:
@@ -727,6 +750,7 @@ def dispatch_once(
                 "provider_message_id": f"tg:{chat_id}:{msg_id}",
                 "delivered_at": delivered_at,
             })
+            settled_attachments.extend(attachments)
             sent += 1
         except Exception as exc:  # noqa: BLE001
             action, fail_reason, retry_after = classify_telegram_error(exc)
@@ -736,6 +760,7 @@ def dispatch_once(
                     "workspace_id": workspace, "delivery_id": did, "status": "failed",
                     "fail_reason": fail_reason,
                 })
+                settled_attachments.extend(attachments)
             elif action == "retry":
                 _wb_post(wb_url, wb_token, "/v1/delivery/settle", {
                     "workspace_id": workspace, "delivery_id": did, "status": "retry",
@@ -756,11 +781,22 @@ def dispatch_once(
         except Exception as exc:  # noqa: BLE001
             print(f"delivery callbacks flush failed: {exc}", file=sys.stderr)
 
+    cleaned_files = 0
+    try:
+        cleaned_files = cleanup_outbox_files(
+            settled_attachments,
+            eff_outbox_dir,
+            max_age_seconds=outbox_max_age_seconds,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"outbox file cleanup failed: {exc}", file=sys.stderr)
+
     return {
         "claimed": len(claimed),
         "sent": sent,
         "failed": failed,
         "deferred": deferred,
+        "cleaned_files": cleaned_files,
         "callbacks": callbacks_res,
     }
 
@@ -783,6 +819,8 @@ def run_dispatcher(
     eff_mr_url = (mr_url if mr_url is not None else os.environ.get("MR_HTTP_URL", "")).strip()
     eff_mr_token = (mr_token if mr_token is not None else os.environ.get("MR_HTTP_TOKEN", "")).strip() or None
     eff_proxy = (proxy if proxy is not None else os.environ.get("TELEGRAM_PROXY", "")).strip()
+    eff_outbox_dir = _resolve_outbox_files_dir()
+    eff_max_age = int(os.environ.get("WORKBENCH_OUTBOX_MAX_AGE_SECONDS", "").strip() or DEFAULT_OUTBOX_MAX_AGE_SECONDS)
     if not token:
         print("missing required WORKBENCH_HOST_TOKEN", file=sys.stderr)
         return 1
@@ -801,8 +839,10 @@ def run_dispatcher(
                 mr_url=eff_mr_url,
                 mr_token=eff_mr_token,
                 proxy=eff_proxy,
+                outbox_files_dir=eff_outbox_dir,
+                outbox_max_age_seconds=eff_max_age,
             )
-            if res["sent"] or res["failed"] or (res["callbacks"].get("sent")):
+            if res["sent"] or res["failed"] or res.get("cleaned_files") or (res["callbacks"].get("sent")):
                 print(json.dumps(res, ensure_ascii=False))
         except Exception as exc:  # noqa: BLE001
             print(f"outbox dispatch tick failed: {exc}", file=sys.stderr)
