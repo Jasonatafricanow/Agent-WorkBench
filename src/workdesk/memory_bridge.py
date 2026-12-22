@@ -72,6 +72,17 @@ _TS_DECIMAL_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)+(?!\d)")
 _TS_BIG_NUM_RE = re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])")
 
 
+def _scan_secrets_in_value(value: Any) -> bool:
+    """Recursively scan all string values in a payload for potential secrets/credentials."""
+    if isinstance(value, str):
+        return bool(_SECRET_RE.search(value))
+    if isinstance(value, dict):
+        return any(_scan_secrets_in_value(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_scan_secrets_in_value(item) for item in value)
+    return False
+
+
 def _cjk_count(text: str) -> int:
     return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
 
@@ -1122,12 +1133,26 @@ class MemoryBridge:
         updates_sb_ids: list[str] | tuple[str, ...] | None = None,
         contradicts_sb_ids: list[str] | tuple[str, ...] | None = None,
         auto_chain_task: bool = False,
+        trusted_internal: bool = False,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.write")
+        is_untrusted_executor = (actor.source == "executor") and not trusted_internal
+        if is_untrusted_executor:
+            if inline_proposal or updates_sb_ids or contradicts_sb_ids:
+                raise Forbidden(
+                    "executors cannot supply inline_proposal, updates_sb_ids, or contradicts_sb_ids"
+                )
+            source_kind = "tool_log"
+            standing = False
+            inline_proposal = None
+            updates_sb_ids = None
+            contradicts_sb_ids = None
+            if facets:
+                facets = [f for f in facets if not is_branch_control_facet(str(f or ""))]
         clean = (summary or "").strip()
         if not clean or len(clean) > 2000:
             raise InvalidOperation("summary must be 1..2000 characters", field="summary")
-        if _SECRET_RE.search(clean):
+        if _SECRET_RE.search(clean) or (inline_proposal and _scan_secrets_in_value(inline_proposal)):
             raise InvalidOperation("refusing to write potential credential/secret into semantic memory", field="summary")
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key.strip()) <= 180:
             raise InvalidOperation("idempotency_key is required (1..180 characters)", field="idempotency_key")
@@ -1275,6 +1300,11 @@ class MemoryBridge:
                             }
                         ],
                     }
+                if _scan_secrets_in_value(add_payload):
+                    raise InvalidOperation(
+                        "refusing to write potential credential/secret into semantic memory",
+                        field="summary",
+                    )
                 conn.execute(
                     """INSERT INTO memory_write_retry(
                          id, workspace_id, actor_principal_id, memory_user_id,
@@ -1297,6 +1327,11 @@ class MemoryBridge:
                     ),
                 )
 
+        if _scan_secrets_in_value(add_payload):
+            raise InvalidOperation(
+                "refusing to write potential credential/secret into semantic memory",
+                field="summary",
+            )
         endpoint = (
             "/upsert"
             if self._api_mode == "legacy"
@@ -1580,6 +1615,65 @@ class MemoryBridge:
             "project_trees": [],
         }
 
+    def _verify_tentative_run_owner(self, actor: ActorContext, run_id: str) -> None:
+        """Ensure an executor can only mount tentative drafts belonging to its own principal."""
+        clean_rid = str(run_id or "").strip()
+        if not clean_rid:
+            return
+        pid = actor.principal_id
+        ws = actor.workspace_id
+        with read_snapshot(self._db) as conn:
+            wrow = conn.execute(
+                "SELECT id, task_id, origin, host_run_ref, deferred_ref "
+                "FROM wake_events WHERE workspace_id=? AND id=?",
+                (ws, clean_rid),
+            ).fetchone()
+            if wrow is not None:
+                href = str(wrow["host_run_ref"] or "")
+                if href.startswith((f"executor:{pid}:", f"review:{pid}:", f"triage:{pid}:")):
+                    return
+                if wrow["task_id"]:
+                    rrow = conn.execute(
+                        "SELECT 1 FROM task_responsibilities "
+                        "WHERE workspace_id=? AND task_id=? AND current_executor_id=? AND status='active'",
+                        (ws, wrow["task_id"], pid),
+                    ).fetchone()
+                    if rrow is not None:
+                        return
+                if wrow["origin"] == "workbench.review" and wrow["deferred_ref"]:
+                    drow = conn.execute(
+                        "SELECT 1 FROM deliverables "
+                        "WHERE workspace_id=? AND id=? AND review_executor_id=?",
+                        (ws, wrow["deferred_ref"], pid),
+                    ).fetchone()
+                    if drow is not None:
+                        return
+                raise Forbidden("include_tentative_run_id does not belong to calling executor")
+
+            trow = conn.execute(
+                "SELECT 1 FROM task_responsibilities "
+                "WHERE workspace_id=? AND task_id=? AND current_executor_id=? AND status='active'",
+                (ws, clean_rid, pid),
+            ).fetchone()
+            if trow is not None:
+                return
+
+            br_tag = format_tentative_branch_facet(clean_rid)
+            rows = conn.execute(
+                "SELECT payload_json FROM memory_write_retry "
+                "WHERE workspace_id=? AND actor_principal_id=? ORDER BY created_at DESC LIMIT 100",
+                (ws, pid),
+            ).fetchall()
+            for row in rows:
+                p_txt = str(row["payload_json"] or "")
+                if (
+                    (br_tag and f'"{br_tag}"' in p_txt)
+                    or f'"session_id": "{clean_rid}"' in p_txt
+                    or f'"session_id":"{clean_rid}"' in p_txt
+                ):
+                    return
+            raise Forbidden("include_tentative_run_id does not belong to calling executor")
+
     def tree_mount(
         self,
         actor: ActorContext,
@@ -1605,6 +1699,40 @@ class MemoryBridge:
         so task claim/dispatch is never blocked.
         """
         user_id = self._authorize(actor, "memory.read")
+        clean_profile_mode = (profile_mode or "work").strip().lower() or "work"
+        if actor.source == "executor":
+            if clean_profile_mode != "work":
+                raise Forbidden("executors may only mount memory_tree with profile_mode='work'")
+            clean_profile_mode = "work"
+
+        clean_scope = str(scope or "").strip()
+        personal_scope_authorized = False
+        if clean_scope:
+            low_scope = clean_scope.lower()
+            ws_low = actor.workspace_id.lower()
+            allowed_work_scopes = {"work", f"work:{ws_low}"}
+            allowed_personal_scopes = {"personal", f"personal:{ws_low}"}
+            if low_scope in allowed_work_scopes:
+                pass
+            elif low_scope in allowed_personal_scopes:
+                if actor.source == "executor":
+                    from .audit_query import PERSONAL_TRIAGE_READ, has_grant
+
+                    with read_snapshot(self._db) as conn:
+                        if not has_grant(conn, actor, PERSONAL_TRIAGE_READ):
+                            raise Forbidden(
+                                f"memory_tree scope {clean_scope!r} requires personal_triage_read grant"
+                            )
+                personal_scope_authorized = True
+            else:
+                raise Forbidden(
+                    f"memory_tree scope {clean_scope!r} is not allowed for workspace {actor.workspace_id!r}"
+                )
+
+        clean_tentative_run_id = str(include_tentative_run_id or "").strip()
+        if actor.source == "executor" and clean_tentative_run_id:
+            self._verify_tentative_run_owner(actor, clean_tentative_run_id)
+
         empty_base: dict[str, Any] = {
             "executor_id": actor.principal_id,
             "memory_user_id": user_id,
@@ -1629,13 +1757,18 @@ class MemoryBridge:
         }
         if self._api_mode != "truespan_v41":
             return {**empty_base, "reason": "mode_not_truespan_v41"}
+        eff_session_kind = (
+            ("personal" if personal_scope_authorized else "work")
+            if actor.source == "executor"
+            else (session_kind or "work")
+        )
         ts_user_id = _resolve_truespan_scope_user_id(
-            actor.workspace_id, session_kind=session_kind or "work"
+            actor.workspace_id, session_kind=eff_session_kind
         )
         clean_hints = [str(h).strip() for h in (module_hints or ()) if str(h).strip()][:32]
         req_body: dict[str, Any] = {
             "user_id": ts_user_id,
-            "profile_mode": (profile_mode or "work").strip().lower() or "work",
+            "profile_mode": clean_profile_mode,
             "query": str(query or "").strip()[:500],
             "include_analogies": bool(include_analogies),
             "include_frontier": bool(include_frontier),
@@ -1643,14 +1776,14 @@ class MemoryBridge:
             "max_scars": max(0, min(64, int(max_scars))),
             "max_frontier": max(0, min(64, int(max_frontier))),
         }
-        if scope and str(scope).strip():
-            req_body["scope"] = str(scope).strip()
+        if clean_scope:
+            req_body["scope"] = clean_scope
         if stable_key and str(stable_key).strip():
             req_body["stable_key"] = str(stable_key).strip()
         if clean_hints:
             req_body["module_hints"] = clean_hints
-        if include_tentative_run_id and str(include_tentative_run_id).strip():
-            req_body["include_tentative_run_id"] = str(include_tentative_run_id).strip()
+        if clean_tentative_run_id:
+            req_body["include_tentative_run_id"] = clean_tentative_run_id
         if as_of and str(as_of).strip():
             req_body["as_of"] = str(as_of).strip()
 

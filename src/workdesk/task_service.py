@@ -5089,14 +5089,24 @@ class _Batch:
                 raise InvalidOperation(
                     "该任务已有未签收的正式交付物，不能用交互直记结单绕过验收；请由老板签收或归档旧交付物"
                 )
-            # Ownership check
+            # Ownership check: require an active task_responsibilities row owned by or leased to self.actor
             resp = self.c.execute(
                 "SELECT current_executor_id FROM task_responsibilities WHERE workspace_id=? AND task_id=? AND status='active'",
                 (self.ws, task_id),
             ).fetchone()
-            if resp is not None:
+            if resp is None:
+                raise Forbidden("该任务未指派给当前执行器，不能直接现场结单")
+            if resp["current_executor_id"] != self.actor.principal_id:
                 from .executors import is_pool_id
-                if resp["current_executor_id"] != self.actor.principal_id and not is_pool_id(resp["current_executor_id"]):
+                if is_pool_id(resp["current_executor_id"]):
+                    leased = self.c.execute(
+                        """SELECT 1 FROM wake_events
+                           WHERE workspace_id=? AND task_id=? AND status='leased' AND host_run_ref LIKE ?""",
+                        (self.ws, task_id, f"executor:{self.actor.principal_id}:%"),
+                    ).fetchone()
+                    if leased is None:
+                        raise Forbidden(f"该任务当前归属 {resp['current_executor_id']} 且未由你认领租约，不能直接现场结单")
+                else:
                     raise Forbidden(f"该任务当前归属 {resp['current_executor_id']}，不能由你直接现场结单")
             title = title or trow["title"]
         else:

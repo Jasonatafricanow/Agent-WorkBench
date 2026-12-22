@@ -54,8 +54,8 @@ if __name__ == "__main__":
 class HandInReportTests(unittest.TestCase):
     def test_agent_hand_in_becomes_the_day_summary(self):
         from workdesk.views import parse_handin
-        body = "来源时间 x\n做了什么：升级客户端\n并跑了测试\n为什么：让 JSCSR 能被自动唤醒\n完成了什么：7 个用例通过\n卡在：等主人确认"
-        self.assertEqual(parse_handin(body), {"did": "升级客户端 并跑了测试", "why": "让 JSCSR 能被自动唤醒", "done": "7 个用例通过", "stuck": "等主人确认"})
+        body = "来源时间 x\n做了什么：升级客户端\n并跑了测试\n为什么：让 Workstation 能被自动唤醒\n完成了什么：7 个用例通过\n卡在：等主人确认"
+        self.assertEqual(parse_handin(body), {"did": "升级客户端 并跑了测试", "why": "让 Workstation 能被自动唤醒", "done": "7 个用例通过", "stuck": "等主人确认"})
         self.assertEqual(parse_handin("普通进展一句话"), {})
         item = dict(_progress("2026-12-05T03:01:00Z", "2026-12-05T11", body, task="task-x"),
                     handin=parse_handin(body))
@@ -72,13 +72,13 @@ class HandInReportTests(unittest.TestCase):
         })
         names = {
             "p1": "Claude Code · 杭州主力台式机 [b9a11526]",
-            "p2": "Antigravity (agy) · JSCSR [18ea8f13]",
+            "p2": "Antigravity (agy) · Workstation [18ea8f13]",
             "p3": "Claude Code · Mac Studio Home [deadbeef]",
             "owner": "主人",
         }
         short = _story_names(names, "owner")
         self.assertEqual(short["p1"], "杭州主力台式机 的 Claude Code")
-        self.assertEqual(short["p2"], "JSCSR 的 agy")
+        self.assertEqual(short["p2"], "Workstation 的 agy")
         self.assertEqual(short["p3"], "Mac Studio Home 的 Claude Code")
         self.assertEqual(short["owner"], "你")
         self.assertEqual(_clean_display_name("Claude Code · 杭州主力台式机 [b9a11526]"), "杭州主力台式机 的 Claude Code")

@@ -550,7 +550,8 @@ class WakeRunnerTests(unittest.TestCase):
                         self.assertEqual(rev_tools, {
                             "my_assignments", "accept_assignment", "find_active_tasks",
                             "task_query", "work_memory_search", "pipeline_trace",
-                            "pipeline_explain", "full_triage_packet", "submit_full_triage",
+                            "pipeline_explain", "pipeline_export_timeline",
+                            "full_triage_packet", "submit_full_triage",
                             "submit_review", "submit_triage",
                         })
                         dev_mcp = agent_mcp.server("agy")

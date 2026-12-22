@@ -45,7 +45,7 @@ _VALID_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 _HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
-    "authorization",
+    "authorization", "accept-encoding",
 })
 _RESP_STRIP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -71,6 +71,8 @@ class ProxyRoute:
     rate_limit_per_min: int = 60
     timeout_seconds: int = 30
     allow_private_upstream: bool = False
+    allowed_workspaces: frozenset[str] | None = None
+    allowed_principals: frozenset[str] | None = None
 
     def secret_tokens(self) -> tuple[str, ...]:
         """Collect all sensitive substrings from inject_headers (longest first) for redaction."""
@@ -165,6 +167,22 @@ def parse_proxy_config(raw: dict[str, Any]) -> ProxyConfig:
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not (1 <= timeout_s <= 300):
             raise ValueError(f"route {rname!r} timeout_seconds must be int 1..300")
 
+        def _parse_optional_acl(field_name: str) -> frozenset[str] | None:
+            raw_acl = spec.get(field_name)
+            if raw_acl is None:
+                return None
+            if not isinstance(raw_acl, list):
+                raise ValueError(f"route {rname!r} {field_name} must be a list of strings")
+            vals: set[str] = set()
+            for item in raw_acl:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"route {rname!r} {field_name} contains invalid entry {item!r}")
+                vals.add(item.strip())
+            return frozenset(vals)
+
+        allowed_workspaces = _parse_optional_acl("allowed_workspaces")
+        allowed_principals = _parse_optional_acl("allowed_principals")
+
         routes[rname] = ProxyRoute(
             name=rname,
             upstream_base_url=base_url,
@@ -178,6 +196,8 @@ def parse_proxy_config(raw: dict[str, Any]) -> ProxyConfig:
             rate_limit_per_min=rate,
             timeout_seconds=timeout_s,
             allow_private_upstream=bool(spec.get("allow_private_upstream", False)),
+            allowed_workspaces=allowed_workspaces,
+            allowed_principals=allowed_principals,
         )
     return ProxyConfig(routes=routes)
 
@@ -254,33 +274,66 @@ def _path_allowed(norm_path: str, prefixes: tuple[str, ...]) -> bool:
 
 def _is_disallowed_ip(ip_str: str) -> bool:
     try:
-        ip = ipaddress.ip_address(ip_str)
+        clean = str(ip_str or "").split("%", 1)[0].strip()
+        ip = ipaddress.ip_address(clean)
     except ValueError:
         return True
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(not ip.is_global or ip.is_multicast)
 
 
-def _assert_safe_upstream(route: ProxyRoute) -> None:
-    """Block SSRF to private, loopback, link-local, or cloud metadata IPs unless explicitly opted in."""
+def _assert_safe_upstream(route: ProxyRoute) -> str | None:
+    """Block SSRF to non-global IPs (including 100.64.0.0/10 CGNAT/Tailscale) and return a pinned IP."""
     if route.allow_private_upstream:
-        return
+        return None
     try:
         infos = socket.getaddrinfo(route.host, route.port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(f"upstream DNS resolution failed for {route.host}") from exc
     if not infos:
         raise ValueError(f"no addresses resolved for {route.host}")
+    pinned_ip: str | None = None
     for info in infos:
         ip_str = info[4][0]
         if _is_disallowed_ip(ip_str):
             raise PermissionError(f"upstream host {route.host} resolves to disallowed non-public IP")
+        if pinned_ip is None:
+            pinned_ip = ip_str
+    return pinned_ip
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to an already-validated IP literal to prevent DNS rebinding TOCTOU."""
+
+    def __init__(self, host: str, port: int, *, pinned_ip: str, timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to an already-validated IP while preserving TLS SNI & hostname check."""
+
+    def __init__(
+        self, host: str, port: int, *, pinned_ip: str, timeout: float, context: ssl.SSLContext
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
 
 
 class _SlidingWindowLimiter:
@@ -405,6 +458,19 @@ class CredProxyApp:
                 json.dumps({"code": "FORBIDDEN", "message": "route not registered"}).encode("utf-8"),
             )
 
+        if route.allowed_workspaces is not None and actor.workspace_id not in route.allowed_workspaces:
+            return (
+                403,
+                [("Content-Type", "application/json; charset=utf-8")],
+                json.dumps({"code": "FORBIDDEN", "message": "workspace not allowed for route"}).encode("utf-8"),
+            )
+        if route.allowed_principals is not None and actor.principal_id not in route.allowed_principals:
+            return (
+                403,
+                [("Content-Type", "application/json; charset=utf-8")],
+                json.dumps({"code": "FORBIDDEN", "message": "principal not allowed for route"}).encode("utf-8"),
+            )
+
         up_method = method.upper()
         if up_method not in route.allowed_methods:
             return (
@@ -439,7 +505,7 @@ class CredProxyApp:
         secrets = route.secret_tokens()
 
         try:
-            _assert_safe_upstream(route)
+            pinned_ip = _assert_safe_upstream(route)
         except PermissionError as exc:
             self._record_audit(
                 workspace_id=actor.workspace_id, principal_id=actor.principal_id,
@@ -465,17 +531,29 @@ class CredProxyApp:
                 json.dumps({"code": "UPSTREAM_ERROR", "message": msg}).encode("utf-8"),
             )
 
-        # Build sanitized outbound headers (strip incoming executor auth & hop-by-hop, then inject route secrets)
+        # Build sanitized outbound headers: strip incoming executor auth, hop-by-hop, Connection-nominated
+        # headers, and caller Accept-Encoding (force identity so secret redaction always sees plaintext).
+        conn_nominated: set[str] = set()
+        for k, v in headers.items():
+            if k.lower() == "connection":
+                for tok in str(v or "").split(","):
+                    t = tok.strip().lower()
+                    if t:
+                        conn_nominated.add(t)
+
         out_headers: dict[str, str] = {}
         for k, v in headers.items():
             kl = k.lower()
-            if kl in _HOP_BY_HOP or kl.startswith("x-workbench-"):
+            if kl in _HOP_BY_HOP or kl in conn_nominated or kl.startswith("x-workbench-"):
                 continue
             out_headers[k] = v
+        out_headers["Accept-Encoding"] = "identity"
         # Route-configured inject_headers overwrite any conflicting caller headers (case-insensitively)
         inject_lower = {k.lower() for k in route.inject_headers}
         out_headers = {k: v for k, v in out_headers.items() if k.lower() not in inject_lower}
         out_headers.update(route.inject_headers)
+        if "accept-encoding" not in inject_lower:
+            out_headers["Accept-Encoding"] = "identity"
 
         full_upstream_path = (route.base_path + norm_path) if route.base_path else norm_path
         if query:
@@ -485,9 +563,19 @@ class CredProxyApp:
         try:
             if route.scheme == "https":
                 ctx = ssl.create_default_context()
-                conn = http.client.HTTPSConnection(route.host, route.port, timeout=route.timeout_seconds, context=ctx)
+                if pinned_ip is not None:
+                    conn = _PinnedHTTPSConnection(
+                        route.host, route.port, pinned_ip=pinned_ip, timeout=route.timeout_seconds, context=ctx
+                    )
+                else:
+                    conn = http.client.HTTPSConnection(route.host, route.port, timeout=route.timeout_seconds, context=ctx)
             else:
-                conn = http.client.HTTPConnection(route.host, route.port, timeout=route.timeout_seconds)
+                if pinned_ip is not None:
+                    conn = _PinnedHTTPConnection(
+                        route.host, route.port, pinned_ip=pinned_ip, timeout=route.timeout_seconds
+                    )
+                else:
+                    conn = http.client.HTTPConnection(route.host, route.port, timeout=route.timeout_seconds)
             conn.request(up_method, full_upstream_path, body=(body if body else None), headers=out_headers)
             resp = conn.getresponse()
             status_code = resp.status
@@ -537,9 +625,17 @@ class CredProxyApp:
             raw_resp_body = raw_resp_body[:_MAX_RESP_BYTES]
 
         clean_body = redact_bytes(raw_resp_body, secrets)
+        resp_conn_nominated: set[str] = set()
+        for k, v in raw_resp_headers:
+            if k.lower() == "connection":
+                for tok in str(v or "").split(","):
+                    t = tok.strip().lower()
+                    if t:
+                        resp_conn_nominated.add(t)
         clean_headers: list[tuple[str, str]] = []
         for k, v in raw_resp_headers:
-            if k.lower() in _RESP_STRIP_HEADERS:
+            kl = k.lower()
+            if kl in _RESP_STRIP_HEADERS or kl in resp_conn_nominated:
                 continue
             clean_headers.append((k, redact_text(v, secrets)))
 

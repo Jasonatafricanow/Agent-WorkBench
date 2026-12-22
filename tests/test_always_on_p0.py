@@ -196,7 +196,7 @@ class AlwaysOnP0Tests(unittest.TestCase):
         st, hb = self._exec(self.tok_agy, "heartbeat", {
             "status": "idle",
             "wake_enabled": True,
-            "hostname": "JSCSR",
+            "hostname": "Workstation",
             "repos": [
                 {"name": "Agent-WorkBench", "branch": "feat/p0", "dirty": True},
                 {"name": "MR-Mem", "branch": "main", "dirty": False},

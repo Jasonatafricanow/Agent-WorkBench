@@ -2,29 +2,92 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-FORBIDDEN_PATTERNS = (
-    "/srv/example",
-    "xiyue-pi-runtime",
-    "/opt/xiyue-runtime",
-    "XIYUE_BOT_TOKEN",
-    "127.0.0.1:7890",
-    "192.0.2.10",
-    "家里的面板",
+# Generic structural patterns (no plaintext private IPs, hostnames, paths, or personal names).
+FORBIDDEN_REGEX_PATTERNS = (
+    ("nas_volume_path", re.compile(r"/vol\d+/\d{4}")),
+    ("local_proxy_7890", re.compile(r"127\.0\.0\.1:7890")),
+    ("rfc1918_lan_ip", re.compile(r"\b192\.168\.\d+\.\d+\b")),
+    ("private_vps_ip", re.compile(r"\b192\.144\.\d+\.\d+\b")),
+    ("nas_hostname_pattern", re.compile(r"\btrim-[0-9a-f]{4}\b", re.IGNORECASE)),
 )
 
-FORBIDDEN_BRAND_PATTERNS = (
-    "xiyue",
-    "溪月",
-    "成员B",
-    "kayla",
-)
+# SHA-256[:16] digests of forbidden lowercase ASCII tokens and CJK phrases (no plaintext secrets/PII committed).
+FORBIDDEN_TOKEN_SHA256 = frozenset({
+    "ae7c4ed2777dec8a",
+    "4aa9006ed5075bd0",
+    "24f8c85657a64e1b",
+    "2064223849135214",
+    "fbb16e8cdeeadd5e",
+    "9d82a503d30580c1",
+    "ac2b4162c1ef7269",
+    "99b8b5c33e236f8c",
+    "97c011e01f93d58c",
+    "31145473622f1719",
+    "57df6fb09d50145c",
+    "2b8a6c782ea00a14",
+    "f499a9e0d1f472f3",
+    "9376a6b52adb1ce1",
+})
 
+# SHA-256[:16] digests checked on non-design-demo source/deploy/dev artifacts.
+FORBIDDEN_PERSONAL_SHA256 = frozenset({
+    "09583030dd1a6eda",
+    "04b81d60d79a0181",
+})
+FORBIDDEN_QUOTED_PERSONAL_SHA256 = frozenset({
+    "06b9a6eacd7a77b9",
+})
+
+
+def _sha16(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_hygiene_tokens(line: str) -> set[str]:
+    low = line.lower()
+    tokens: set[str] = set()
+    # Compound ASCII identifiers (e.g. hyphenated/underscored names) and sub-words
+    for tok in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", low):
+        tokens.add(tok)
+        for part in re.split(r"[-_]+", tok):
+            if len(part) >= 3:
+                tokens.add(part)
+    # CJK contiguous spans and 2..7 char n-grams
+    for span in re.findall(r"[\u4e00-\u9fff]{2,}", line):
+        tokens.add(span)
+        n = len(span)
+        for width in range(2, min(8, n) + 1):
+            for i in range(n - width + 1):
+                tokens.add(span[i : i + width])
+    return tokens
+
+
+def _find_forbidden_matches(text: str, *, include_quoted_personal: bool = False) -> list[str]:
+    hits: list[str] = []
+    for idx, line in enumerate(text.splitlines(), start=1):
+        for label, rx in FORBIDDEN_REGEX_PATTERNS:
+            if rx.search(line):
+                hits.append(f"L{idx}: matched pattern {label}")
+        tokens = _extract_hygiene_tokens(line)
+        for tok in tokens:
+            h = _sha16(tok)
+            if h in FORBIDDEN_TOKEN_SHA256:
+                hits.append(f"L{idx}: matched forbidden token digest {h}")
+            elif include_quoted_personal and h in FORBIDDEN_PERSONAL_SHA256:
+                hits.append(f"L{idx}: matched personal token digest {h}")
+        if include_quoted_personal:
+            for qtok in re.findall(r"""['"]([A-Za-z]{3,20})['"]""", line):
+                h = _sha16(qtok.lower())
+                if h in FORBIDDEN_QUOTED_PERSONAL_SHA256:
+                    hits.append(f"L{idx}: matched personal token digest {h}")
+    return hits
 TEXT_SUFFIXES = {
     "",
     ".py",
@@ -71,16 +134,9 @@ class DeployPackagingHygieneTests(unittest.TestCase):
         hits: list[str] = []
         for path in _iter_scan_files():
             text = path.read_text(encoding="utf-8", errors="replace")
-            for idx, line in enumerate(text.splitlines(), start=1):
-                low = line.lower()
-                for needle in FORBIDDEN_PATTERNS:
-                    if needle in line:
-                        rel = path.relative_to(ROOT).as_posix()
-                        hits.append(f"{rel}:{idx}: matched {needle!r}")
-                for brand in FORBIDDEN_BRAND_PATTERNS:
-                    if brand in low:
-                        rel = path.relative_to(ROOT).as_posix()
-                        hits.append(f"{rel}:{idx}: matched brand {brand!r}")
+            rel = path.relative_to(ROOT).as_posix()
+            for item in _find_forbidden_matches(text):
+                hits.append(f"{rel}:{item}")
         self.assertEqual(hits, [], "Private deployment leftovers found:\n" + "\n".join(hits))
 
     def test_deprecated_mrmem_docker_relay_removed(self) -> None:
@@ -104,14 +160,14 @@ class DeployPackagingHygieneTests(unittest.TestCase):
         self.assertIn("FROM node:22-bookworm-slim", comp_df)
         self.assertIn("USER node", comp_df)
         self.assertIn("host/mind-runtime-companion/daemon.mjs", comp_df)
-        self.assertNotIn("xiyue-companion", comp_df)
+        self.assertEqual(_find_forbidden_matches(comp_df), [])
 
     def test_workbench_env_example_uses_neutral_defaults(self) -> None:
         text = (ROOT / "deploy" / "workbench.env.example").read_text(encoding="utf-8")
         self.assertIn("WORKBENCH_COMPANION_BOT_ID=companion", text)
         self.assertIn("WORKBENCH_NAV_LINKS_JSON=", text)
         self.assertIn("MR_HTTP_URL=", text)
-        self.assertNotIn("xiyue", text.lower())
+        self.assertEqual(_find_forbidden_matches(text), [])
 
     def test_compose_stack_yaml_structure_and_services(self) -> None:
         stack_path = ROOT / "deploy" / "compose.stack.yaml"

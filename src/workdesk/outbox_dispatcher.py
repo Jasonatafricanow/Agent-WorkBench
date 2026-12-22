@@ -201,18 +201,27 @@ def tg_send(bot_token: str, chat_id: str, text: str, *, proxy: str = "",
     return first_message_id
 
 
+def _sanitize_multipart_param(value: str, *, fallback: str = "") -> str:
+    clean = str(value or "").replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "")
+    return clean or fallback
+
+
 def _multipart(fields: dict[str, str], files: list[tuple[str, str, bytes, str]]) -> tuple[bytes, str]:
     boundary = "----workbench-" + os.urandom(12).hex()
     out: list[bytes] = []
     for name, value in fields.items():
+        safe_name = _sanitize_multipart_param(name, fallback="field")
         out.append(f"--{boundary}\r\n".encode("utf-8"))
-        out.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        out.append(f'Content-Disposition: form-data; name="{safe_name}"\r\n\r\n'.encode("utf-8"))
         out.append(str(value).encode("utf-8"))
         out.append(b"\r\n")
     for name, filename, data, ctype in files:
+        safe_name = _sanitize_multipart_param(name, fallback="file")
+        safe_filename = _sanitize_multipart_param(filename, fallback="attachment")
+        safe_ctype = str(ctype or "application/octet-stream").replace("\r", "").replace("\n", "")
         out.append(f"--{boundary}\r\n".encode("utf-8"))
-        out.append(f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode("utf-8"))
-        out.append(f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"))
+        out.append(f'Content-Disposition: form-data; name="{safe_name}"; filename="{safe_filename}"\r\n'.encode("utf-8"))
+        out.append(f"Content-Type: {safe_ctype}\r\n\r\n".encode("utf-8"))
         out.append(data)
         out.append(b"\r\n")
     out.append(f"--{boundary}--\r\n".encode("utf-8"))

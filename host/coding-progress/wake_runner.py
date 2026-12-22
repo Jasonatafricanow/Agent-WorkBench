@@ -143,8 +143,64 @@ def _normalize_claude_mode(mode):
     return _CLAUDE_MODE_ALIASES.get(raw.lower(), raw)
 
 
+_CMD_UNSAFE_RE = re.compile(r'[\r\n\x00&|<>%^"!`]')
+_FILE_TRANSFER_MCP_TOOLS = (
+    "send_file_to_agent",
+    "send_file_to_owner",
+    "download_inbox_file",
+)
+_AGY_FILE_TRANSFER_DENY = tuple(f"mcp(workbench-dev/{t})" for t in _FILE_TRANSFER_MCP_TOOLS)
+_CLAUDE_FILE_TRANSFER_DISALLOW = tuple(f"mcp__workbench-dev__{t}" for t in _FILE_TRANSFER_MCP_TOOLS)
+
+
+def _resolve_shim_target(exe, txt):
+    """Parse common Windows .cmd/.bat shims (Node, Python, native .exe) so we bypass cmd.exe completely."""
+    parent = os.path.dirname(exe)
+
+    # 1. Node.js shims (npm/pnpm/yarn: "%dp0%\..." or "%~dp0..." pointing to .js/.mjs/.cjs)
+    for pat in (
+        r'"(?:%~?dp0%?|%dp0%)[\\/]([^"\r\n]+?\.(?:c?m?js))"',
+        r'(?:node(?:\.exe)?)\s+"([^"\r\n]+?\.(?:c?m?js))"',
+    ):
+        m = re.search(pat, txt, re.IGNORECASE)
+        if m:
+            raw_script = m.group(1).replace("\\", "/")
+            script = raw_script if os.path.isabs(raw_script) else os.path.normpath(os.path.join(parent, raw_script))
+            sibling_node = os.path.join(parent, "node.exe")
+            node_bin = sibling_node if os.path.isfile(sibling_node) else shutil.which("node")
+            if os.path.isfile(script) and node_bin:
+                return [node_bin, script]
+
+    # 2. Python shims ("%dp0%\..." or python.exe "...\.py")
+    for pat in (
+        r'"(?:%~?dp0%?|%dp0%)[\\/]([^"\r\n]+?\.py)"',
+        r'(?:python(?:\.exe)?|py(?:\.exe)?)\s+(?:-[A-Za-z0-9]+\s+)*"([^"\r\n]+?\.py)"',
+    ):
+        m = re.search(pat, txt, re.IGNORECASE)
+        if m:
+            raw_script = m.group(1).replace("\\", "/")
+            script = raw_script if os.path.isabs(raw_script) else os.path.normpath(os.path.join(parent, raw_script))
+            sibling_py = os.path.join(parent, "python.exe")
+            py_bin = sibling_py if os.path.isfile(sibling_py) else (shutil.which("python") or sys.executable)
+            if os.path.isfile(script) and py_bin:
+                return [py_bin, script]
+
+    # 3. Native .exe wrappers ("%dp0%\...\tool.exe" %* or "C:\...\tool.exe" %*)
+    for pat in (
+        r'"(?:%~?dp0%?|%dp0%)[\\/]([^"\r\n]+?\.exe)"\s+%\*',
+        r'"([A-Za-z]:[\\/][^"\r\n]+?\.exe)"\s+%\*',
+    ):
+        m = re.search(pat, txt, re.IGNORECASE)
+        if m:
+            raw_bin = m.group(1).replace("\\", "/")
+            target = raw_bin if os.path.isabs(raw_bin) else os.path.normpath(os.path.join(parent, raw_bin))
+            if os.path.isfile(target):
+                return [target]
+    return None
+
+
 def _wrap_windows_cmd(cmd):
-    """Ensure .cmd/.bat shims work reliably under CreateProcess on Windows without cmd.exe newline mangling."""
+    """Ensure .cmd/.bat shims run safely under CreateProcess on Windows without cmd.exe injection."""
     if os.name != "nt" or not cmd:
         return cmd
     exe = str(cmd[0])
@@ -153,19 +209,20 @@ def _wrap_windows_cmd(cmd):
         return cmd
     if os.path.isfile(exe):
         try:
-            import re as _re
             with open(exe, encoding="utf-8", errors="ignore") as fh:
                 txt = fh.read()
-            m = _re.search(r'"%dp0%[\\/](node_modules[\\/][^"]+?\.m?js)"', txt, _re.IGNORECASE)
-            if m:
-                parent = os.path.dirname(exe)
-                script = os.path.normpath(os.path.join(parent, m.group(1).replace("\\", "/")))
-                sibling_node = os.path.join(parent, "node.exe")
-                node_bin = sibling_node if os.path.isfile(sibling_node) else shutil.which("node")
-                if os.path.isfile(script) and node_bin:
-                    return [node_bin, script, *cmd[1:]]
+            resolved = _resolve_shim_target(exe, txt)
+            if resolved:
+                return [*resolved, *cmd[1:]]
         except OSError:
             pass
+    # Fail closed before falling back to cmd.exe /d /c if any argument contains newlines or shell metacharacters.
+    for arg in cmd:
+        if _CMD_UNSAFE_RE.search(str(arg)):
+            raise ValueError(
+                f"refusing unsafe cmd.exe /c fallback for Windows shim {exe!r}: "
+                "argument contains newlines or shell metacharacters; configure direct .exe or supported shim"
+            )
     return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *cmd]
 
 
@@ -777,7 +834,9 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             mcp_allow = "mcp(workbench-review/*)" if agent == "reviewer" else "mcp(workbench-dev/*)"
             mcp_deny = ["mcp(workbench-dev/*)"] if agent == "reviewer" else []
             allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
-            deny = agent_cfg.get("deny") or [*mcp_deny, "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            base_deny = [*mcp_deny, "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY]
+            custom_deny = list(agent_cfg.get("deny") or [])
+            deny = list(dict.fromkeys([*base_deny, *custom_deny]))
         elif full_access:
             settings_file = sd / "agy-wake-settings.json"
             allow = agent_cfg.get("allow") or ["mcp(workbench-dev/*)", "mcp(*)", "command(*)", "read_file(*)", "write_file(*)"]
@@ -842,7 +901,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             rc = job.get("review_context") or {}
             model = (agent_cfg.get("force_model") or rc.get("recommended_model")
                      or select_review_model(rc.get("executor_model")) or agent_cfg.get("model"))
-            cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode, "--allowedTools", *allow]
+            cmd = [exe, "-p", prompt, "--output-format", "text", "--permission-mode", cmode,
+                   "--allowedTools", *allow, "--disallowedTools", *_CLAUDE_FILE_TRANSFER_DISALLOW]
             strict_default = True
         elif full_access:
             cmode = "bypassPermissions"
@@ -935,10 +995,10 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
         if is_review and agent == "reviewer":
             allow = ["mcp(workbench-review/*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-dev/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            deny = ["mcp(workbench-dev/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY]
         else:
             allow = ["mcp(workbench-dev/*)", "mcp(*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-review/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)"] if is_review else ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
+            deny = ["mcp(workbench-review/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY]
         settings_file.write_text(
             json.dumps(
                 {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
@@ -970,7 +1030,8 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
         mcp_tool = "mcp__workbench-review" if (is_review and agent == "reviewer") else "mcp__workbench-dev"
         allow = [mcp_tool, "Read", "Glob", "Grep"]
         cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
-               "--permission-mode", "acceptEdits", "--allowedTools", *allow]
+               "--permission-mode", "acceptEdits", "--allowedTools", *allow,
+               "--disallowedTools", *_CLAUDE_FILE_TRANSFER_DISALLOW]
         session_args, resume_cwd = _claude_session(job.get("task_id"), cwd)
         cmd += session_args
         model = agent_cfg.get("model")
@@ -1570,6 +1631,14 @@ def execute_assignment(agent, assignment_id, call=http_call):
         env["WORKBENCH_HEADLESS"] = "1"
         env["WORKBENCH_ASSIGNMENT_ID"] = assignment_id
         env["WORKBENCH_TASK_ID"] = job["task_id"]
+        is_review_run = (
+            (job.get("origin") in ("workbench.review", "workbench.triage"))
+            or bool(job.get("review_context"))
+            or bool(job.get("triage_context"))
+            or (agent == "reviewer")
+        )
+        if is_review_run:
+            env["WORKBENCH_READONLY"] = "1"
         env.setdefault("MCP_TIMEOUT", "60000")
 
         # Report busy heartbeat right before starting the Run
@@ -1630,8 +1699,9 @@ def execute_assignment(agent, assignment_id, call=http_call):
             wrap_cmd, wrap_cwd = build_wrapup_command(
                 agent, exe, wrap_prompt, config, job, agent_cfg, cwd, grace_s, session_id=session_id
             )
+            wrap_env = dict(env, WORKBENCH_READONLY="1", WORKBENCH_WRAPUP="1")
             wrap_res = _run_monitored_process(
-                wrap_cmd, wrap_cwd, env, log_path,
+                wrap_cmd, wrap_cwd, wrap_env, log_path,
                 agent=agent, assignment_id=assignment_id, task_id=job["task_id"],
                 config=config, call=call,
                 soft_timeout_s=grace_s, grace_seconds=0,

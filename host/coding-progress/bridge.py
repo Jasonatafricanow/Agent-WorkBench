@@ -1,6 +1,8 @@
 """Incremental collector, local outbox and scoped WorkBench delivery."""
 import hashlib
 import json
+import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -205,6 +207,107 @@ client.close()
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
+_SENSITIVE_FILE_SUFFIXES = frozenset({
+    ".dpapi", ".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx", ".env",
+})
+_SENSITIVE_UPLOAD_DIR_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".kube"})
+_SENSITIVE_DOWNLOAD_DIR_NAMES = frozenset({".ssh", ".gnupg", ".git", "startup", "start menu"})
+_SENSITIVE_FILE_NAMES = frozenset({
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "authorized_keys", "known_hosts", ".env", ".netrc", ".npmrc", ".pypirc",
+})
+_SENSITIVE_FILE_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".env.")
+
+
+def _norm_path(path):
+    return Path(os.path.normcase(str(Path(path).resolve())))
+
+
+def _is_within(path, base):
+    try:
+        return _norm_path(path).is_relative_to(_norm_path(base))
+    except (OSError, ValueError):
+        return False
+
+
+def _authorized_roots(config):
+    raw_roots = config.get("roots") if isinstance(config, dict) else config
+    if not raw_roots:
+        return []
+    out = []
+    for item in raw_roots:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        try:
+            out.append(Path(s).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _is_sensitive_upload_path(path_obj):
+    parts_low = [part.lower() for part in path_obj.parts]
+    if any(part in _SENSITIVE_UPLOAD_DIR_NAMES for part in parts_low):
+        return True
+    name = path_obj.name.lower()
+    if name in _SENSITIVE_FILE_NAMES or name.startswith(_SENSITIVE_FILE_PREFIXES):
+        return True
+    if any(suf.lower() in _SENSITIVE_FILE_SUFFIXES for suf in path_obj.suffixes):
+        return True
+    return False
+
+
+def _is_sensitive_download_dir(path_obj):
+    parts_low = [part.lower() for part in path_obj.parts]
+    return any(part in _SENSITIVE_DOWNLOAD_DIR_NAMES for part in parts_low)
+
+
+def validate_upload_path(file_path, config=None):
+    """Resolve symlinks and enforce that upload file_path stays strictly inside authorized roots."""
+    raw_str = str(file_path or "").strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError("invalid file_path")
+    raw_p = Path(raw_str).expanduser()
+    resolved_p = raw_p.resolve()
+    if _is_within(resolved_p, state_dir()):
+        raise ValueError("refusing to upload file from WorkBench state_dir")
+    if _is_sensitive_upload_path(raw_p) or _is_sensitive_upload_path(resolved_p):
+        raise ValueError("refusing to upload sensitive credential or secret file")
+    roots = _authorized_roots(config)
+    if not roots:
+        raise ValueError("no authorized roots configured for file upload")
+    resolved_norm = _norm_path(resolved_p)
+    if not any(_is_within(resolved_p, r) and resolved_norm != _norm_path(r) for r in roots):
+        raise ValueError("file_path must reside strictly inside authorized roots")
+    if not resolved_p.is_file():
+        raise ValueError(f"file not found: {file_path}")
+    return resolved_p
+
+
+def validate_download_dir(dest_dir, config=None):
+    """Resolve symlinks and enforce that download dest_dir stays inside authorized roots or inbox."""
+    sd = state_dir().resolve()
+    inbox = sd / "inbox"
+    if dest_dir is None or not str(dest_dir).strip():
+        return inbox
+    raw_str = str(dest_dir).strip()
+    if "\x00" in raw_str:
+        raise ValueError("invalid dest_dir")
+    raw_d = Path(raw_str).expanduser()
+    resolved_d = raw_d.resolve()
+    if _is_sensitive_download_dir(raw_d) or _is_sensitive_download_dir(resolved_d):
+        raise ValueError("refusing to download into sensitive directory")
+    in_inbox = _is_within(resolved_d, inbox)
+    if _is_within(resolved_d, sd) and not in_inbox:
+        raise ValueError("refusing to download into WorkBench state_dir outside inbox")
+    roots = _authorized_roots(config)
+    if not in_inbox and not any(_is_within(resolved_d, r) for r in roots):
+        raise ValueError("dest_dir must reside inside authorized roots or inbox directory")
+    if resolved_d.exists() and not resolved_d.is_dir():
+        raise ValueError("dest_dir is not a directory")
+    return resolved_d
+
 
 def _require_executor(config, agent):
     expected = principals(config).get(client_name(agent))
@@ -295,10 +398,9 @@ def _unwrap_envelope(status, envelope, expected, *, allow_missing_executor=False
     return result
 
 
-def _read_upload_file(file_path, *, limit_label="50 MB"):
-    p = Path(file_path).expanduser().resolve()
-    if not p.is_file():
-        raise ValueError(f"file not found: {file_path}")
+def _read_upload_file(file_path, *, config=None, roots=None, limit_label="50 MB"):
+    eff_cfg = config if config is not None else ({"roots": list(roots)} if roots is not None else None)
+    p = validate_upload_path(file_path, eff_cfg)
     size = p.stat().st_size
     if size <= 0:
         raise ValueError("file is empty")
@@ -311,7 +413,7 @@ def _upload_file(config, agent, route, file_path, *, ssh_meta, http_headers, lim
     from urllib.parse import quote
 
     expected = _require_executor(config, agent)
-    filename, raw = _read_upload_file(file_path, limit_label=limit_label)
+    filename, raw = _read_upload_file(file_path, config=config, limit_label=limit_label)
     token = credential(agent)
     if "ssh" in config:
         meta = {"route": route, "token": token, "filename": filename, **ssh_meta}
@@ -355,6 +457,7 @@ def download_agent_file(config, agent, file_id, dest_dir=None):
     from urllib.parse import unquote
 
     expected = _require_executor(config, agent)
+    out_dir = validate_download_dir(dest_dir, config)
     token = credential(agent)
     if "ssh" in config:
         payload = json.dumps({"token": token, "file_id": file_id}).encode("utf-8")
@@ -392,15 +495,21 @@ def download_agent_file(config, agent, file_id, dest_dir=None):
         except OSError:
             raise TransportError("connection") from None
 
+    expected_sha = str(expected_sha or "").strip().lower()
+    if not expected_sha or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise TransportError("missing_checksum", "missing or invalid X-File-Sha256 header")
     actual_sha = hashlib.sha256(raw).hexdigest()
-    if expected_sha and actual_sha != expected_sha:
+    if actual_sha != expected_sha:
         raise TransportError("checksum_mismatch", f"expected {expected_sha}, got {actual_sha}")
-    safe_base = Path(filename.replace("\\", "/")).name or f"{file_id}.bin"
-    out_dir = Path(dest_dir).expanduser().resolve() if dest_dir else (state_dir() / "inbox")
+    raw_base = Path(str(filename or "").replace("\\", "/")).name
+    raw_base = re.sub(r"[\x00-\x1f\x7f]", "", raw_base).strip()
+    safe_base = raw_base if raw_base and raw_base not in (".", "..") else f"{file_id}.bin"
     out_dir.mkdir(parents=True, exist_ok=True)
     saved = out_dir / safe_base
-    if saved.exists():
+    if saved.exists() or saved.is_symlink():
         saved = out_dir / f"{saved.stem}_{file_id[-6:]}{saved.suffix}"
+    if saved.is_symlink() or not _is_within(saved, out_dir):
+        raise ValueError("resolved download destination escapes dest_dir")
     saved.write_bytes(raw)
     return {
         "file_id": file_id,
@@ -576,24 +685,33 @@ def flush(db, config, call=http_call, now=None):
     return {"sent": sent, "errors": errors}
 
 
+_NOTIFY_DESKTOP_PS = (
+    "Add-Type -AssemblyName System.Windows.Forms; "
+    "$n = New-Object System.Windows.Forms.NotifyIcon; "
+    "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+    "$n.Visible = $true; "
+    "$n.ShowBalloonTip(8000, [string]$env:WB_NOTIFY_TITLE, [string]$env:WB_NOTIFY_BODY, "
+    "[System.Windows.Forms.ToolTipIcon]::Info); "
+    "Start-Sleep -Seconds 2; $n.Dispose()"
+)
+
+
+def _sanitize_notify_text(text, max_len):
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    return cleaned[:max_len]
+
+
 def _notify_desktop(title, body):
     """Best-effort non-blocking Windows desktop notification for newly arrived peer tasks."""
-    import os
     if os.name != "nt":
         return
-    t = title.replace("'", "''")[:80]
-    b = body.replace("'", "''")[:200]
-    ps = (
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "$n = New-Object System.Windows.Forms.NotifyIcon; "
-        "$n.Icon = [System.Drawing.SystemIcons]::Information; "
-        "$n.Visible = $true; "
-        f"$n.ShowBalloonTip(8000, '{t}', '{b}', [System.Windows.Forms.ToolTipIcon]::Info); "
-        "Start-Sleep -Seconds 2; $n.Dispose()"
-    )
+    env = os.environ.copy()
+    env["WB_NOTIFY_TITLE"] = _sanitize_notify_text(title, 80)
+    env["WB_NOTIFY_BODY"] = _sanitize_notify_text(body, 200)
     try:
         subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _NOTIFY_DESKTOP_PS],
+            env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

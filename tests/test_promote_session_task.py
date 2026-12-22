@@ -42,10 +42,10 @@ class PromoteSessionTaskTest(unittest.TestCase):
                    VALUES('prof-1','ws','agent-reports','active',1,'agent_supervised','owner','owner','[]','[]','[]','[]',?,?)""",
                 (NOW, NOW),
             )
-            # Seed a completed verification subtask (e.g. JSCSR subtask)
+            # Seed a completed verification subtask (e.g. Workstation subtask)
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
-                   VALUES('task-sub1','ws','owner','JSCSR 实测验证子单','DONE',2,1,?,?)""",
+                   VALUES('task-sub1','ws','owner','Workstation 实测验证子单','DONE',2,1,?,?)""",
                 (NOW, NOW),
             )
         register(self.db, "ws", "agy", "Antigravity (agy)", "agy_tok_" + "x" * 32)
@@ -122,7 +122,7 @@ class PromoteSessionTaskTest(unittest.TestCase):
                 idempotency_key="prm-bad",
                 operations=[{
                     "op": "executor_promote_session",
-                    "title": "ThinkPad 开发进度",
+                    "title": "Laptop 开发进度",
                     "session_id": "sess-bad",
                     "evidence_type": "explicit_user",
                 }],

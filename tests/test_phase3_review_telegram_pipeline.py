@@ -111,7 +111,7 @@ class Phase3ReviewTelegramPipelineTest(unittest.TestCase):
         register(self.db, "ws", "dev", "Dev Agent", self.dev_token)
         register(self.db, "ws", "reviewer", "Auto-Reviewer", self.rev_token)
         register(self.db, "ws", "triage_bot", "差事专员", self.triage_token)
-        bind_identity(self.db, provider="telegram", bot_id="xiyue",
+        bind_identity(self.db, provider="telegram", bot_id="companion",
                       external_user_id="999001", principal_id="owner")
         # Grant personal_triage_read ONLY to triage_bot (NOT dev!)
         grant_executor_cap(self.db, workspace="ws", principal="triage_bot",
@@ -271,7 +271,7 @@ class Phase3ReviewTelegramPipelineTest(unittest.TestCase):
         with mock.patch("workdesk.outbox_dispatcher.tg_send", new=_fake_tg_send):
             stat = dispatch_once(
                 wb_url=self.wb_url, wb_token=self.host_token, workspace="ws",
-                bot_tokens={"xiyue": "bot-tok-1"},
+                bot_tokens={"companion": "bot-tok-1"},
             )
         self.assertEqual(stat["sent"], 1)
         self.assertEqual(len(captured), 1)
@@ -329,12 +329,12 @@ class Phase3ReviewTelegramPipelineTest(unittest.TestCase):
             self.app.memory_bridge,
             triage_actor,
             {"task_id": tid, "scope": "full"},
-            statebar_fetcher=lambda q: {"subject_id": "xiyue-user", "items": [{"key": "awake", "status": "active"}]},
+            statebar_fetcher=lambda q: {"subject_id": "demo-user", "items": [{"key": "awake", "status": "active"}]},
             now=NOW,
         )
         self.assertEqual(full["scope"], "full")
         self.assertTrue(any("去了法院人好多" in it["text"] for it in full["memory_evidence"]["personal"]))
-        self.assertEqual(full["statebar_context"]["subject_id"], "xiyue-user")
+        self.assertEqual(full["statebar_context"]["subject_id"], "demo-user")
 
         # 4. Explain notice under sleeping Statebar: normal deferred, P0 breaks through!
         exp_norm = pipeline_explain(

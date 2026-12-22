@@ -55,15 +55,15 @@ class DispatchConcurrencyAndP0Tests(unittest.TestCase):
             max_autonomy_level="agent_supervised",
             allowed_actions=[],
         )
-        register(self.db, "ws", "agy", "Antigravity (agy) · ThinkPad", "a" * 40)
-        register(self.db, "ws", "claude", "Claude Code · ThinkPad", "c" * 40)
-        register(self.db, "ws", "codex", "Codex · ThinkPad", "d" * 40)
+        register(self.db, "ws", "agy", "Antigravity (agy) · Laptop", "a" * 40)
+        register(self.db, "ws", "claude", "Claude Code · Laptop", "c" * 40)
+        register(self.db, "ws", "codex", "Codex · Laptop", "d" * 40)
         self.agy = ActorContext("ws", "agy", "editor", "executor")
         self.claude = ActorContext("ws", "claude", "editor", "executor")
         self.codex = ActorContext("ws", "codex", "editor", "executor")
-        record_heartbeat(self.db, self.agy, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
-        record_heartbeat(self.db, self.claude, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
-        record_heartbeat(self.db, self.codex, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, self.agy, {"host_name": "Laptop", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, self.claude, {"host_name": "Laptop", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, self.codex, {"host_name": "Laptop", "runner_status": "idle"}, now=NOW)
 
     def _create_and_assign(self, key: str, title: str, executor: str) -> str:
         return self.svc.apply(
@@ -143,8 +143,8 @@ class DispatchConcurrencyAndP0Tests(unittest.TestCase):
         # 2. agy is now busy; codex is idle (but in 30m workspace-wide cooldown from t1).
         #    When claude fails on a DIFFERENT task t2, fallback must skip codex and pick busy agy.
         self.now = "2026-12-17T10:05:00Z"
-        record_heartbeat(self.db, self.agy, {"host_name": "ThinkPad", "runner_status": "busy"}, now=self.now)
-        record_heartbeat(self.db, self.codex, {"host_name": "ThinkPad", "runner_status": "idle"}, now=self.now)
+        record_heartbeat(self.db, self.agy, {"host_name": "Laptop", "runner_status": "busy"}, now=self.now)
+        record_heartbeat(self.db, self.codex, {"host_name": "Laptop", "runner_status": "idle"}, now=self.now)
         t2 = self._create_and_assign("m2", "NAS Tailscale", "claude")
         aid2 = self._claim_for(self.claude, t2, "m2")
         r2 = self.svc.apply(
@@ -169,7 +169,7 @@ class DispatchConcurrencyAndP0Tests(unittest.TestCase):
                 (t1, self.now, self.now),
             )
         self.now = "2026-12-17T10:11:00Z"
-        record_heartbeat(self.db, self.codex, {"host_name": "ThinkPad", "runner_status": "idle"}, now=self.now)
+        record_heartbeat(self.db, self.codex, {"host_name": "Laptop", "runner_status": "idle"}, now=self.now)
         t3 = self._create_and_assign("m3", "Recovery probe", "agy")
         aid3 = self._claim_for(self.agy, t3, "m3")
         r3 = self.svc.apply(
@@ -212,7 +212,7 @@ class DispatchConcurrencyAndP0Tests(unittest.TestCase):
                 c.execute("UPDATE delivery_outbox SET not_before=NULL WHERE dedupe_key='dnd-no-exhaust'")
 
     def test_statebar_push_visible_across_process_via_dnd_endpoint(self):
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="tg-1", principal_id="owner")
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="tg-1", principal_id="owner")
         host_token = "host-secret-token-123456"
         app = WorkbenchApp(self.db, host_token=host_token, clock=lambda: self.now)
         srv = HTTPServer(("127.0.0.1", 0), make_handler(app))
@@ -253,7 +253,7 @@ class DispatchConcurrencyAndP0Tests(unittest.TestCase):
                     wb_url=wb_url,
                     wb_token=host_token,
                     workspace="ws",
-                    bot_tokens={"xiyue": "tok-x", "default": "tok-d"},
+                    bot_tokens={"companion": "tok-x", "default": "tok-d"},
                     statebar_bridge=None,
                 )
         self.assertEqual(res["deferred"], 1)
