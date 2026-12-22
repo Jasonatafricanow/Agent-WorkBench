@@ -26,3 +26,15 @@ workdesk = ["_resources/db/*.sql", "_resources/db/migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts", "host/coding-progress"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE001", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
