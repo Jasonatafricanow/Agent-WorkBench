@@ -2806,6 +2806,22 @@ def _strip_base(raw_path: str) -> tuple[str, str]:
     return route, query
 
 
+def _drain_small_post_body(handler: BaseHTTPRequestHandler, *, max_bytes: int = 65_536) -> None:
+    """Drain small unread POST bodies before early 4xx replies so Windows loopback TCP never emits RST."""
+    if getattr(handler, "command", "") != "POST" or getattr(handler, "_body_consumed", False):
+        return
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except (ValueError, TypeError):
+        return
+    if 0 < length <= max_bytes:
+        try:
+            handler.rfile.read(length)
+            handler._body_consumed = True
+        except OSError:
+            pass
+
+
 def make_handler(app: WorkbenchApp, *, host_api: bool = True):
     """host_api=False: the LAN listener — read-only dashboard pages and /status/v1 by default
     (POST returns 405 unless WORKBENCH_LAN_ALLOW_FORMS=1 explicitly enables /owner/ops & /requester/ops).
@@ -2826,6 +2842,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             pass
 
         def _send(self, status: int, payload: Any, content_type: str = "application/json") -> None:
+            if status >= 400:
+                _drain_small_post_body(self)
             data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type + "; charset=utf-8")
@@ -2833,6 +2851,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def _read_body(self, length: int) -> bytes:
+            self._body_consumed = True
+            return self.rfile.read(length)
 
         def do_GET(self):
             route, query = _strip_base(self.path)
@@ -3036,7 +3058,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 500_000:
                 return self._send(413, {"code": "TOO_LARGE"})
-            parsed_multi = parse_qs(self.rfile.read(length).decode("utf-8"))
+            parsed_multi = parse_qs(self._read_body(length).decode("utf-8"))
             form = {k: v[0] for k, v in parsed_multi.items() if v}
             form["__multi__"] = parsed_multi
             if not hmac.compare_digest(form.get("csrf", ""), csrf_value(app.owner_token)):
@@ -3088,7 +3110,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             length = int(self.headers.get("Content-Length") or 0)
             if length > 20_000:
                 return self._send(413, {"code": "TOO_LARGE"})
-            parsed_multi = parse_qs(self.rfile.read(length).decode("utf-8"))
+            parsed_multi = parse_qs(self._read_body(length).decode("utf-8"))
             form = {k: v[0] for k, v in parsed_multi.items() if v}
             form["__multi__"] = parsed_multi
             from .requester_ui import requester_csrf, run_requester_form
@@ -3113,6 +3135,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             self.end_headers()
 
         def do_POST(self):
+            self._body_consumed = False
             if not host_api and os.environ.get("WORKBENCH_LAN_ALLOW_FORMS") != "1":
                 return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
             route, _ = _strip_base(self.path)
@@ -3127,7 +3150,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 if length > 64_000:
                     return self._send(413, {"ok": False, "code": "TOO_LARGE"})
                 try:
-                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    body = json.loads(self._read_body(length).decode("utf-8") or "{}")
                     if not isinstance(body, dict):
                         raise InvalidOperation("JSON body must be an object")
                     res = (app.mobile_quick_add(body) if route == "/api/mobile/quick_add"
@@ -3161,6 +3184,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         return self._send(413, {"code": "TOO_LARGE", "message": "file exceeds 50 MB limit"})
                     chunks: list[bytes] = []
                     remaining = length
+                    self._body_consumed = True
                     while remaining > 0:
                         chunk = self.rfile.read(min(remaining, 262_144))
                         if not chunk:
@@ -3209,7 +3233,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     length = int(self.headers.get("Content-Length") or 0)
                     if length > 64_000:
                         return self._send(413, {"code": "TOO_LARGE"})
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = json.loads(self._read_body(length) or b"{}")
                     meta, raw_bytes = app.executor_download_agent_file(executor, file_id=str(body.get("file_id") or ""))
                     from urllib.parse import quote as _urlquote
                     self.send_response(200)
@@ -3251,7 +3275,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > 1_000_000:
                     return self._send(413, {"code": "TOO_LARGE"})
-                body = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(self._read_body(length) or b"{}")
                 if not isinstance(body, dict):
                     raise InvalidOperation("body must be a JSON object")
                 if executor:
@@ -3581,6 +3605,8 @@ def make_status_handler(app: WorkbenchApp):
             pass
 
         def _send(self, status: int, payload: Any, content_type: str = "application/json") -> None:
+            if status >= 400:
+                _drain_small_post_body(self)
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type + "; charset=utf-8")
@@ -3595,6 +3621,7 @@ def make_status_handler(app: WorkbenchApp):
             return _status_reply(self, app)
 
         def do_POST(self):
+            self._body_consumed = False
             return self._send(405, {"code": "METHOD_NOT_ALLOWED"})
     return StatusHandler
 
