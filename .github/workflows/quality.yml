@@ -3,6 +3,10 @@ on:
   push:
     branches: [main, feat/**]
   pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   contracts:
     runs-on: ubuntu-latest
