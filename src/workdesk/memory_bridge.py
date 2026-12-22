@@ -83,17 +83,49 @@ def _normalize_truespan_source_kind(source_kind: str | None) -> str:
     return "user_authored"
 
 
+_BRANCH_CTRL_PREFIXES = ("br:t:", "branch:tentative:")
+_BRANCH_ABANDONED_TAGS = frozenset({"br:x", "branch:abandoned"})
+
+
+def is_branch_control_facet(facet: str) -> bool:
+    """Return True iff `facet` is a ProjectTree v2 branch control tag (`br:t:*` / `br:x`)."""
+    low = str(facet or "").strip().lower()
+    return low in _BRANCH_ABANDONED_TAGS or low.startswith(_BRANCH_CTRL_PREFIXES)
+
+
+def normalize_branch_run_key(run_id: str) -> str:
+    """Compact deterministic run key (<= 12 chars) matching MR-Mem `_utils.normalize_branch_run_key`."""
+    clean = str(run_id or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 12 and re.fullmatch(r"[A-Za-z0-9_-]+", clean):
+        return clean.lower()
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:10]
+
+
+def format_tentative_branch_facet(run_id: str) -> str:
+    """Format a compact tentative branch control facet (`br:t:<key>`, `<= 17` chars)."""
+    key = normalize_branch_run_key(run_id)
+    return f"br:t:{key}" if key else ""
+
+
 def _normalize_truespan_facets(facets: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Preserve up to 2 business facets (`<= 32` chars) plus up to 1 branch control tag (`<= 48` chars)."""
     if not facets:
         return []
-    out: list[str] = []
+    biz: list[str] = []
+    ctrl: list[str] = []
     for item in facets:
         s = str(item or "").strip()
-        if s and len(s) <= 32 and s not in out:
-            out.append(s)
-        if len(out) >= 2:
-            break
-    return out
+        if not s:
+            continue
+        if is_branch_control_facet(s):
+            if len(s) <= 48 and not ctrl:
+                ctrl.append(s)
+            continue
+        if len(s) <= 32 and s not in biz and len(biz) < 2:
+            biz.append(s)
+    return [*biz, *ctrl]
 
 
 def _normalize_occurred_at_hint(hint: str | None, *, fallback_text: str = "") -> str | None:
@@ -233,10 +265,12 @@ def _build_truespan_inline_proposal(
     occurred_at_hint: str | None = None,
     after_sb_ids: list[str] | tuple[str, ...] | None = None,
     updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+    contradicts_sb_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     clean_facets = _normalize_truespan_facets(facets)
     clean_after = _normalize_sb_ids(after_sb_ids)
     clean_updates = _normalize_sb_ids(updates_sb_ids)
+    clean_contradicts = _normalize_sb_ids(contradicts_sb_ids)
     items: list[dict[str, Any]] = []
     single = len(chunks) == 1
     for idx, chunk in enumerate(chunks):
@@ -251,7 +285,25 @@ def _build_truespan_inline_proposal(
                 "text": sb_text,
                 "standing": bool(standing),
             }
-            extra_after = [aid for aid in clean_after if aid not in clean_updates]
+            extra_contradicts = [cid for cid in clean_contradicts if cid not in clean_updates]
+            if extra_contradicts:
+                item["contradicts"] = extra_contradicts
+            extra_after = [
+                aid
+                for aid in clean_after
+                if aid not in clean_updates and aid not in extra_contradicts
+            ]
+            if extra_after:
+                item["after"] = extra_after
+        elif idx == 0 and clean_contradicts:
+            item = {
+                "action": "contradicts",
+                "target_id": clean_contradicts[0],
+                "contradicts": list(clean_contradicts),
+                "text": sb_text,
+                "standing": bool(standing),
+            }
+            extra_after = [aid for aid in clean_after if aid not in clean_contradicts]
             if extra_after:
                 item["after"] = extra_after
         else:
@@ -293,6 +345,7 @@ def _build_truespan_add_payload(
     inline_proposal: dict[str, Any] | None = None,
     after_sb_ids: list[str] | tuple[str, ...] | None = None,
     updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+    contradicts_sb_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     eff_source_kind = _normalize_truespan_source_kind(source_kind)
     chunks = _chunk_truespan_messages(clean_summary)
@@ -316,6 +369,7 @@ def _build_truespan_add_payload(
             occurred_at_hint=occurred_at_hint,
             after_sb_ids=after_sb_ids,
             updates_sb_ids=updates_sb_ids,
+            contradicts_sb_ids=contradicts_sb_ids,
         )
     )
     add_payload: dict[str, Any] = {
@@ -755,6 +809,51 @@ class MemoryBridge:
                     break
         return out
 
+    def list_task_sb_ids(
+        self,
+        workspace_id: str,
+        task_id: str,
+        *,
+        memory_user_id: str | None = None,
+        note_kinds: tuple[str, ...] | list[str] | None = None,
+        artifact_slot: str | None = None,
+        limit: int = 8,
+    ) -> list[str]:
+        """Return up to `limit` distinct valid `N<k>` SB IDs bound to `task_id` newest-first."""
+        clean_tid = (task_id or "").strip()
+        if not clean_tid:
+            return []
+        clauses = ["workspace_id=?", "task_id=?"]
+        params: list[Any] = [workspace_id, clean_tid]
+        if memory_user_id:
+            clauses.append("memory_user_id=?")
+            params.append(memory_user_id)
+        if artifact_slot and artifact_slot.strip():
+            clauses.append("artifact_slot=?")
+            params.append(artifact_slot.strip())
+        clean_kinds = [str(k).strip() for k in (note_kinds or ()) if str(k).strip()]
+        if clean_kinds:
+            clauses.append(f"note_kind IN ({','.join('?' for _ in clean_kinds)})")
+            params.extend(clean_kinds)
+        cap = max(1, min(32, int(limit)))
+        with read_snapshot(self._db) as conn:
+            rows = conn.execute(
+                f"""SELECT sb_global_id FROM task_memory_links
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at DESC, seq_in_entry DESC, rowid DESC LIMIT ?""",
+                (*params, cap * 2),
+            ).fetchall()
+        out: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            cand = str(r["sb_global_id"] or "").strip().upper()
+            if _GLOBAL_SB_ID_RE.match(cand) and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+                if len(out) >= cap:
+                    break
+        return out
+
     def list_task_memory_links(
         self,
         workspace_id: str,
@@ -1021,6 +1120,7 @@ class MemoryBridge:
         origin_task_id: str | None = None,
         after_sb_ids: list[str] | tuple[str, ...] | None = None,
         updates_sb_ids: list[str] | tuple[str, ...] | None = None,
+        contradicts_sb_ids: list[str] | tuple[str, ...] | None = None,
         auto_chain_task: bool = False,
     ) -> dict[str, Any]:
         user_id = self._authorize(actor, "memory.write")
@@ -1124,12 +1224,14 @@ class MemoryBridge:
                     ts_user_id = ts_user_id_for_write
                     eff_after = _normalize_sb_ids(after_sb_ids)
                     eff_updates = _normalize_sb_ids(updates_sb_ids)
+                    eff_contradicts = _normalize_sb_ids(contradicts_sb_ids)
                     if (
                         auto_chain_task
                         and clean_task_id
                         and not inline_proposal
                         and not eff_after
                         and not eff_updates
+                        and not eff_contradicts
                     ):
                         prev_sb = self._latest_task_sb_id_conn(
                             conn,
@@ -1156,6 +1258,7 @@ class MemoryBridge:
                         inline_proposal=inline_proposal,
                         after_sb_ids=eff_after or None,
                         updates_sb_ids=eff_updates or None,
+                        contradicts_sb_ids=eff_contradicts or None,
                     )
                 else:
                     ts_ms = _iso_to_unix_ms(now)
@@ -1475,4 +1578,98 @@ class MemoryBridge:
             "stretches": [],
             "stretch_links": [],
             "project_trees": [],
+        }
+
+    def tree_mount(
+        self,
+        actor: ActorContext,
+        *,
+        scope: str | None = None,
+        profile_mode: str = "work",
+        stable_key: str | None = None,
+        module_hints: list[str] | tuple[str, ...] | None = None,
+        query: str = "",
+        include_analogies: bool = True,
+        include_frontier: bool = True,
+        include_tentative_run_id: str | None = None,
+        max_contracts: int = 12,
+        max_scars: int = 8,
+        max_frontier: int = 6,
+        as_of: str | None = None,
+        session_kind: str | None = "work",
+        timeout_seconds: float | None = 2.5,
+    ) -> dict[str, Any]:
+        """Mount a Prefix-Cache-aligned ProjectTree v2 subtree via MR-Mem `POST /v1/memory/tree`.
+
+        Fail-soft when offline, timed out, or connected to an older MR-Mem server without `/v1/memory/tree`,
+        so task claim/dispatch is never blocked.
+        """
+        user_id = self._authorize(actor, "memory.read")
+        empty_base: dict[str, Any] = {
+            "executor_id": actor.principal_id,
+            "memory_user_id": user_id,
+            "unavailable": True,
+            "matched": False,
+            "tree_id": "",
+            "stable_key": (stable_key or "").strip(),
+            "root_signature": "",
+            "children": [],
+            "trunk_contracts": [],
+            "repo_guardrails_and_analogies": {
+                "repo_sops": [],
+                "cross_tree_analogies": [],
+            },
+            "module_guardrails": {
+                "sops": [],
+                "scars": [],
+            },
+            "active_frontier": [],
+            "tentative_drafts": [],
+            "cache_aligned_blocks": [],
+        }
+        if self._api_mode != "truespan_v41":
+            return {**empty_base, "reason": "mode_not_truespan_v41"}
+        ts_user_id = _resolve_truespan_scope_user_id(
+            actor.workspace_id, session_kind=session_kind or "work"
+        )
+        clean_hints = [str(h).strip() for h in (module_hints or ()) if str(h).strip()][:32]
+        req_body: dict[str, Any] = {
+            "user_id": ts_user_id,
+            "profile_mode": (profile_mode or "work").strip().lower() or "work",
+            "query": str(query or "").strip()[:500],
+            "include_analogies": bool(include_analogies),
+            "include_frontier": bool(include_frontier),
+            "max_contracts": max(0, min(64, int(max_contracts))),
+            "max_scars": max(0, min(64, int(max_scars))),
+            "max_frontier": max(0, min(64, int(max_frontier))),
+        }
+        if scope and str(scope).strip():
+            req_body["scope"] = str(scope).strip()
+        if stable_key and str(stable_key).strip():
+            req_body["stable_key"] = str(stable_key).strip()
+        if clean_hints:
+            req_body["module_hints"] = clean_hints
+        if include_tentative_run_id and str(include_tentative_run_id).strip():
+            req_body["include_tentative_run_id"] = str(include_tentative_run_id).strip()
+        if as_of and str(as_of).strip():
+            req_body["as_of"] = str(as_of).strip()
+
+        status, data = self._post(
+            "/v1/memory/tree",
+            req_body,
+            timeout_seconds=timeout_seconds,
+        )
+        if status == 200 and isinstance(data, dict):
+            return {
+                "executor_id": actor.principal_id,
+                "memory_user_id": ts_user_id,
+                "engine_mode": "truespan_v41",
+                "unavailable": False,
+                **data,
+            }
+        return {
+            **empty_base,
+            "memory_user_id": ts_user_id,
+            "status": status,
+            "error": data.get("error", status) if isinstance(data, dict) else status,
         }
