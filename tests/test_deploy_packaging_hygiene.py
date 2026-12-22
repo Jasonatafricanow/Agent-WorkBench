@@ -36,7 +36,7 @@ FORBIDDEN_TOKEN_SHA256 = frozenset({
     "9376a6b52adb1ce1",
 })
 
-# SHA-256[:16] digests checked on non-design-demo source/deploy/dev artifacts.
+# SHA-256[:16] digests checked across all scanned source/deploy/dev/docs artifacts.
 FORBIDDEN_PERSONAL_SHA256 = frozenset({
     "09583030dd1a6eda",
     "04b81d60d79a0181",
@@ -111,7 +111,7 @@ TEXT_SUFFIXES = {
 }
 
 
-def _iter_scan_files(roots: tuple[str, ...] = ("deploy", "src", "host", "docs", "design-demos", "db", "dev", "scripts")) -> list[Path]:
+def _iter_scan_files(roots: tuple[str, ...] = ("deploy", "src", "host", "docs", "dev", "scripts")) -> list[Path]:
     files: list[Path] = []
     for p in sorted(ROOT.glob("Dockerfile*")):
         if p.is_file():
@@ -145,18 +145,18 @@ class DeployPackagingHygieneTests(unittest.TestCase):
 
     def test_no_unscrubbed_personal_preview_artifacts(self) -> None:
         hits: list[str] = []
-        for path in _iter_scan_files(("deploy", "src", "host", "docs", "db", "dev", "scripts")):
+        for path in _iter_scan_files():
             text = path.read_text(encoding="utf-8", errors="replace")
             rel = path.relative_to(ROOT).as_posix()
             for item in _find_forbidden_matches(text, include_quoted_personal=True):
                 hits.append(f"{rel}:{item}")
         self.assertEqual(hits, [], "Unscrubbed personal data found:\n" + "\n".join(hits))
+        self.assertFalse((ROOT / "design-demos").exists())
         self.assertFalse((ROOT / "dev" / "preview_dashboard.py").exists())
 
     def test_root_and_deploy_dockerfiles_in_sync_and_hardened(self) -> None:
+        self.assertFalse((ROOT / "deploy" / "Dockerfile").exists())
         root_df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-        deploy_df = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
-        self.assertEqual(root_df, deploy_df)
         self.assertIn("FROM python:3.12-slim", root_df)
         self.assertIn("USER workbench", root_df)
         self.assertIn("HEALTHCHECK", root_df)

@@ -14,8 +14,8 @@ from workdesk.runtime_bridge import (
     WakeEvent,
     WakeEventStore,
 )
+from workdesk.storage import _schema_text
 
-SCHEMA = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
 NOW = "2026-11-16T15:00:00Z"
 LATER = "2026-11-16T15:05:00Z"
 
@@ -27,7 +27,7 @@ class WakeEventTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / "events.sqlite"
         conn = sqlite3.connect(self.path)
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+        conn.executescript(_schema_text())
         conn.execute(
             """INSERT INTO principals(id,display_name,kind,created_at)
                VALUES('owner','Owner','human',?)""", (NOW,)

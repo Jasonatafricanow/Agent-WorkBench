@@ -8,11 +8,9 @@ Covers:
 - Matrix 5 (P2·06): MemoryBridge standard /add + /search contract, same-key different-summary 409,
   and online 200 write retiring pending queue without stale overwrite.
 - Matrix 6 (P2·08): Workspace-scoped delivery_outbox dedupe_key + request_sha256 conflict 409.
-- Matrix 7 (P2·09): Byte-for-byte parity between repo db/ and packaged src/workdesk/_resources/db/.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import tempfile
@@ -385,26 +383,3 @@ class WorkBenchV02ResilienceMatrixTests(unittest.TestCase):
         )
         self.assertNotEqual(other_ws["delivery_id"], first["delivery_id"])
         self.assertNotIn("duplicate", other_ws)
-
-    def test_matrix7_packaged_sql_resources_match_repo_db_sha256(self):
-        """P2·09: repo db/ and packaged src/workdesk/_resources/db/ never drift."""
-        repo_root = Path(__file__).resolve().parents[1]
-        repo_db = repo_root / "db"
-        pkg_db = repo_root / "src" / "workdesk" / "_resources" / "db"
-
-        def _norm_sha(path: Path) -> str:
-            return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-
-        self.assertEqual(
-            _norm_sha(repo_db / "schema.sql"),
-            _norm_sha(pkg_db / "schema.sql"),
-        )
-        repo_migs = sorted(p.name for p in (repo_db / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
-        pkg_migs = sorted(p.name for p in (pkg_db / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
-        self.assertEqual(repo_migs, pkg_migs)
-        for name in repo_migs:
-            self.assertEqual(
-                _norm_sha(repo_db / "migrations" / name),
-                _norm_sha(pkg_db / "migrations" / name),
-                f"SQL drift detected in {name}",
-            )

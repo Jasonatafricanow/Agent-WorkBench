@@ -1,17 +1,15 @@
 """Schema integrity smoke tests; only synthetic data, no credentials."""
-from pathlib import Path
 import sqlite3
 import unittest
 
-
-SCHEMA = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
+from workdesk.storage import _schema_text
 
 
 class SchemaTests(unittest.TestCase):
     def setUp(self):
         self.c = sqlite3.connect(":memory:")
         self.c.execute("PRAGMA foreign_keys=ON")
-        self.c.executescript(SCHEMA.read_text(encoding="utf-8"))
+        self.c.executescript(_schema_text())
         self.c.execute(
             "INSERT INTO principals(id,display_name,kind,created_at) "
             "VALUES('owner','Owner','human','2026-11-16T00:00:00Z')"

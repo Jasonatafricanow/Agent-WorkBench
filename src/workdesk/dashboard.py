@@ -643,14 +643,6 @@ def _agent_ready_for_review(database, workspace_id: str) -> list[dict]:
             (workspace_id,))]
 
 
-def _watches_for(database, workspace_id: str, task_id: str) -> list[dict]:
-    with closing(connect(database)) as conn:
-        return [dict(r) for r in conn.execute(
-            """SELECT id, source_kind, target_ref, expected_value, last_observed_value, status, updated_at
-               FROM external_watches WHERE workspace_id=? AND task_id=? ORDER BY created_at, id""",
-            (workspace_id, task_id))]
-
-
 def _local(ts: str | None, tz: ZoneInfo, fmt="%m-%d %H:%M") -> str:
     """UTC instant ('...Z' or '...+00:00', as Facetide writes it) shown in the workspace's local time."""
     if not ts:
@@ -939,17 +931,6 @@ def _filters(base: str, actor, database, current: dict, extra: dict, *, kind_opt
         reset = f"<a href='{e(target)}{'?' + reset_qs if reset_qs else ''}' style='margin-left:6px'>清除筛选</a>"
     return (f"<form class=filters method=get action='{e(target)}'>{hidden}{select('project', '项目', projects)}"
             f"{select('requester', '请求人', requesters)}{kind_html}<button type=submit>筛选</button>{reset}</form>")
-
-
-def _event_line(ev, tz, names) -> str:
-    tlink = e(url_for(f"/task/{ev['task_id']}"))
-    if ev["type"] == "agent_run":
-        return (f"<a href='{tlink}'>{e(ev['title'])}</a>：Agent 执行 {e(ev['kind'])} · {e(ev['status'])}"
-                f"<div class=meta>{_local(ev['at'], tz)}</div>")
-    src = f" · 来源 {e(ev['source_ref'])}" if ev.get("source_ref") else ""
-    return (f"<a href='{tlink}'>{e(ev['title'])}</a>：{KIND_LABELS.get(ev['kind'], e(ev['kind']))}"
-            f"<div class=meta>{_local(ev['at'], tz)} · {e(names.get(ev['actor_id'], ev['actor_id']))}"
-            f"{' · ' + e(ev['reason']) if ev.get('reason') else ''}{src}</div>")
 
 
 # ----------------------------------------------------------------------------------- Work

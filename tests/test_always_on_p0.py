@@ -748,11 +748,11 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
     """The dispatcher must split oversized Telegram sends, not truncate silently."""
 
     def test_split_under_limit_single_chunk(self):
-        from deploy.outbox_dispatcher import _split_for_telegram
+        from workdesk.outbox_dispatcher import _split_for_telegram
         self.assertEqual(_split_for_telegram("hello"), ["hello"])
 
     def test_split_long_breaks_on_paragraph(self):
-        from deploy.outbox_dispatcher import _split_for_telegram, TG_CHUNK
+        from workdesk.outbox_dispatcher import _split_for_telegram, TG_CHUNK
         part_a = "A" * (TG_CHUNK - 100)
         part_b = "B" * 500
         text = part_a + "\n\n" + part_b
@@ -766,7 +766,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
     def test_tg_send_with_attachments_blocks_paths_outside_root(self):
         import os
         from unittest import mock
-        import deploy.outbox_dispatcher as od
+        import workdesk.outbox_dispatcher as od
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "allowed"
@@ -830,7 +830,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
             self.assertTrue(any("附件未能上传" in t for t in sent_texts))
 
     def test_build_outbound_card_payload_maps_kinds(self):
-        from deploy.outbox_dispatcher import build_outbound_card_payload
+        from workdesk.outbox_dispatcher import build_outbound_card_payload
         c1 = build_outbound_card_payload(
             "work", {"delivery_id": "d1", "task_id": "t1"},
             {"human_action_id": "hum-1", "assignment_id": "wk-1"}, "companion", "777", "900")
@@ -847,7 +847,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
         self.assertEqual(c3["kind"], "report")
 
     def test_format_telegram_text_omits_prefix_for_mr_proactive(self):
-        from deploy.outbox_dispatcher import format_telegram_text
+        from workdesk.outbox_dispatcher import format_telegram_text
         self.assertEqual(
             format_telegram_text({"kind": "mr_proactive", "text": "晚风挺舒服的"}, "晚风挺舒服的"),
             "晚风挺舒服的",
@@ -867,7 +867,7 @@ class OutboxDispatcherChunkTests(unittest.TestCase):
         import urllib.error
         from http.server import BaseHTTPRequestHandler
         from unittest import mock
-        import deploy.outbox_dispatcher as od
+        import workdesk.outbox_dispatcher as od
 
         received: list[dict] = []
 

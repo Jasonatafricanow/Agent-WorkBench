@@ -20,7 +20,7 @@ from workdesk.identity import bind_identity, record_inbound
 from workdesk.outboxes import DeliveryOutbox
 from workdesk.runtime_bridge import HostOutcome
 from workdesk.scheduler import advance, fire_due, observe_watch
-from workdesk.storage import SCHEMA, migrate, schema_version
+from workdesk.storage import _migration_entries, _schema_text, migrate, schema_version
 
 NOW = "2026-11-17T02:00:00Z"
 SRC = "tg://bot/1/1"
@@ -87,13 +87,12 @@ class MigrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             db, backup = Path(d) / "old.sqlite", Path(d) / "backup.sqlite"
             with closing(sqlite3.connect(db)) as c, c:
-                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.executescript(_schema_text())
                 c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
                 c.execute("INSERT INTO workspaces VALUES('w','W','o','UTC',?)", (NOW,))
                 c.execute("INSERT INTO tasks(id,workspace_id,title,created_at,updated_at) VALUES('t','w','Old',?,?)", (NOW, NOW))
             self.assertEqual(schema_version(db), 1)
-            from workdesk.storage import _migration_files
-            latest = max(v for v, _ in _migration_files())
+            latest = max(v for v, _, _ in _migration_entries())
             self.assertEqual(migrate(db, backup_to=backup), list(range(2, latest + 1)))
             self.assertEqual(migrate(db), [])
             self.assertEqual(schema_version(db), latest)

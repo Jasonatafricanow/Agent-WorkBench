@@ -15,7 +15,7 @@ from pathlib import Path
 from workdesk import dispatcher as dispatcher_mod
 from workdesk.dispatcher import Dispatcher
 from workdesk.runtime_bridge import WakeEvent, WakeEventStore
-from workdesk.storage import SCHEMA, migrate
+from workdesk.storage import _migration_entries, _schema_text, _statements, migrate, schema_version
 
 from test_framework import NOW, Base
 
@@ -154,7 +154,7 @@ class MigrationPreStepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             db = Path(d) / "legacy.sqlite"
             with closing(sqlite3.connect(db)) as c, c:
-                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.executescript(_schema_text())
                 c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
                 c.execute("INSERT INTO workspaces VALUES('ws','W','o','UTC',?)", (NOW,))
                 _wake(c, "old", "leased", updated_at="2026-11-17T01:00:00Z")
@@ -173,7 +173,7 @@ class MigrationPreStepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             db = Path(d) / "legacy.sqlite"
             with closing(sqlite3.connect(db)) as c, c:
-                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.executescript(_schema_text())
                 c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
                 c.executemany("INSERT INTO workspaces VALUES(?,?,'o','UTC',?)", [("ws", "W", NOW), ("ws2", "W2", NOW)])
                 _wake(c, "b", "leased", updated_at=NOW)
@@ -187,20 +187,19 @@ class MigrationPreStepTests(unittest.TestCase):
             self.assertEqual(rows, {"a": "leased", "b": "unknown", "x": "leased"})
 
     def test_upgrade_from_main_v8_adds_credential_uses_and_rebuilds_executor_safe_index(self):
-        from workdesk.storage import _migration_files, _statements, schema_version
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             db = Path(d) / "main_v8.sqlite"
             with closing(sqlite3.connect(db)) as c:
                 c.execute("PRAGMA foreign_keys=ON")
-                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.executescript(_schema_text())
                 c.execute("DROP TABLE IF EXISTS credential_uses")
                 c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
                 c.execute("INSERT INTO schema_migrations VALUES(1,'schema.sql',?)", (NOW,))
-                for ver, path in _migration_files():
+                for ver, name, sql in _migration_entries():
                     if 2 <= ver <= 7:
-                        for stmt in _statements(path.read_text(encoding="utf-8")):
+                        for stmt in _statements(sql):
                             c.execute(stmt)
-                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, path.name, NOW))
+                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, name, NOW))
                 # Recreate main's v8 partial unique index (missing executor:% exclusion).
                 c.execute("""CREATE UNIQUE INDEX uq_wake_one_background_lease ON wake_events(workspace_id)
                              WHERE status='leased' AND COALESCE(host_run_ref,'')<>'inline'""")
@@ -213,7 +212,7 @@ class MigrationPreStepTests(unittest.TestCase):
                     _wake(c, "ex2", "leased", "executor:exec-agy:1")
                 c.commit()
             self.assertEqual(schema_version(db), 8)
-            latest = max(v for v, _ in _migration_files())
+            latest = max(v for v, _, _ in _migration_entries())
             applied = migrate(db)
             self.assertEqual(applied, list(range(9, latest + 1)))
             self.assertEqual(schema_version(db), latest)
@@ -227,19 +226,18 @@ class MigrationPreStepTests(unittest.TestCase):
                     _wake(c, "bg2", "leased")
 
     def test_upgrade_from_feat_v14_preserves_existing_data_and_enforces_index(self):
-        from workdesk.storage import _migration_files, _statements, schema_version
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             db = Path(d) / "feat_v14.sqlite"
             with closing(sqlite3.connect(db)) as c:
                 c.execute("PRAGMA foreign_keys=ON")
-                c.executescript(SCHEMA.read_text(encoding="utf-8"))
+                c.executescript(_schema_text())
                 c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
                 c.execute("INSERT INTO schema_migrations VALUES(1,'schema.sql',?)", (NOW,))
-                for ver, path in _migration_files():
+                for ver, name, sql in _migration_entries():
                     if 2 <= ver <= 14:
-                        for stmt in _statements(path.read_text(encoding="utf-8")):
+                        for stmt in _statements(sql):
                             c.execute(stmt)
-                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, path.name, NOW))
+                        c.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (ver, name, NOW))
                 c.execute("INSERT INTO principals VALUES('o','O','human',1,?)", (NOW,))
                 c.execute("INSERT INTO workspaces VALUES('ws','W','o','UTC',?)", (NOW,))
                 c.execute("INSERT INTO tasks(id,workspace_id,title,created_at,updated_at) VALUES('t-keep','ws','Keep Me',?,?)", (NOW, NOW))
@@ -251,7 +249,7 @@ class MigrationPreStepTests(unittest.TestCase):
                 _wake(c, "bg-new", "leased", updated_at="2026-11-17T01:30:00Z")
                 c.commit()
             self.assertEqual(schema_version(db), 14)
-            latest = max(v for v, _ in _migration_files())
+            latest = max(v for v, _, _ in _migration_entries())
             self.assertEqual(migrate(db), list(range(15, latest + 1)))
             self.assertEqual(schema_version(db), latest)
             with closing(sqlite3.connect(db)) as c:

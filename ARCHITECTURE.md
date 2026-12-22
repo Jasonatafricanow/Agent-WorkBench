@@ -24,12 +24,12 @@ flowchart TB
   ID["identity.py"] --> DISP & SCH
   APPR["approvals.py"]
   OUT["outboxes.py<br/>delivery + memory outbox"]
-  TS & DISP & APPR & OUT & ID & SCH & RB --> ST[("storage.py<br/>SQLite, BEGIN IMMEDIATE, WAL<br/>db/schema.sql + db/migrations")]
+  TS & DISP & APPR & OUT & ID & SCH & RB --> ST[("storage.py<br/>SQLite, BEGIN IMMEDIATE, WAL<br/>_resources/db/schema.sql + migrations")]
 ```
 
 | Module | Owns |
 |---|---|
-| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations (dual-synced [`src/workdesk/_resources/db/`](src/workdesk/_resources/db) & [`db/`](db), currently **Schema v31**) |
+| [`storage.py`](src/workdesk/storage.py) | Connections, `write_transaction` (`BEGIN IMMEDIATE`), WAL, migrations ([`src/workdesk/_resources/db/`](src/workdesk/_resources/db), currently **Schema v31**) |
 | [`task_service.py`](src/workdesk/task_service.py) | The one write path for tasks: a batch of operations in one transaction, with idempotency key, `expected_version`, evidence rules, attach/merge, interactive timeline close, and requester isolation |
 | [`delegation.py`](src/workdesk/delegation.py), [`promotion.py`](src/workdesk/promotion.py), [`profiles.py`](src/workdesk/profiles.py) | Progressive delegation levels and their ceilings ([ADR-0003](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)) |
 | [`dispatcher.py`](src/workdesk/dispatcher.py), [`runtime_bridge.py`](src/workdesk/runtime_bridge.py) | Wake-event inbox, one background lane per workspace, lease → settle / `unknown` |
