@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
 
 
 class EventConflict(RuntimeError):
@@ -96,16 +95,6 @@ class HostOutcome:
 def is_lane_conflict(exc: sqlite3.IntegrityError) -> bool:
     """True only for uq_wake_one_background_lease; any other integrity error is a real bug."""
     return str(exc) == "UNIQUE constraint failed: wake_events.workspace_id"
-
-
-class AgentHostRunPort(Protocol):
-    """Adapter supplied by Hermes or another Agent Host.
-
-    The Host MUST accept a stable event ID idempotently, preserve its own
-    Run/Session state and recheck tool permissions when resuming.
-    """
-
-    def submit_event(self, event: WakeEvent) -> HostOutcome: ...
 
 
 class WakeEventStore:

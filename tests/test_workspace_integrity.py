@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCHEMA = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
+from workdesk.storage import _schema_text
+
 NOW = "2026-11-16T15:00:00Z"
 
 
@@ -16,7 +17,7 @@ class CrossWorkspaceTests(unittest.TestCase):
         self.c = sqlite3.connect(self.path)
         self.addCleanup(self.c.close)
         self.c.execute("PRAGMA foreign_keys=ON")
-        self.c.executescript(SCHEMA.read_text(encoding="utf-8"))
+        self.c.executescript(_schema_text())
         self.c.execute(
             """INSERT INTO principals(id,display_name,kind,created_at)
                VALUES('owner','Owner','human',?)""", (NOW,)

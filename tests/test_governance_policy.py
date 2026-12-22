@@ -17,11 +17,16 @@ from workdesk.policy import (
     ReviewBudget,
     ReviewPolicy,
     WorkspacePolicy,
-    get_workspace_policy,
+    load_workspace_policy,
     policy_for_mode,
     set_workspace_policy,
 )
-from workdesk.storage import connect, migrate, schema_version, write_transaction
+from workdesk.storage import _migration_entries, connect, migrate, read_snapshot, schema_version, write_transaction
+
+
+def _read_policy(db: str | Path, workspace_id: str) -> WorkspacePolicy:
+    with read_snapshot(db) as conn:
+        return load_workspace_policy(conn, workspace_id)
 
 
 class GovernancePolicyUnitTests(unittest.TestCase):
@@ -159,11 +164,10 @@ class GovernancePolicyUnitTests(unittest.TestCase):
                     "--agent", "assistant", "--agent-name", "Assistant",
                 ])
             self.assertEqual(rc, 0)
-            from workdesk.storage import _migration_files
-            latest = max(v for v, _ in _migration_files())
+            latest = max(v for v, _, _ in _migration_entries())
             self.assertEqual(schema_version(db), latest)
 
-            pol = get_workspace_policy(db, "home")
+            pol = _read_policy(db, "home")
             self.assertEqual(pol.governance_mode, "solo")
             self.assertTrue(pol.allow_full_access_cli)
 
@@ -172,7 +176,7 @@ class GovernancePolicyUnitTests(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('corp','Corp','owner','UTC','2026-12-13T00:00:00Z')"
                 )
-            corp = get_workspace_policy(db, "corp")
+            corp = _read_policy(db, "corp")
             self.assertEqual(corp.governance_mode, DEFAULT_GOVERNANCE_MODE)
             self.assertEqual(corp.governance_mode, "org")
 
@@ -227,7 +231,7 @@ class GovernanceConsoleModeTests(unittest.TestCase):
         self.assertEqual(st, 303, loc)
         self.assertIn("ok=", loc)
 
-        pol = get_workspace_policy(self.fixture.db, "ws")
+        pol = _read_policy(self.fixture.db, "ws")
         self.assertEqual(pol.governance_mode, "solo")
         self.assertEqual(pol.review_policy.max_rework_rounds, 3)
 

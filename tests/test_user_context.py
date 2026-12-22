@@ -4,10 +4,9 @@ import sqlite3
 import tempfile
 import unittest
 
+from workdesk.storage import _schema_text
 from workdesk.user_context import SqlMemoryGrantChecker
 
-
-SCHEMA = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
 NOW = "2026-11-16T00:00:00Z"
 
 
@@ -19,7 +18,7 @@ class GrantTests(unittest.TestCase):
         self.c = sqlite3.connect(self.path)
         self.addCleanup(self.c.close)
         self.c.execute("PRAGMA foreign_keys=ON")
-        self.c.executescript(SCHEMA.read_text(encoding="utf-8"))
+        self.c.executescript(_schema_text())
         self.c.executemany(
             "INSERT INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
             [("owner","Owner","human",NOW),("requester","External","human",NOW)]

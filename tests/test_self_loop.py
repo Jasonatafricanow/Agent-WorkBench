@@ -14,9 +14,9 @@ from workdesk.contracts import ActorContext
 from workdesk.dispatcher import Dispatcher
 from workdesk.errors import Forbidden, InvalidOperation
 from workdesk.patrol import patrol_workspace
-from workdesk.policy import get_workspace_policy, policy_for_mode, set_workspace_policy
+from workdesk.policy import load_workspace_policy, policy_for_mode, set_workspace_policy
 from workdesk.profiles import DelegationProfileAdmin
-from workdesk.storage import connect, migrate, schema_version, write_transaction
+from workdesk.storage import connect, migrate, read_snapshot, schema_version, write_transaction
 from workdesk.task_service import SqliteTaskService, compute_progress_fingerprint
 
 
@@ -119,7 +119,8 @@ class SelfLoopEngineTests(unittest.TestCase):
         self.assertEqual(updated.loop_policy.max_auto_continues, 4)
         self.assertEqual(updated.loop_policy.continue_cooldown_seconds, 20)
         self.assertTrue(updated.loop_policy.auto_continue_enabled)
-        reloaded = get_workspace_policy(self.db, "work")
+        with read_snapshot(self.db) as conn:
+            reloaded = load_workspace_policy(conn, "work")
         self.assertEqual(reloaded.loop_policy, updated.loop_policy)
 
         with self.assertRaises(InvalidOperation):

@@ -17,7 +17,6 @@ RUN apt-get update \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-COPY db ./db
 COPY host/coding-progress ./host/coding-progress
 
 RUN python -m pip install --no-cache-dir . && python -m pip check

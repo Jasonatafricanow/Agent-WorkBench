@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .errors import InvalidOperation, NotFound
-from .storage import read_snapshot, write_transaction
+from .storage import write_transaction
 
 GOVERNANCE_MODES = ("solo", "team", "org")
 DEFAULT_GOVERNANCE_MODE = "org"
@@ -520,11 +520,6 @@ def load_workspace_policy(conn, workspace_id: str) -> WorkspacePolicy:
     rp_raw = row["review_policy_json"] if has_rp else "{}"
     lp_raw = row["loop_policy_json"] if has_lp else "{}"
     return policy_for_mode(mode, workspace_id=workspace_id, review_policy=rp_raw, loop_policy=lp_raw)
-
-
-def get_workspace_policy(database: str | Path, workspace_id: str) -> WorkspacePolicy:
-    with read_snapshot(database) as conn:
-        return load_workspace_policy(conn, workspace_id)
 
 
 def set_workspace_policy(

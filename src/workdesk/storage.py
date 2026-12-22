@@ -13,29 +13,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 _DB_RESOURCES = importlib_resources.files("workdesk").joinpath("_resources", "db")
-SCHEMA = Path(__file__).resolve().parents[2] / "db" / "schema.sql"
-MIGRATIONS = SCHEMA.parent / "migrations"
 
 
 def _schema_text() -> str:
-    res = _DB_RESOURCES.joinpath("schema.sql")
-    if res.is_file():
-        return res.read_text(encoding="utf-8")
-    return SCHEMA.read_text(encoding="utf-8")
+    return _DB_RESOURCES.joinpath("schema.sql").read_text(encoding="utf-8")
 
 
 def _migration_entries() -> list[tuple[int, str, str]]:
     mig_dir = _DB_RESOURCES.joinpath("migrations")
-    if mig_dir.is_dir():
-        items = []
-        for entry in sorted(mig_dir.iterdir(), key=lambda p: p.name):
-            name = entry.name
-            if len(name) >= 6 and name[:4].isdigit() and name[4] == "_" and name.endswith(".sql"):
-                items.append((int(name[:4]), name, entry.read_text(encoding="utf-8")))
-        return items
     items = []
-    for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql")):
-        items.append((int(path.name[:4]), path.name, path.read_text(encoding="utf-8")))
+    for entry in sorted(mig_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if len(name) >= 6 and name[:4].isdigit() and name[4] == "_" and name.endswith(".sql"):
+            items.append((int(name[:4]), name, entry.read_text(encoding="utf-8")))
     return items
 
 
@@ -49,16 +39,6 @@ def connect(database: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
     return conn
-
-
-def _migration_files() -> list[tuple[int, Path]]:
-    res_dir = _DB_RESOURCES.joinpath("migrations")
-    target = Path(str(res_dir)) if res_dir.is_dir() else MIGRATIONS
-    files = []
-    if target.is_dir():
-        for path in sorted(target.glob("[0-9][0-9][0-9][0-9]_*.sql")):
-            files.append((int(path.name[:4]), path))
-    return files
 
 
 def schema_version(database: str | Path) -> int:
@@ -145,7 +125,7 @@ def _statements(script: str) -> list[str]:
     return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
 
 
-def init_database(database: str | Path, schema: Path = SCHEMA) -> None:
+def init_database(database: str | Path, schema: Path | None = None) -> None:
     """Create a fresh database at the latest schema version."""
     migrate(database)
 
