@@ -871,6 +871,12 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
     sent = 0
     responses = {}
     targets = [agent_filter] if agent_filter else list(principals(config).keys())
+    if db is not None and not status_override:
+        try:
+            from wake_runner import reconcile_zombie_runs
+            reconcile_zombie_runs(db, config=config, call=call)
+        except Exception:
+            pass
     for agent in targets:
         if agent not in principals(config):
             continue
@@ -879,18 +885,38 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
         st = status_override or "idle"
         act_aid, act_tid = active_assignment_id, active_task_id
         recent_run = None
+        active_runs_payload = []
+        raw_mc = acfg.get("max_concurrent") if acfg.get("max_concurrent") is not None else wr.get("max_concurrent")
+        try:
+            max_conc = max(1, min(8, int(raw_mc))) if raw_mc is not None else 1
+        except (TypeError, ValueError):
+            max_conc = 1
+        active_slots = 1 if (st == "busy" and act_aid) else 0
         if db is not None:
             try:
                 has_tbl = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_runs'").fetchone()
                 if has_tbl:
-                    if not status_override:
-                        running = db.execute(
-                            "SELECT assignment_id, task_id FROM wake_runs WHERE agent=? AND status='running' ORDER BY started_at DESC LIMIT 1",
-                            (agent,)).fetchone()
-                        if running:
+                    cols = {r[1] for r in db.execute("PRAGMA table_info(wake_runs)").fetchall()}
+                    pid_cols = ", worker_pid, child_pid" if ("worker_pid" in cols and "child_pid" in cols) else ""
+                    running_rows = db.execute(
+                        f"SELECT assignment_id, task_id{pid_cols} FROM wake_runs WHERE agent=? AND status='running' ORDER BY started_at DESC",
+                        (agent,)).fetchall()
+                    if running_rows:
+                        if not status_override:
                             st = "busy"
-                            act_aid = running["assignment_id"]
-                            act_tid = running["task_id"]
+                            act_aid = running_rows[0]["assignment_id"]
+                            act_tid = running_rows[0]["task_id"]
+                        active_slots = max(active_slots, len(running_rows))
+                        for rrow in running_rows[:8]:
+                            entry = {
+                                "assignment_id": rrow["assignment_id"],
+                                "task_id": rrow["task_id"],
+                            }
+                            if "worker_pid" in rrow.keys() and rrow["worker_pid"]:
+                                entry["worker_pid"] = int(rrow["worker_pid"])
+                            if "child_pid" in rrow.keys() and rrow["child_pid"]:
+                                entry["child_pid"] = int(rrow["child_pid"])
+                            active_runs_payload.append(entry)
                     last_r = db.execute(
                         "SELECT assignment_id, task_id, status, exit_code, started_at, finished_at, summary FROM wake_runs WHERE agent=? ORDER BY started_at DESC LIMIT 1",
                         (agent,)).fetchone()
@@ -905,6 +931,8 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
             "wake_enabled": wake_on,
             "active_assignment_id": act_aid,
             "active_task_id": act_tid,
+            "active_slots": active_slots,
+            "max_concurrent_runs": max_conc,
             "hostname": hostname,
             "repos": repos,
             "repo_bindings": repo_bindings,
@@ -913,10 +941,14 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
                 "mode": acfg.get("mode", ""),
                 "full_access": bool(acfg.get("full_access", wr.get("full_access", False))) if agent != "reviewer" else False,
                 "timeout_seconds": int(acfg.get("timeout_seconds") or wr.get("timeout_seconds") or 900),
+                "max_concurrent_runs": max_conc,
+                "active_slots": active_slots,
                 **({"recent_run": recent_run} if recent_run else {}),
                 **({"deskflow": df_status} if df_status else {}),
             },
         }
+        if active_runs_payload:
+            payload["active_runs"] = active_runs_payload
         if isinstance(run_telemetry, dict) and run_telemetry:
             payload["run_telemetry"] = run_telemetry
         if renew_lease_seconds is not None:

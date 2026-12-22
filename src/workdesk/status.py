@@ -39,15 +39,33 @@ def _titles(rows, width: int = 10, most: int = 1) -> str:
 
 
 def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
-                 now: float | None = None) -> dict:
+                 now: float | None = None, database=None) -> dict:
     overview = tasks.overview(actor=actor, limit=200)
     now_task = overview["focus"].get("NOW")
     counts = {"approvals": len(overview["my_approvals"]), "human_actions": len(overview["my_human_actions"]),
               "overdue": len(overview["overdue"]), "unknown": len(overview["unknown_outcomes"]),
               "waiting": len(overview["waiting"]), "inbox": len(overview["inbox"]),
               "doing": len(overview["doing"])}
+    fleet_counts = {
+        "active_runs": 0,
+        "stalled_runs": 0,
+        "online_hosts": 0,
+        "total_hosts": 0,
+        "busy_agents": 0,
+    }
+    if database is not None:
+        try:
+            from .executors import fleet_snapshot
+            fs = fleet_snapshot(database, actor.workspace_id, now=generated_at)["summary"]
+            fleet_counts["active_runs"] = int(fs.get("active_runs") or 0)
+            fleet_counts["stalled_runs"] = int(fs.get("stalled_runs") or 0)
+            fleet_counts["online_hosts"] = int(fs.get("hosts_online") or 0)
+            fleet_counts["total_hosts"] = int(fs.get("hosts_total") or 0)
+            fleet_counts["busy_agents"] = int(fs.get("busy_agents") or 0)
+        except Exception:  # noqa: BLE001
+            pass
     age, host = host_state(host_seen_at, time.time() if now is None else now)
-    attention = 1 if counts["overdue"] or counts["unknown"] or counts["approvals"] else 0
+    attention = 1 if (counts["overdue"] or counts["unknown"] or counts["approvals"] or fleet_counts["stalled_runs"]) else 0
     title = (now_task or {}).get("title") or ""
     parts = [_short(title, 14) if title else "无焦点"]
     if counts["approvals"]:
@@ -56,12 +74,14 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
         parts.append(f"逾期{counts['overdue']}")
     if counts["human_actions"]:
         parts.append(f"待办{counts['human_actions']}")
+    if fleet_counts["stalled_runs"]:
+        parts.append(f"卡滞{fleet_counts['stalled_runs']}")
     brief = " · ".join(parts)  # without the Host part: the indicator shows Host on its own row
     if host == 2:
         parts.append("Host离线")
     elif host == 1:
         parts.append("Host迟")
-    return {"contract": CONTRACT, "generated_at": generated_at, "now": title, **counts,
+    return {"contract": CONTRACT, "generated_at": generated_at, "now": title, **counts, **fleet_counts,
             "host_age_seconds": age, "host_state": host, "level": max(host, attention),
             "line": " · ".join(parts), "brief": brief, "attention": attention,
             # Titles only: what is being worked on and what comes next for the owner.

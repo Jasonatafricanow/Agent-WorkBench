@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from .dashboard import _age, _clean_display_name, _ctx, _local, _sheet_page, _spine_totals, _today, e
 from .devices import NAMES, inventory, legacy_clients
-from .executors import heartbeats_map, roster
+from .executors import fleet_snapshot, heartbeats_map, roster
 from .owner_ui import _post
 from .panel_base import url_for
 from .storage import connect
@@ -105,17 +105,194 @@ def _classify_error_cause(text: str, status: str) -> str:
     return "其他异常"
 
 
+_LIVE_STATE_META = {
+    "working": ("do", "执行中"),
+    "subproc": ("ok", "子命令运行中"),
+    "waiting_human": ("warn", "待主人确认"),
+    "wrap_up": ("warn", "优雅收尾中"),
+    "stalled": ("bad", "异常/卡滞"),
+}
+
+_FRESHNESS_LABELS = {
+    "fresh": ("fresh", "实时在线"),
+    "delayed": ("delayed", "心跳延迟"),
+    "offline": ("off", "离线"),
+}
+
+
+def _fmt_seconds_brief(sec: int | None) -> str:
+    if sec is None:
+        return "—"
+    s = max(0, int(sec))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
 def _hb_badge(hb: dict | None, now: str, tz) -> str:
     if not hb:
         return "<span class='dot off'></span><span class=meta>未上报心跳</span>"
+    freshness = hb.get("freshness") or ("fresh" if hb.get("online") else "offline")
     if hb.get("online"):
         age = _age(hb.get("last_seen_at"), now)
+        dot_cls = "delayed" if freshness == "delayed" else ("busy" if hb.get("runner_status") == "busy" else "fresh")
+        max_c = int(hb.get("max_concurrent_runs") or 1)
+        slots_html = f" <span class=wd-chip>{int(hb.get('active_slots') or 0)}/{max_c}槽</span>" if max_c > 1 else ""
         if hb.get("runner_status") == "busy":
             tlink = f" · <a href='{e(url_for('/task/' + hb['active_task_id']))}'>执行中</a>" if hb.get("active_task_id") else " · 执行中"
-            return f"<span class='dot busy'></span><b>忙碌</b>{tlink}<span class=meta>（{e(age)}前）</span>"
-        return f"<span class='dot on'></span><b>在线</b> <span class=meta>（{e(age)}前）</span>"
+            label = "忙碌(延迟)" if freshness == "delayed" else "忙碌"
+            return f"<span class='dot {dot_cls}'></span><b>{label}</b>{tlink}{slots_html}<span class=meta>（{e(age)}前）</span>"
+        label = "在线(延迟)" if freshness == "delayed" else "在线"
+        return f"<span class='dot {dot_cls}'></span><b>{label}</b>{slots_html} <span class=meta>（{e(age)}前）</span>"
     seen = _local(hb.get("last_seen_at"), tz)
     return f"<span class='dot off'></span><span class=meta>离线 · 上次 {e(seen)}</span>"
+
+
+def _render_fleet_strip(fleet: dict) -> str:
+    hosts = fleet.get("hosts") or []
+    if not hosts:
+        return ""
+    cards = []
+    for h in hosts:
+        fr = h.get("freshness") or "offline"
+        dot_cls, fr_lbl = _FRESHNESS_LABELS.get(fr, ("off", "离线"))
+        age_str = f"{_fmt_seconds_brief(h.get('heartbeat_age_seconds'))}前" if h.get("heartbeat_age_seconds") is not None else "未上报"
+        wake_chip = "<span class='wd-chip ok'>⚡ 自动唤醒</span>" if h.get("wake_enabled") else "<span class=wd-chip>手动</span>"
+        agent_chips = []
+        for ag in (h.get("agents") or []):
+            ag_fr = ag.get("freshness") or "offline"
+            ag_cls = "do" if ag.get("runner_status") == "busy" else ("ok" if ag_fr == "fresh" else ("warn" if ag_fr == "delayed" else ""))
+            ag_lbl = f"{ag.get('client') or ag.get('executor_id')}"
+            if ag.get("active_run_count"):
+                ag_lbl += f" · {ag['active_run_count']}跑"
+            agent_chips.append(f"<span class='wd-chip {ag_cls}'>{e(ag_lbl)}</span>")
+        repo_names = [r["name"] for r in (h.get("repos") or [])[:5] if r.get("name")]
+        repo_txt = ("仓库：" + "、".join(repo_names) + (f" +{len(h['repos']) - 5}" if len(h.get("repos") or []) > 5 else "")) if repo_names else "未上报本地仓库"
+        cards.append(
+            f"<div class='fleet-host {e(fr)}'>"
+            f"<div class=fleet-host-top><span><span class='dot {dot_cls}'></span>{e(h['label'])}</span>{wake_chip}</div>"
+            f"<div class=fleet-host-meta><span>{e(fr_lbl)} ({e(age_str)})</span>"
+            f"<span>槽位 {int(h.get('active_slots') or 0)}/{int(h.get('max_slots') or 1)}</span>"
+            f"<span>活跃 Run {int(h.get('active_runs') or 0)}</span></div>"
+            f"<div class=fleet-host-agents>{''.join(agent_chips)}</div>"
+            f"<div class=meta style='font-size:11.5px'>{e(repo_txt)}</div>"
+            f"</div>"
+        )
+    return f"<div id=wb-live-fleet class=fleet-strip>{''.join(cards)}</div>"
+
+
+def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
+    lstate = run.get("live_state") or "working"
+    st_cls, st_lbl = _LIVE_STATE_META.get(lstate, ("do", lstate))
+    aid = run["assignment_id"]
+    tid = run.get("task_id") or ""
+    tlink = f"<a class=run-title href='{e(url_for('/task/' + tid))}'>{e(run.get('task_title') or tid)}</a>" if tid else f"<span class=run-title>{e(run.get('task_title') or aid)}</span>"
+    ag_lbl = exec_name_map.get(run.get("executor_id") or "", run.get("display_name") or run.get("executor_id") or "")
+    host_lbl = run.get("host_id") or ""
+    host_chip = f"<span class=wd-chip>{e(host_lbl)}</span>" if host_lbl else ""
+    pid = run.get("worker_pid")
+    pid_alive = run.get("pid_alive", True)
+    if pid:
+        pid_chip = f"<span class='wd-chip {'ok' if pid_alive else 'bad'}'>PID {int(pid)}{' · 存活' if pid_alive else ' · 失联'}</span>"
+    elif not pid_alive:
+        pid_chip = "<span class='wd-chip bad'>PID 失联</span>"
+    else:
+        pid_chip = ""
+    subproc_chip = (
+        f"<span class='wd-chip ok'>⚙ {e(run['child_cmdline'][:48])}</span>"
+        if run.get("subproc_active") and run.get("child_cmdline")
+        else ("<span class='wd-chip ok'>⚙ 子命令执行中</span>" if run.get("subproc_active") else "")
+    )
+    branch_chip = ""
+    if run.get("branch_name") or run.get("diff_summary"):
+        btxt = run.get("branch_name") or ""
+        dtxt = run.get("diff_summary") or (f"{run['dirty_count']} dirty" if run.get("dirty_count") else "")
+        lbl = f"⎇ {btxt}{(' · ' + dtxt) if dtxt else ''}".strip()
+        branch_chip = f"<span class=wd-chip>{e(lbl)}</span>"
+
+    tel = run.get("run_telemetry") if isinstance(run.get("run_telemetry"), dict) else {}
+    elapsed_s = _fmt_seconds_brief(tel.get("elapsed_seconds"))
+    idle_s = _fmt_seconds_brief(tel.get("idle_seconds"))
+    hb_age = _fmt_seconds_brief(run.get("heartbeat_age_seconds"))
+    steps_n = int(tel.get("step_count") or 0)
+    ctx_pct = tel.get("context_percent")
+    ctx_html = ""
+    if isinstance(ctx_pct, (int, float)):
+        bar_cls = "bad" if ctx_pct >= 90 else ("warn" if ctx_pct >= 75 else "")
+        ctx_html = (
+            f"<span class=run-ctx>ctx {ctx_pct:.0f}%"
+            f"<span class='run-ctx-bar {bar_cls}'><i style='width:{min(100, max(0, int(round(ctx_pct))))}%'></i></span></span>"
+        )
+
+    pending_ctrl = run.get("pending_control")
+    if isinstance(pending_ctrl, dict):
+        ctrl_html = f"<div class=run-actions><span class='wd-chip warn'>已下发 {e(pending_ctrl.get('action') or '')}，等待生效</span></div>"
+    else:
+        wrap_btn = _post(
+            csrf, "/devices", "<button type=submit>优雅收尾</button>",
+            action="run_control", assignment_id=aid, control_action="wrap_up",
+        )
+        kill_btn = (
+            "<details class=inline-confirm><summary>强杀</summary>"
+            + _post(csrf, "/devices", "<button type=submit class=danger>确认强杀</button>",
+                    action="run_control", assignment_id=aid, control_action="kill")
+            + "</details>"
+        )
+        ctrl_html = f"<div class=run-actions>{wrap_btn}{kill_btn}</div>"
+
+    focus_parts = []
+    if tel.get("focus"):
+        focus_parts.append(f"焦点：{e(tel['focus'])}")
+    if tel.get("last_action"):
+        focus_parts.append(f"最近动作：<code>{e(tel['last_action'][:120])}</code>")
+    if tel.get("recent_steps"):
+        focus_parts.append(f"<span class=meta>轨迹：{e(tel['recent_steps'][:180])}</span>")
+    if run.get("signals"):
+        focus_parts.append(f"<span class='wd-chip bad'>信号：{e(', '.join(run['signals']))}</span>")
+    focus_html = f"<div class=run-focus>{' · '.join(focus_parts)}</div>" if focus_parts else ""
+
+    tail_txt = str(run.get("live_tail") or "").strip()
+    tail_html = (
+        f"<details class='ag-fold wb-tail-fold'><summary>查看实时输出片段（已脱敏）</summary>"
+        f"<pre class=run-tail>{e(tail_txt)}</pre></details>"
+        if tail_txt else ""
+    )
+
+    return (
+        f"<div class='run-card state-{e(lstate)}'>"
+        f"<div class=run-head>"
+        f"<span class='wd-chip {st_cls}'>{e(st_lbl)}</span>"
+        f"{tlink}{host_chip}<span class=wd-chip>{e(ag_lbl)}</span>{pid_chip}{subproc_chip}{branch_chip}{ctrl_html}"
+        f"</div>"
+        f"<div class=run-meta>"
+        f"<span>耗时 {e(elapsed_s)}</span><span>静默 {e(idle_s)}</span><span>步数 {steps_n}</span>"
+        f"<span>心跳 {e(hb_age)}前 ({e(run.get('freshness') or 'offline')})</span>{ctx_html}"
+        f"</div>"
+        f"{focus_html}{tail_html}"
+        f"</div>"
+    )
+
+
+def _render_live_runs_section(fleet: dict, csrf: str, exec_name_map: dict[str, str], tz) -> str:
+    runs = fleet.get("active_runs") or []
+    gen_local = _local(fleet.get("generated_at"), tz, "%H:%M:%S")
+    cards_html = (
+        "".join(_render_live_run_card(r, csrf, exec_name_map) for r in runs)
+        if runs else "<p class=empty style='margin:0'>当前没有正在执行的活跃 Run，各机空闲待命中。</p>"
+    )
+    return (
+        f"<section class='viz-card ag-sec'>"
+        f"<div class=viz-head>"
+        f"<h2>实时进程与活跃 Run 看板</h2>"
+        f"<div class=live-toolbar>"
+        f"<span id=wb-live-ts>刷新于 {e(gen_local)}</span>"
+        f"<button type=button id=wb-live-toggle>实时刷新: 开</button>"
+        f"</div></div>"
+        f"<div id=wb-live-runs class=live-board>{cards_html}</div>"
+        f"</section>"
+    )
 
 
 def _wake_badge(hb: dict | None) -> str:
@@ -414,6 +591,7 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
 
     tz, names = _ctx(owner, database)
     inv = inventory(database, owner)
+    fleet = fleet_snapshot(database, owner.workspace_id, now=now)
     with closing(connect(database)) as conn:
         hbs = heartbeats_map(conn, owner.workspace_id, now)
         all_execs = roster(conn, owner.workspace_id)
@@ -426,10 +604,15 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
     for pid, name in names.items():
         exec_name_map.setdefault(pid, _clean_display_name(name))
 
+    f_sum = fleet["summary"]
     total_agents = len(all_execs)
-    online_agents = sum(1 for pid, _ in all_execs if (hbs.get(pid) or {}).get("online"))
-    wake_agents = sum(1 for pid, _ in all_execs if (hbs.get(pid) or {}).get("wake_enabled"))
-    busy_agents = sum(1 for pid, _ in all_execs if (hbs.get(pid) or {}).get("online") and (hbs.get(pid) or {}).get("runner_status") == "busy")
+    online_agents = f_sum["online_agents"]
+    fresh_agents = f_sum["fresh_agents"]
+    delayed_agents = f_sum["delayed_agents"]
+    wake_agents = f_sum["wake_agents"]
+    busy_agents = f_sum["busy_agents"]
+    active_runs_n = f_sum["active_runs"]
+    stalled_runs_n = f_sum["stalled_runs"]
     all_repo_names = {r["name"] for hb in hbs.values() for r in (hb.get("repos") or []) if r.get("name")}
 
     total_runs = len(tel["runs"])
@@ -442,9 +625,11 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
     err_total = len(tel["errors"])
 
     # 1. Unified 5-cell KPI bar (.wd-summary matching Today view)
+    online_sub = f"实时 {fresh_agents}" + (f" · 延迟 {delayed_agents}" if delayed_agents else "") + f" · 唤醒 {wake_agents} · {len(all_repo_names)} 仓"
+    run_sub = (f"卡滞 {stalled_runs_n} · 忙碌 {busy_agents} 机" if stalled_runs_n else f"子命令 {f_sum['subproc_runs']} · 忙碌 {busy_agents}")
     summary_cells = [
-        ("在线 Agent", f"{online_agents}/{total_agents}", f"自动唤醒就绪 {wake_agents} · 感知 {len(all_repo_names)} 仓库", ""),
-        ("正在执行", str(busy_agents), "实时忙碌状态", "warn" if busy_agents else ""),
+        ("在线 Agent", f"{online_agents}/{total_agents}", online_sub, "warn" if delayed_agents else ""),
+        ("活跃 Run", str(active_runs_n), run_sub, "alert" if stalled_runs_n else ("warn" if active_runs_n else "")),
         (f"近 {days} 天执行", str(total_runs), f"已完成 {ok_runs} 次", ""),
         ("执行成功率", rate_str, f"成功 {ok_runs} / 终结 {finished_runs}" if finished_runs else "暂无终结记录", rate_sev),
         ("失败与异常", str(err_total), "失败 / 滞留 / 未结单", "alert" if err_total else ""),
@@ -570,8 +755,10 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
             f"<p class=empty style='margin:0'>所选范围内没有失败、超时或租约滞留记录。</p></section>"
         )
 
-    # 5. Live Agent Fleet & Per-Agent Health Tables (enrolled + legacy)
-    body = [notice, stats_html, filter_bar, charts_html, err_card]
+    # 5. Live Multi-Device Fleet Strip + Five-State Active Runs Board + Fleet Tables
+    fleet_strip_html = _render_fleet_strip(fleet)
+    live_runs_html = _render_live_runs_section(fleet, csrf, exec_name_map, tz)
+    body = [notice, stats_html, fleet_strip_html, live_runs_html, filter_bar, charts_html, err_card]
 
     for (label, identifier), group in groupby(inv, lambda row: (row["label"], row["id"])):
         rows = list(group)
@@ -710,21 +897,116 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
         "将生成的申请粘贴到下方，注册后下载该设备的配置。</p>" + form + "</details></section>"
     )
 
-    body.append("""<script>
+    live_endpoint = url_for("/api/owner/live-fleet")
+    ops_endpoint = url_for("/owner/ops")
+    task_prefix = url_for("/task/")
+    body.append(f"""<script>
     const field=document.getElementById('device-request'), clients=document.getElementById('device-clients'),
           choose=document.getElementById('device-choose');
-    field.addEventListener('input', () => {
+    field.addEventListener('input', () => {{
       clients.replaceChildren(); choose.value='';
-      try {
+      try {{
         const keys=Object.keys(JSON.parse(field.value).clients);
-        for (const key of keys) {
+        for (const key of keys) {{
           const label=document.createElement('label'), input=document.createElement('input');
           input.type='checkbox'; input.name='enable.'+key; input.checked=true;
           label.append(input,document.createTextNode(' '+key)); clients.append(label);
-        }
+        }}
         choose.value='yes';
-      } catch { /* Keep the user's input editable while they paste. */ }
-    });
+      }} catch {{ /* Keep the user's input editable while they paste. */ }}
+    }});
+    (() => {{
+      const liveUrl={json.dumps(live_endpoint)};
+      const opsUrl={json.dumps(ops_endpoint)};
+      const taskPrefix={json.dumps(task_prefix)};
+      const csrfVal={json.dumps(csrf)};
+      const runsEl=document.getElementById('wb-live-runs');
+      const fleetEl=document.getElementById('wb-live-fleet');
+      const tsEl=document.getElementById('wb-live-ts');
+      const toggleBtn=document.getElementById('wb-live-toggle');
+      if (!runsEl || !toggleBtn) return;
+      let enabled=true;
+      toggleBtn.addEventListener('click', () => {{
+        enabled=!enabled;
+        toggleBtn.textContent=enabled ? '实时刷新: 开' : '实时刷新: 暂停';
+        if (enabled) pollOnce();
+      }});
+      const esc=(s)=>String(s||'').replace(/[&<>\"']/g,(c)=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[c]));
+      const fmtSec=(n)=>{{
+        if (n===null||n===undefined) return '—';
+        const s=Math.max(0,parseInt(n,10)||0);
+        if (s<60) return s+'s';
+        if (s<3600) return Math.floor(s/60)+'m'+String(s%60).padStart(2,'0')+'s';
+        return Math.floor(s/3600)+'h'+String(Math.floor((s%3600)/60)).padStart(2,'0')+'m';
+      }};
+      const stateMeta={{
+        working:['do','执行中'],subproc:['ok','子命令运行中'],
+        waiting_human:['warn','待主人确认'],wrap_up:['warn','优雅收尾中'],stalled:['bad','异常/卡滞']
+      }};
+      const frMeta={{fresh:['fresh','实时在线'],delayed:['delayed','心跳延迟'],offline:['off','离线']}};
+      const ctrlForm=(aid,act,label,cls)=>
+        `<form method=post action="${{esc(opsUrl)}}"><input type=hidden name=csrf value="${{esc(csrfVal)}}">`+
+        `<input type=hidden name=nonce value="live-${{Date.now()}}"><input type=hidden name=back value="/devices">`+
+        `<input type=hidden name=action value="run_control"><input type=hidden name=assignment_id value="${{esc(aid)}}">`+
+        `<input type=hidden name=control_action value="${{esc(act)}}"><button type=submit class="${{cls||''}}">${{esc(label)}}</button></form>`;
+      async function pollOnce() {{
+        if (!enabled || document.hidden) return;
+        if (runsEl.querySelector('details[open]')) return;
+        try {{
+          const r=await fetch(liveUrl, {{credentials:'same-origin', headers:{{'Accept':'application/json'}}}});
+          if (!r.ok) return;
+          const d=await r.json();
+          if (!d || !d.ok) return;
+          if (fleetEl && Array.isArray(d.hosts)) {{
+            fleetEl.innerHTML=d.hosts.map(h=>{{
+              const [dc,fl]=frMeta[h.freshness]||['off','离线'];
+              const age=h.heartbeat_age_seconds!=null ? fmtSec(h.heartbeat_age_seconds)+'前' : '未上报';
+              const wk=h.wake_enabled ? '<span class="wd-chip ok">⚡ 自动唤醒</span>' : '<span class=wd-chip>手动</span>';
+              const ags=(h.agents||[]).map(a=>{{
+                const c=a.runner_status==='busy'?'do':(a.freshness==='fresh'?'ok':(a.freshness==='delayed'?'warn':''));
+                return `<span class="wd-chip ${{c}}">${{esc(a.client||a.executor_id)}}${{a.active_run_count?(' · '+a.active_run_count+'跑'):''}}</span>`;
+              }}).join('');
+              const rps=(h.repos||[]).slice(0,5).map(x=>x.name).filter(Boolean);
+              const rtxt=rps.length?('仓库：'+rps.join('、')+(h.repos.length>5?' +'+(h.repos.length-5):'')):'未上报本地仓库';
+              return `<div class="fleet-host ${{esc(h.freshness||'offline')}}">`+
+                `<div class=fleet-host-top><span><span class="dot ${{dc}}"></span>${{esc(h.label)}}</span>${{wk}}</div>`+
+                `<div class=fleet-host-meta><span>${{esc(fl)}} (${{esc(age)}})</span><span>槽位 ${{h.active_slots||0}}/${{h.max_slots||1}}</span><span>活跃 Run ${{h.active_runs||0}}</span></div>`+
+                `<div class=fleet-host-agents>${{ags}}</div><div class=meta style="font-size:11.5px">${{esc(rtxt)}}</div></div>`;
+            }}).join('');
+          }}
+          const runs=Array.isArray(d.active_runs)?d.active_runs:[];
+          if (!runs.length) {{
+            runsEl.innerHTML='<p class=empty style="margin:0">当前没有正在执行的活跃 Run，各机空闲待命中。</p>';
+          }} else {{
+            runsEl.innerHTML=runs.map(run=>{{
+              const ls=run.live_state||'working';
+              const [sc,sl]=stateMeta[ls]||['do',ls];
+              const tel=run.run_telemetry||{{}};
+              const tlink=run.task_id?`<a class=run-title href="${{esc(taskPrefix+run.task_id)}}">${{esc(run.task_title||run.task_id)}}</a>`:`<span class=run-title>${{esc(run.task_title||run.assignment_id)}}</span>`;
+              const hostChip=run.host_id?`<span class=wd-chip>${{esc(run.host_id)}}</span>`:'';
+              const pidChip=run.worker_pid?`<span class="wd-chip ${{run.pid_alive!==false?'ok':'bad'}}">PID ${{run.worker_pid}}${{run.pid_alive!==false?' · 存活':' · 失联'}}</span>`:(run.pid_alive===false?'<span class="wd-chip bad">PID 失联</span>':'');
+              const subChip=run.subproc_active?(run.child_cmdline?`<span class="wd-chip ok">⚙ ${{esc(run.child_cmdline.slice(0,48))}}</span>`:'<span class="wd-chip ok">⚙ 子命令执行中</span>'):'';
+              const btxt=[run.branch_name,run.diff_summary||(run.dirty_count?(run.dirty_count+' dirty'):'')].filter(Boolean).join(' · ');
+              const bChip=btxt?`<span class=wd-chip>⎇ ${{esc(btxt)}}</span>`:'';
+              const ctx=typeof tel.context_percent==='number'?`<span class=run-ctx>ctx ${{Math.round(tel.context_percent)}}%<span class="run-ctx-bar ${{tel.context_percent>=90?'bad':(tel.context_percent>=75?'warn':'')}}"><i style="width:${{Math.min(100,Math.max(0,Math.round(tel.context_percent)))}}%"></i></span></span>`:'';
+              const ctrl=run.pending_control?`<div class=run-actions><span class="wd-chip warn">已下发 ${{esc(run.pending_control.action||'')}}，等待生效</span></div>`:
+                `<div class=run-actions>${{ctrlForm(run.assignment_id,'wrap_up','优雅收尾','')}}<details class=inline-confirm><summary>强杀</summary>${{ctrlForm(run.assignment_id,'kill','确认强杀','danger')}}</details></div>`;
+              const fparts=[];
+              if (tel.focus) fparts.push('焦点：'+esc(tel.focus));
+              if (tel.last_action) fparts.push('最近动作：<code>'+esc(String(tel.last_action).slice(0,120))+'</code>');
+              if (tel.recent_steps) fparts.push('<span class=meta>轨迹：'+esc(String(tel.recent_steps).slice(0,180))+'</span>');
+              if (Array.isArray(run.signals)&&run.signals.length) fparts.push('<span class="wd-chip bad">信号：'+esc(run.signals.join(', '))+'</span>');
+              const fhtml=fparts.length?`<div class=run-focus>${{fparts.join(' · ')}}</div>`:'';
+              const thtml=run.live_tail?`<details class="ag-fold wb-tail-fold"><summary>查看实时输出片段（已脱敏）</summary><pre class=run-tail>${{esc(run.live_tail)}}</pre></details>`:'';
+              return `<div class="run-card state-${{esc(ls)}}"><div class=run-head><span class="wd-chip ${{sc}}">${{esc(sl)}}</span>${{tlink}}${{hostChip}}<span class=wd-chip>${{esc(run.display_name||run.executor_id)}}</span>${{pidChip}}${{subChip}}${{bChip}}${{ctrl}}</div>`+
+                `<div class=run-meta><span>耗时 ${{fmtSec(tel.elapsed_seconds)}}</span><span>静默 ${{fmtSec(tel.idle_seconds)}}</span><span>步数 ${{tel.step_count||0}}</span><span>心跳 ${{fmtSec(run.heartbeat_age_seconds)}}前 (${{esc(run.freshness||'offline')}})</span>${{ctx}}</div>${{fhtml}}${{thtml}}</div>`;
+            }}).join('');
+          }}
+          if (tsEl) tsEl.textContent='刷新于 '+new Date().toLocaleTimeString('zh-CN',{{hour12:false}});
+        }} catch {{ /* Ignore transient poll errors */ }}
+      }}
+      setInterval(pollOnce, 5000);
+    }})();
     </script>""")
     totals = _spine_totals([
         ("在线 Agent", f"{online_agents}/{total_agents}", ""),

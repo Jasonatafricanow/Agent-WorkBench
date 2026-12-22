@@ -2195,6 +2195,8 @@ class _Batch:
             if op["final"]:
                 self.c.execute("UPDATE wake_events SET status='completed',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
+                from .executors import clear_active_run
+                clear_active_run(self.c, self.ws, job["id"])
                 if not is_standing and not is_triage:
                     from .policy import load_workspace_policy
                     ws_pol_final = load_workspace_policy(self.c, self.ws)
@@ -2296,6 +2298,8 @@ class _Batch:
             elif op.get("failed") and not is_standing:
                 self.c.execute("UPDATE wake_events SET status='unknown',lease_until=NULL,updated_at=? WHERE workspace_id=? AND id=?",
                                (self.now, self.ws, job["id"]))
+                from .executors import clear_active_run
+                clear_active_run(self.c, self.ws, job["id"])
                 if is_review:
                     from .reviews import latest_verdict_or_none
                     fallback = latest_verdict_or_none(self.c, self.ws, job["deliverable_id"])
@@ -3638,6 +3642,8 @@ class _Batch:
             """UPDATE wake_events SET status='completed', host_run_ref=?, lease_until=NULL, updated_at=?
                WHERE workspace_id=? AND id=?""",
             (f"review:{self.actor.principal_id}:done", self.now, self.ws, job["id"]))
+        from .executors import clear_active_run
+        clear_active_run(self.c, self.ws, job["id"])
 
         counts = count_checks(checks)
         new_dlv_status = "REVIEW_REQUIRED" if verdict == "failed" else job["deliverable_status"]
@@ -5309,6 +5315,8 @@ class _Batch:
                WHERE workspace_id=? AND id=?""",
             (f"review:{self.actor.principal_id}:triage:{report_id}:done", self.now, self.ws, job["id"]),
         )
+        from .executors import clear_active_run
+        clear_active_run(self.c, self.ws, job["id"])
         self._enqueue_owner_notice(
             job["task_id"],
             f"[待验收批量体检完成]\n{summary}\n打开 WorkBench 首页即可一键执行推荐清理。",

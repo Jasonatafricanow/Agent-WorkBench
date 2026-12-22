@@ -453,7 +453,10 @@ class WorkbenchApp:
 
     def status(self) -> dict:
         from .status import build_status
-        return build_status(self.tasks, self.dashboard_actor, generated_at=self.clock(), host_seen_at=self.host_seen_at)
+        return build_status(
+            self.tasks, self.dashboard_actor,
+            generated_at=self.clock(), host_seen_at=self.host_seen_at, database=self.db,
+        )
 
     def check_dashboard(self, header: str | None) -> str | None:
         """'owner', 'viewer', 'requester:<principal_id>', or None."""
@@ -638,6 +641,25 @@ class WorkbenchApp:
             ]
             self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{nonce}", operations=ops)
             return f"已向 {enrolled[target_exec]} 发送唤醒自检任务，稍后将自动执行"
+        if action == "run_control":
+            aid = (form.get("assignment_id") or "").strip()
+            ctrl_action = (form.get("control_action") or "").strip().lower()
+            reason = (form.get("reason") or "").strip()[:300]
+            if not aid:
+                raise InvalidOperation("assignment_id is required", field="assignment_id")
+            if ctrl_action not in ("wrap_up", "kill"):
+                raise InvalidOperation("control_action must be wrap_up or kill", field="control_action")
+            ctrl = executors.issue_run_control(
+                self.db,
+                ws,
+                assignment_id=aid,
+                action=ctrl_action,
+                reason=reason or ("主人在 Agent 指挥中心请求优雅收尾" if ctrl_action == "wrap_up" else "主人在 Agent 指挥中心强杀进程"),
+                requested_by=f"owner-web:{self.owner_actor.principal_id}",
+                now=self.clock(),
+            )
+            verb = "优雅收尾" if ctrl["action"] == "wrap_up" else "强杀中止"
+            return f"已向 {ctrl['executor_id']} 下发「{verb}」指令，将在下次心跳生效"
         if action == "approval":
             approve_raw = form.get("approve")
             if approve_raw not in ("0", "1"):
@@ -1226,6 +1248,45 @@ class WorkbenchApp:
             }
 
         unknown_n = len(ov.get("unknown_outcomes") or [])
+        fleet = executors.fleet_snapshot(self.db, ws, now=now)
+        f_sum = fleet["summary"]
+        compact_runs = []
+        for r in fleet["active_runs"]:
+            tel = r.get("run_telemetry") if isinstance(r.get("run_telemetry"), dict) else {}
+            tail_lines = [ln for ln in str(r.get("live_tail") or "").splitlines() if ln.strip()][-6:]
+            compact_runs.append({
+                "assignment_id": r["assignment_id"],
+                "task_id": r["task_id"],
+                "task_title": r["task_title"],
+                "executor_id": r["executor_id"],
+                "display_name": r["display_name"],
+                "host_id": r["host_id"],
+                "live_state": r["live_state"],
+                "health_signal": r["health_signal"],
+                "signals": r["signals"],
+                "online": r["online"],
+                "freshness": r["freshness"],
+                "heartbeat_age_seconds": r["heartbeat_age_seconds"],
+                "worker_pid": r["worker_pid"],
+                "child_pid": r["child_pid"],
+                "child_cmdline": r["child_cmdline"],
+                "pid_alive": r["pid_alive"],
+                "subproc_active": r["subproc_active"],
+                "phase": tel.get("phase") or "main",
+                "elapsed_seconds": int(tel.get("elapsed_seconds") or 0),
+                "idle_seconds": int(tel.get("idle_seconds") or 0),
+                "step_count": int(tel.get("step_count") or 0),
+                "context_percent": tel.get("context_percent"),
+                "focus": str(tel.get("focus") or ""),
+                "last_action": str(tel.get("last_action") or ""),
+                "recent_steps": str(tel.get("recent_steps") or ""),
+                "branch_name": r["branch_name"],
+                "head_sha": r["head_sha"],
+                "dirty_count": r["dirty_count"],
+                "diff_summary": r["diff_summary"],
+                "live_tail_lines": tail_lines,
+                "pending_control": r["pending_control"],
+            })
         return {
             "ok": True,
             "now": now,
@@ -1243,7 +1304,16 @@ class WorkbenchApp:
                 "pending_approvals": len(pending_approvals),
                 "pending_human_actions": len(pending_human_actions),
                 "unknown_outcomes": unknown_n,
+                "active_runs": f_sum["active_runs"],
+                "stalled_runs": f_sum["stalled_runs"],
+                "online_hosts": f_sum["hosts_online"],
+                "total_hosts": f_sum["hosts_total"],
             },
+            "fleet": {
+                "summary": f_sum,
+                "hosts": fleet["hosts"],
+            },
+            "active_runs": compact_runs,
             "pending_deliverables": pending_deliverables,
             "pending_approvals": pending_approvals,
             "pending_human_actions": pending_human_actions,
@@ -1291,6 +1361,25 @@ class WorkbenchApp:
                              operations=[{"op": "set_focus", "slot": "NOW", "task_id": None, **base,
                                           "reason": reason or "手机端清空 NOW"}])
             return {"ok": True, "action": action, "today": self.mobile_today()}
+        if action == "control_run":
+            aid = str(body.get("assignment_id") or "").strip()
+            ctrl_action = str(body.get("control_action") or body.get("command") or "").strip().lower()
+            if not aid:
+                raise InvalidOperation("assignment_id is required", field="assignment_id")
+            if ctrl_action not in ("wrap_up", "kill"):
+                raise InvalidOperation("control_action must be wrap_up or kill", field="control_action")
+            ctrl = executors.issue_run_control(
+                self.db,
+                ws,
+                assignment_id=aid,
+                action=ctrl_action,
+                reason=reason or ("手机端请求优雅收尾" if ctrl_action == "wrap_up" else "手机端请求强杀进程"),
+                requested_by=f"owner-mobile:{self.owner_actor.principal_id}",
+                now=self.clock(),
+            )
+            verb = "优雅收尾" if ctrl["action"] == "wrap_up" else "强杀中止"
+            return {"ok": True, "action": action, "message": f"已下发「{verb}」指令", "control": ctrl,
+                    "today": self.mobile_today()}
         if action == "decide_approval":
             aid = str(body.get("approval_id") or body.get("request_id") or "").strip()
             if not aid:
@@ -2981,6 +3070,15 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
                 try:
                     return self._send(200, app.mobile_architecture())
+                except WorkbenchError as exc:
+                    return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
+            if route == "/api/owner/live-fleet":
+                who_live = app.check_dashboard(self.headers.get("Authorization"))
+                if who_live != "owner" and not app.check_owner_api(self.headers.get("Authorization")):
+                    return self._send(401 if not who_live else 403, {"ok": False, "code": "UNAUTHORIZED"})
+                try:
+                    snap = executors.fleet_snapshot(app.db, app.owner_actor.workspace_id, now=app.clock())
+                    return self._send(200, {"ok": True, **snap})
                 except WorkbenchError as exc:
                     return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
             if route not in ("/", "/dashboard", *pages) and not route.startswith("/task/"):
