@@ -52,6 +52,8 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
         "online_hosts": 0,
         "total_hosts": 0,
         "busy_agents": 0,
+        "conflict_worktrees": 0,
+        "orphan_worktrees": 0,
     }
     if database is not None:
         try:
@@ -62,10 +64,13 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
             fleet_counts["online_hosts"] = int(fs.get("hosts_online") or 0)
             fleet_counts["total_hosts"] = int(fs.get("hosts_total") or 0)
             fleet_counts["busy_agents"] = int(fs.get("busy_agents") or 0)
+            fleet_counts["conflict_worktrees"] = int(fs.get("conflict_worktrees") or 0)
+            fleet_counts["orphan_worktrees"] = int(fs.get("orphan_worktrees") or 0)
         except Exception:  # noqa: BLE001
             pass
     age, host = host_state(host_seen_at, time.time() if now is None else now)
-    attention = 1 if (counts["overdue"] or counts["unknown"] or counts["approvals"] or fleet_counts["stalled_runs"]) else 0
+    wt_alerts = fleet_counts["conflict_worktrees"] + fleet_counts["orphan_worktrees"]
+    attention = 1 if (counts["overdue"] or counts["unknown"] or counts["approvals"] or fleet_counts["stalled_runs"] or wt_alerts) else 0
     title = (now_task or {}).get("title") or ""
     parts = [_short(title, 14) if title else "无焦点"]
     if counts["approvals"]:
@@ -76,6 +81,8 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
         parts.append(f"待办{counts['human_actions']}")
     if fleet_counts["stalled_runs"]:
         parts.append(f"卡滞{fleet_counts['stalled_runs']}")
+    if wt_alerts:
+        parts.append(f"工作树异常{wt_alerts}")
     brief = " · ".join(parts)  # without the Host part: the indicator shows Host on its own row
     if host == 2:
         parts.append("Host离线")

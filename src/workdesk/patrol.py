@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from . import executors
+from . import executors, worktrees
 from .storage import read_snapshot, utc_now, write_transaction
 
 
@@ -326,6 +326,11 @@ def patrol_workspace(
             intervened.append({**entry, "control": ctrl})
 
     continued = reconcile_wrapped_up_continues(database, workspace, now=stamp) if auto_intervene else []
+    wt_patrol = (
+        worktrees.reconcile_worktrees_for_patrol(database, workspace, now=stamp)
+        if auto_intervene
+        else {"prune_scheduled": [], "orphans_flagged": [], "conflicts_notified": []}
+    )
     return {
         "workspace_id": workspace,
         "checked_at": stamp,
@@ -333,6 +338,7 @@ def patrol_workspace(
         "flagged": flagged,
         "intervened": intervened,
         "continued": continued,
+        "worktrees": wt_patrol,
     }
 
 

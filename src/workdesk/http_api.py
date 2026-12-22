@@ -578,6 +578,167 @@ class WorkbenchApp:
             )
         }
 
+    def _execute_owner_worktree_action(
+        self,
+        *,
+        task_id: str,
+        wt_action: str,
+        host_id: str = "",
+        deliverable_id: str = "",
+        merge_mode: str = "merge_ff",
+        target_executor_id: str = "",
+        reason: str = "",
+        source_prefix: str = "owner-web",
+        key: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        ws = self.owner_actor.workspace_id
+        now = self.clock()
+        eff_key = key or f"wt-{uuid.uuid4().hex[:12]}"
+        req_by = f"{source_prefix}:{self.owner_actor.principal_id}"
+        clean_tid = task_id.strip()
+        clean_did = deliverable_id.strip()
+
+        if wt_action == "accept_and_merge":
+            mode = merge_mode if merge_mode in ("merge_ff", "merge_squash") else "merge_ff"
+            with closing(connect(self.db)) as conn:
+                if clean_did:
+                    drow = conn.execute(
+                        """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
+                           FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                           WHERE d.workspace_id=? AND d.id=?""",
+                        (ws, clean_did),
+                    ).fetchone()
+                elif clean_tid:
+                    drow = conn.execute(
+                        """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
+                           FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                           WHERE d.workspace_id=? AND d.task_id=? AND d.status NOT IN ('ACCEPTED','REJECTED')
+                           ORDER BY d.updated_at DESC LIMIT 1""",
+                        (ws, clean_tid),
+                    ).fetchone()
+                else:
+                    drow = None
+            if drow is not None:
+                clean_tid = clean_tid or str(drow["task_id"])
+                clean_did = str(drow["id"])
+                ops: list[dict[str, Any]] = []
+                base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
+                if drow["status"] != "ACCEPTED":
+                    ops.append({
+                        "op": "update_deliverable",
+                        "deliverable_id": clean_did,
+                        "task_id": clean_tid,
+                        "expected_version": int(drow["version"]),
+                        "status": "ACCEPTED",
+                        "reason": reason or "主人确认签收并授权合并工作树",
+                        **base,
+                    })
+                if int(drow["keep_open"] or 0) == 0 and drow["state"] not in ("DONE", "CANCELLED"):
+                    ops.append({
+                        "op": "transition",
+                        "task_id": clean_tid,
+                        "to": "DONE",
+                        "reason": reason or "主人确认签收并合并结案",
+                        **base,
+                    })
+                if ops:
+                    self.tasks.apply(actor=self.owner_actor, idempotency_key=f"{source_prefix}:am:{eff_key}", operations=ops)
+                    self.sync_deliverable_decision_memory(
+                        self.owner_actor,
+                        deliverable_id=clean_did,
+                        task_id=clean_tid,
+                        decision="approved",
+                        reason=reason or "签收并授权合并工作树",
+                        idempotency_key=f"{source_prefix}:am-mem:{clean_did}:{eff_key}",
+                    )
+            if not clean_tid:
+                raise InvalidOperation("task_id or deliverable_id is required", field="task_id")
+            wt = worktrees.request_worktree_action(
+                self.db,
+                ws,
+                task_id=clean_tid,
+                action=mode,
+                host_id=host_id,
+                requested_by=req_by,
+                reason=reason or "主人点击签收并合并",
+                now=now,
+            )
+            return f"已签收并下发合并指令（{wt['branch_name']} -> {wt['host_id']}）", {
+                "worktree": wt,
+                "deliverable_id": clean_did or None,
+                "task_id": clean_tid,
+            }
+
+        if wt_action == "switch_host":
+            if not clean_tid:
+                raise InvalidOperation("task_id is required", field="task_id")
+            target = target_executor_id.strip()
+            with closing(connect(self.db)) as conn:
+                enrolled = dict(executors.roster(conn, ws))
+                trow = conn.execute(
+                    "SELECT state, version FROM tasks WHERE workspace_id=? AND id=?", (ws, clean_tid)
+                ).fetchone()
+            if trow is None:
+                raise NotFound("task not found")
+            if not target or target not in enrolled:
+                raise InvalidOperation("请选择目标在线执行 Agent", field="target_executor_id")
+            base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
+            ops = []
+            if trow["state"] in ("WAITING", "BLOCKED", "INBOX"):
+                ops.append({
+                    "op": "transition",
+                    "task_id": clean_tid,
+                    "expected_version": int(trow["version"]),
+                    "to": "READY",
+                    "reason": reason or f"主人切换执行设备至 {enrolled[target]}",
+                    **base,
+                })
+            ops.append({
+                "op": "assign_responsibility",
+                "task_id": clean_tid,
+                "expected_version": int(trow["version"]),
+                "executor_id": target,
+                "work_class": executors.REPORT_WORK_CLASS,
+                "autonomy_level": "agent_bounded",
+                "allowed_actions": [],
+                "reason": reason or f"主人从工作树面板切换设备重派至 {enrolled[target]}",
+                **base,
+            })
+            self.tasks.apply(actor=self.owner_actor, idempotency_key=f"{source_prefix}:sw:{eff_key}", operations=ops)
+            return f"已将任务切换并派单至 {enrolled[target]}，将按远端分支无缝续跑", {
+                "task_id": clean_tid,
+                "target_executor_id": target,
+            }
+
+        if wt_action in ("merge_ff", "merge_squash", "prune", "discard"):
+            if not clean_tid:
+                raise InvalidOperation("task_id is required", field="task_id")
+            wt = worktrees.request_worktree_action(
+                self.db,
+                ws,
+                task_id=clean_tid,
+                action=wt_action,
+                host_id=host_id,
+                requested_by=req_by,
+                reason=reason or f"主人在控制台下发 {wt_action}",
+                now=now,
+            )
+            labels = {
+                "merge_ff": "快速合并 (FF)",
+                "merge_squash": "Squash 合并",
+                "prune": "安全清理",
+                "discard": "强制丢弃工作树",
+            }
+            return f"已向 {wt['host_id']} 下发「{labels[wt_action]}」指令（{wt['branch_name']}）", {
+                "worktree": wt,
+                "task_id": clean_tid,
+            }
+
+        raise InvalidOperation(
+            "wt_action must be accept_and_merge, merge_ff, merge_squash, prune, discard, or switch_host",
+            field="wt_action",
+        )
+
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
         if not self.companion_token or not header or path not in self.COMPANION_ROUTES:
@@ -703,6 +864,19 @@ class WorkbenchApp:
             )
             verb = "优雅收尾" if ctrl["action"] == "wrap_up" else "强杀中止"
             return f"已向 {ctrl['executor_id']} 下发「{verb}」指令，将在下次心跳生效"
+        if action == "worktree_action":
+            msg, _ = self._execute_owner_worktree_action(
+                task_id=(form.get("task_id") or "").strip(),
+                wt_action=(form.get("wt_action") or "").strip().lower(),
+                host_id=(form.get("host_id") or "").strip(),
+                deliverable_id=(form.get("deliverable_id") or "").strip(),
+                merge_mode=(form.get("merge_mode") or "merge_ff").strip().lower(),
+                target_executor_id=(form.get("target_executor_id") or "").strip(),
+                reason=(form.get("reason") or "").strip()[:300],
+                source_prefix="owner-web",
+                key=(form.get("nonce") or "").strip() or f"wt-{uuid.uuid4().hex[:12]}",
+            )
+            return msg
         if action == "approval":
             approve_raw = form.get("approve")
             if approve_raw not in ("0", "1"):
@@ -1210,13 +1384,18 @@ class WorkbenchApp:
             ]
 
         pending_deliverables = []
+        fleet = executors.fleet_snapshot(self.db, ws, now=now)
+        wt_by_task: dict[str, dict] = {}
+        for wt_item in fleet.get("worktrees") or []:
+            wt_by_task.setdefault(wt_item["task_id"], wt_item)
         for d in (ov.get("deliverables_pending") or []):
             rev = d.get("latest_review") or {}
             boss_why = (rev.get("boss_why") or d.get("boss_why") or "").strip()
             boss_what = (rev.get("boss_what") or d.get("boss_what") or d.get("boss_summary") or "").strip()
             boss_blocker = (rev.get("boss_blocker") or d.get("boss_blocker") or "").strip()
             boss_verify = (rev.get("boss_verify") or d.get("boss_verify") or d.get("verify_hint") or "").strip()
-            pending_deliverables.append({
+            wt_d = wt_by_task.get(d["task_id"])
+            entry_d = {
                 "id": d["id"],
                 "task_id": d["task_id"],
                 "task_title": d.get("task_title") or "",
@@ -1234,7 +1413,20 @@ class WorkbenchApp:
                 "boss_blocker": boss_blocker,
                 "boss_verify": boss_verify,
                 "submitted_at": d.get("submitted_at") or "",
-            })
+            }
+            if wt_d is not None:
+                entry_d["worktree"] = {
+                    "host_id": wt_d["host_id"],
+                    "repo_key": wt_d["repo_key"],
+                    "branch_name": wt_d["branch_name"],
+                    "state": wt_d["state"],
+                    "head_sha": wt_d["head_sha"],
+                    "remote_pushed_sha": wt_d["remote_pushed_sha"],
+                    "dirty_count": wt_d["dirty_count"],
+                    "diff_summary": wt_d["diff_summary"],
+                    "diff_stat": wt_d["diff_stat"],
+                }
+            pending_deliverables.append(entry_d)
 
         pending_approvals = [
             {
@@ -1291,7 +1483,6 @@ class WorkbenchApp:
             }
 
         unknown_n = len(ov.get("unknown_outcomes") or [])
-        fleet = executors.fleet_snapshot(self.db, ws, now=now)
         f_sum = fleet["summary"]
         compact_runs = []
         for r in fleet["active_runs"]:
@@ -1351,12 +1542,16 @@ class WorkbenchApp:
                 "stalled_runs": f_sum["stalled_runs"],
                 "online_hosts": f_sum["hosts_online"],
                 "total_hosts": f_sum["hosts_total"],
+                "active_worktrees": f_sum.get("active_worktrees", 0),
+                "conflict_worktrees": f_sum.get("conflict_worktrees", 0),
+                "orphan_worktrees": f_sum.get("orphan_worktrees", 0),
             },
             "fleet": {
                 "summary": f_sum,
                 "hosts": fleet["hosts"],
             },
             "active_runs": compact_runs,
+            "worktrees": fleet.get("worktrees") or [],
             "pending_deliverables": pending_deliverables,
             "pending_approvals": pending_approvals,
             "pending_human_actions": pending_human_actions,
@@ -1423,6 +1618,19 @@ class WorkbenchApp:
             verb = "优雅收尾" if ctrl["action"] == "wrap_up" else "强杀中止"
             return {"ok": True, "action": action, "message": f"已下发「{verb}」指令", "control": ctrl,
                     "today": self.mobile_today()}
+        if action == "worktree_action":
+            msg, detail = self._execute_owner_worktree_action(
+                task_id=tid,
+                wt_action=str(body.get("wt_action") or body.get("command") or "").strip().lower(),
+                host_id=str(body.get("host_id") or "").strip(),
+                deliverable_id=str(body.get("deliverable_id") or "").strip(),
+                merge_mode=str(body.get("merge_mode") or "merge_ff").strip().lower(),
+                target_executor_id=str(body.get("target_executor_id") or body.get("executor_id") or "").strip(),
+                reason=reason,
+                source_prefix="owner-mobile",
+                key=key,
+            )
+            return {"ok": True, "action": action, "message": msg, **detail, "today": self.mobile_today()}
         if action == "decide_approval":
             aid = str(body.get("approval_id") or body.get("request_id") or "").strip()
             if not aid:

@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .contracts import ActorContext
@@ -90,7 +91,7 @@ def _format_row(row: sqlite3.Row) -> dict[str, Any]:
         diff_stat = {}
     if not isinstance(diff_stat, dict):
         diff_stat = {}
-    return {
+    out = {
         "workspace_id": row["workspace_id"],
         "task_id": row["task_id"],
         "host_id": row["host_id"],
@@ -113,6 +114,12 @@ def _format_row(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "task_title" in keys:
+        out["task_title"] = row["task_title"] or ""
+    if "task_state" in keys:
+        out["task_state"] = row["task_state"] or ""
+    return out
 
 
 def resolve_executor_host_id(
@@ -464,17 +471,22 @@ def list_task_worktrees_conn(
     """Query `task_worktrees` on an open connection."""
     if not has_task_worktrees_table(conn):
         return []
-    clauses = ["workspace_id=?"]
+    clauses = ["w.workspace_id=?"]
     params: list[Any] = [workspace_id]
     if task_id:
-        clauses.append("task_id=?")
+        clauses.append("w.task_id=?")
         params.append(task_id)
     if host_id:
-        clauses.append("host_id=?")
+        clauses.append("w.host_id=?")
         params.append(host_id)
     if not include_pruned:
-        clauses.append("state!='pruned'")
-    sql = f"SELECT * FROM task_worktrees WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT 200"
+        clauses.append("w.state!='pruned'")
+    sql = (
+        "SELECT w.*, t.title AS task_title, t.state AS task_state "
+        "FROM task_worktrees w "
+        "LEFT JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id "
+        f"WHERE {' AND '.join(clauses)} ORDER BY w.updated_at DESC LIMIT 200"
+    )
     return [_format_row(r) for r in conn.execute(sql, params).fetchall()]
 
 
@@ -578,3 +590,243 @@ def mark_awaiting_review_conn(
            WHERE workspace_id=? AND task_id=? AND host_id=?""",
         (head_sha, remote_sha, dirty, diff_summary, diff_stat_json, now, workspace_id, task_id, host_id),
     )
+
+
+def _enqueue_worktree_owner_notice(
+    conn: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    task_id: str,
+    kind: str,
+    text: str,
+    dedupe_key: str,
+    extra: dict[str, Any],
+    stamp: str,
+) -> bool:
+    ws = conn.execute("SELECT owner_id FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
+    if not ws or not ws["owner_id"]:
+        return False
+    cur = conn.execute(
+        """INSERT OR IGNORE INTO delivery_outbox(
+             id, workspace_id, task_id, recipient_principal_id, channel, payload_json,
+             dedupe_key, created_at, updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?)""",
+        (
+            f"dlv-out-{uuid.uuid4().hex}",
+            workspace_id,
+            task_id,
+            ws["owner_id"],
+            "telegram",
+            json.dumps({"kind": kind, "task_id": task_id, "text": text, **extra}, ensure_ascii=False),
+            dedupe_key[:180],
+            stamp,
+            stamp,
+        ),
+    )
+    return cur.rowcount > 0
+
+
+def reconcile_worktrees_for_patrol(
+    database: str | Any,
+    workspace_id: str,
+    *,
+    now: str | None = None,
+    prune_grace_hours: int = 24,
+) -> dict[str, list[dict[str, Any]]]:
+    """Periodic SQL-only worktree governance (ADR-0008 Phase C).
+
+    1. Auto-schedule `prune_requested` for `merged` or `CANCELLED` worktrees past `prune_grace_hours`.
+    2. NEVER auto-delete expired `unknown` leases: mark them `orphan_unknown` and push an owner decision card.
+    3. Surface `conflict` worktrees with a deduped owner decision card.
+    """
+    stamp = now or utc_now()
+    ref_dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+    cutoff = (ref_dt - timedelta(hours=max(1, int(prune_grace_hours)))).astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    prune_scheduled: list[dict[str, Any]] = []
+    orphans_flagged: list[dict[str, Any]] = []
+    conflicts_notified: list[dict[str, Any]] = []
+
+    with write_transaction(database) as conn:
+        if not has_task_worktrees_table(conn):
+            return {
+                "prune_scheduled": prune_scheduled,
+                "orphans_flagged": orphans_flagged,
+                "conflicts_notified": conflicts_notified,
+            }
+
+        # 1. Expired `unknown` leases -> `orphan_unknown` (checked FIRST so unknown is never pruned!)
+        unk_rows = conn.execute(
+            """SELECT w.*, t.title AS task_title, we.id AS unknown_wake_id
+               FROM task_worktrees w
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               JOIN wake_events we
+                 ON we.workspace_id=w.workspace_id AND we.task_id=w.task_id AND we.status='unknown'
+               WHERE w.workspace_id=? AND w.state IN ('active', 'awaiting_review')
+                 AND t.state NOT IN ('DONE', 'CANCELLED')
+                 AND NOT EXISTS (
+                   SELECT 1 FROM wake_events l
+                   WHERE l.workspace_id=w.workspace_id AND l.task_id=w.task_id AND l.status='leased'
+                 )
+               ORDER BY we.updated_at DESC""",
+            (workspace_id,),
+        ).fetchall()
+        seen_orphans: set[tuple[str, str]] = set()
+        for r in unk_rows:
+            key = (r["task_id"], r["host_id"])
+            if key in seen_orphans:
+                continue
+            seen_orphans.add(key)
+            reason = "租约已过期失联，已保留本地工作树等待主人裁决（重派续跑或丢弃工作树）"
+            conn.execute(
+                """UPDATE task_worktrees
+                   SET state='orphan_unknown', last_error=?, updated_at=?
+                   WHERE workspace_id=? AND task_id=? AND host_id=?""",
+                (reason, stamp, workspace_id, r["task_id"], r["host_id"]),
+            )
+            _append_worktree_event(
+                conn,
+                workspace_id=workspace_id,
+                task_id=r["task_id"],
+                actor_id="patrol",
+                kind="worktree_orphan_unknown",
+                after={
+                    "host_id": r["host_id"],
+                    "repo_key": r["repo_key"],
+                    "branch_name": r["branch_name"],
+                    "unknown_wake_id": r["unknown_wake_id"],
+                    "state": "orphan_unknown",
+                },
+                reason=reason,
+                source_ref=f"worktree:{r['host_id']}:{r['branch_name']}",
+                stamp=stamp,
+            )
+            diff_bit = f" · {r['diff_summary']}" if r["diff_summary"] else ""
+            dirty_bit = f"（含 {int(r['dirty_count'] or 0)} 处未提交改动）" if int(r["dirty_count"] or 0) > 0 else ""
+            msg = (
+                f"工作树孤儿现场待裁决（严禁自动删目录）\n"
+                f"任务：{r['task_title']}\n"
+                f"设备：{r['host_id']} · 仓库：{r['repo_key']}\n"
+                f"分支：{r['branch_name']}{diff_bit}{dirty_bit}\n"
+                f"说明：原执行租约已过期失联，请选择「重派续跑」或「丢弃工作树」。"
+            )
+            _enqueue_worktree_owner_notice(
+                conn,
+                workspace_id=workspace_id,
+                task_id=r["task_id"],
+                kind="worktree_orphan",
+                text=msg,
+                dedupe_key=f"wt-orphan:{r['task_id']}:{r['host_id']}:{r['unknown_wake_id']}",
+                extra={
+                    "host_id": r["host_id"],
+                    "repo_key": r["repo_key"],
+                    "branch_name": r["branch_name"],
+                    "worktree_decision": True,
+                },
+                stamp=stamp,
+            )
+            orphans_flagged.append({
+                "task_id": r["task_id"],
+                "host_id": r["host_id"],
+                "branch_name": r["branch_name"],
+                "unknown_wake_id": r["unknown_wake_id"],
+            })
+
+        # 2. Overdue `merged` or `CANCELLED` worktrees past grace period -> `prune_requested`
+        prune_rows = conn.execute(
+            """SELECT w.*, t.title AS task_title, t.state AS task_state
+               FROM task_worktrees w
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               WHERE w.workspace_id=?
+                 AND (
+                   (w.state='merged' AND w.updated_at<=?)
+                   OR (t.state='CANCELLED' AND w.state IN ('active','awaiting_review','merged')
+                       AND w.updated_at<=? AND t.updated_at<=?)
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM wake_events we
+                   WHERE we.workspace_id=w.workspace_id AND we.task_id=w.task_id AND we.status='unknown'
+                 )""",
+            (workspace_id, cutoff, cutoff, cutoff),
+        ).fetchall()
+        for r in prune_rows:
+            prune_reason = (
+                f"patrol 自动清理：{r['state']}/{r['task_state']} 已超过 {prune_grace_hours}h 宽限期"
+            )
+            conn.execute(
+                """UPDATE task_worktrees
+                   SET state='prune_requested', requested_action='prune',
+                       requested_by='patrol', requested_at=?, updated_at=?
+                   WHERE workspace_id=? AND task_id=? AND host_id=?""",
+                (stamp, stamp, workspace_id, r["task_id"], r["host_id"]),
+            )
+            _append_worktree_event(
+                conn,
+                workspace_id=workspace_id,
+                task_id=r["task_id"],
+                actor_id="patrol",
+                kind="worktree_prune_requested",
+                after={
+                    "host_id": r["host_id"],
+                    "repo_key": r["repo_key"],
+                    "branch_name": r["branch_name"],
+                    "action": "prune",
+                    "state": "prune_requested",
+                },
+                reason=prune_reason,
+                source_ref=f"worktree:{r['host_id']}:{r['branch_name']}",
+                stamp=stamp,
+            )
+            prune_scheduled.append({
+                "task_id": r["task_id"],
+                "host_id": r["host_id"],
+                "branch_name": r["branch_name"],
+                "previous_state": r["state"],
+            })
+
+        # 3. Conflict worktrees -> deduped owner decision card
+        conf_rows = conn.execute(
+            """SELECT w.*, t.title AS task_title
+               FROM task_worktrees w
+               JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
+               WHERE w.workspace_id=? AND w.state='conflict' AND t.state NOT IN ('DONE','CANCELLED')""",
+            (workspace_id,),
+        ).fetchall()
+        for r in conf_rows:
+            msg = (
+                f"工作树冲突停机保护\n"
+                f"任务：{r['task_title']}\n"
+                f"设备：{r['host_id']} · 仓库：{r['repo_key']}\n"
+                f"分支：{r['branch_name']}\n"
+                f"原因：{r['last_error'] or 'HEAD 校验不一致或合并冲突'}"
+            )
+            sent = _enqueue_worktree_owner_notice(
+                conn,
+                workspace_id=workspace_id,
+                task_id=r["task_id"],
+                kind="worktree_conflict",
+                text=msg,
+                dedupe_key=f"wt-conflict:{r['task_id']}:{r['host_id']}:{r['updated_at']}",
+                extra={
+                    "host_id": r["host_id"],
+                    "repo_key": r["repo_key"],
+                    "branch_name": r["branch_name"],
+                    "worktree_decision": True,
+                },
+                stamp=stamp,
+            )
+            if sent:
+                conflicts_notified.append({
+                    "task_id": r["task_id"],
+                    "host_id": r["host_id"],
+                    "branch_name": r["branch_name"],
+                })
+
+    return {
+        "prune_scheduled": prune_scheduled,
+        "orphans_flagged": orphans_flagged,
+        "conflicts_notified": conflicts_notified,
+    }

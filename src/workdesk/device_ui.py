@@ -295,6 +295,103 @@ def _render_live_runs_section(fleet: dict, csrf: str, exec_name_map: dict[str, s
     )
 
 
+_WORKTREE_STATE_META = {
+    "active": ("do", "开发中"),
+    "awaiting_review": ("ok", "待验收合并"),
+    "merge_requested": ("warn", "合并排队中"),
+    "merged": ("ok", "已合并"),
+    "prune_requested": ("warn", "清理排队中"),
+    "pruned": ("", "已清理"),
+    "orphan_unknown": ("bad", "失联孤儿"),
+    "conflict": ("bad", "冲突停机"),
+}
+
+
+def _render_worktrees_section(fleet: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
+    wts = fleet.get("worktrees") or []
+    if not wts:
+        body_html = "<p class=empty style='margin:0'>当前没有活跃或待合并的任务 Worktree。</p>"
+    else:
+        exec_opts = "".join(
+            f"<option value='{e(pid)}'>{e(lbl)}</option>"
+            for pid, lbl in sorted(exec_name_map.items(), key=lambda kv: kv[1])
+        )
+        cards: list[str] = []
+        for wt in wts:
+            st = wt.get("state") or "active"
+            cls, lbl = _WORKTREE_STATE_META.get(st, ("", st))
+            tid = wt["task_id"]
+            hid = wt["host_id"]
+            tlink = f"<a class=run-title href='{e(url_for('/task/' + tid))}'>{e(wt.get('task_title') or tid)}</a>"
+            pushed_chip = "<span class='wd-chip ok'>已推远端</span>" if wt.get("remote_pushed_sha") else "<span class=wd-chip>仅本地分支</span>"
+            dirty_n = int(wt.get("dirty_count") or 0)
+            dirty_chip = f"<span class='wd-chip warn'>{dirty_n} 处未提交</span>" if dirty_n else "<span class='wd-chip ok'>工作树干净</span>"
+            diff_sum = wt.get("diff_summary") or ""
+            diff_chip = f"<span class=wd-chip>{e(diff_sum)}</span>" if diff_sum else ""
+
+            actions: list[str] = []
+            if st in ("awaiting_review", "active"):
+                actions.append(
+                    _post(csrf, "/devices", "<button type=submit class=primary>签收并合并</button>",
+                          action="worktree_action", task_id=tid, host_id=hid, wt_action="accept_and_merge", merge_mode="merge_ff")
+                )
+                actions.append(
+                    _post(csrf, "/devices", "<button type=submit>Squash 合并</button>",
+                          action="worktree_action", task_id=tid, host_id=hid, wt_action="merge_squash")
+                )
+            elif st == "merged":
+                actions.append(
+                    _post(csrf, "/devices", "<button type=submit>立即清理</button>",
+                          action="worktree_action", task_id=tid, host_id=hid, wt_action="prune")
+                )
+            elif st in ("orphan_unknown", "conflict") and exec_opts:
+                actions.append(
+                    "<details class=inline-confirm><summary>切换设备续跑</summary>"
+                    + _post(
+                        csrf, "/devices",
+                        f"<select name=target_executor_id>{exec_opts}</select><button type=submit class=primary>重派</button>",
+                        action="worktree_action", task_id=tid, host_id=hid, wt_action="switch_host",
+                    )
+                    + "</details>"
+                )
+            if st not in ("prune_requested", "pruned"):
+                actions.append(
+                    "<details class=inline-confirm><summary>丢弃工作树</summary>"
+                    + _post(csrf, "/devices", "<button type=submit class=danger>确认丢弃</button>",
+                            action="worktree_action", task_id=tid, host_id=hid, wt_action="discard")
+                    + "</details>"
+                )
+            act_html = f"<div class=run-actions>{''.join(actions)}</div>" if actions else ""
+
+            err_html = f"<div class=run-focus><span class='wd-chip bad'>{e(wt['last_error'])}</span></div>" if wt.get("last_error") else ""
+            dstat = wt.get("diff_stat") if isinstance(wt.get("diff_stat"), dict) else {}
+            stat_txt = str(dstat.get("stat_text") or "").strip()
+            files_list = dstat.get("files") if isinstance(dstat.get("files"), list) else []
+            drawer_body = stat_txt or ("\n".join(str(f) for f in files_list))
+            drawer_html = (
+                f"<details class='ag-fold wb-tail-fold'><summary>Diff 摘要抽屉{(' · ' + e(diff_sum)) if diff_sum else ''}</summary>"
+                f"<pre class=run-tail>{e(drawer_body)}</pre></details>"
+                if drawer_body else ""
+            )
+            card_cls = "state-stalled" if st in ("orphan_unknown", "conflict") else ("state-subproc" if st in ("awaiting_review", "merged") else "state-working")
+            cards.append(
+                f"<div class='run-card {card_cls}'>"
+                f"<div class=run-head>"
+                f"<span class='wd-chip {cls}'>{e(lbl)}</span>{tlink}"
+                f"<span class=wd-chip>{e(hid)}</span><span class=wd-chip>{e(wt['repo_key'])}</span>"
+                f"<span class=wd-chip>⎇ {e(wt['branch_name'])}</span>{pushed_chip}{dirty_chip}{diff_chip}{act_html}"
+                f"</div>{err_html}{drawer_html}</div>"
+            )
+        body_html = "".join(cards)
+    return (
+        "<section class='viz-card ag-sec'>"
+        "<div class=viz-head><h2>任务 Worktree 隔离与合并看板</h2>"
+        f"<span class=viz-sub>共 {len(wts)} 个隔离工作树</span></div>"
+        f"<div id=wb-live-worktrees class=live-board>{body_html}</div>"
+        "</section>"
+    )
+
+
 def _wake_badge(hb: dict | None) -> str:
     if not hb:
         return "<span class=wd-chip>未知</span>"
@@ -755,10 +852,11 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
             f"<p class=empty style='margin:0'>所选范围内没有失败、超时或租约滞留记录。</p></section>"
         )
 
-    # 5. Live Multi-Device Fleet Strip + Five-State Active Runs Board + Fleet Tables
+    # 5. Live Multi-Device Fleet Strip + Five-State Active Runs Board + Worktrees Board + Fleet Tables
     fleet_strip_html = _render_fleet_strip(fleet)
     live_runs_html = _render_live_runs_section(fleet, csrf, exec_name_map, tz)
-    body = [notice, stats_html, fleet_strip_html, live_runs_html, filter_bar, charts_html, err_card]
+    live_worktrees_html = _render_worktrees_section(fleet, csrf, exec_name_map)
+    body = [notice, stats_html, fleet_strip_html, live_runs_html, live_worktrees_html, filter_bar, charts_html, err_card]
 
     for (label, identifier), group in groupby(inv, lambda row: (row["label"], row["id"])):
         rows = list(group)
@@ -922,6 +1020,7 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
       const csrfVal={json.dumps(csrf)};
       const runsEl=document.getElementById('wb-live-runs');
       const fleetEl=document.getElementById('wb-live-fleet');
+      const wtEl=document.getElementById('wb-live-worktrees');
       const tsEl=document.getElementById('wb-live-ts');
       const toggleBtn=document.getElementById('wb-live-toggle');
       if (!runsEl || !toggleBtn) return;
@@ -951,7 +1050,7 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
         `<input type=hidden name=control_action value="${{esc(act)}}"><button type=submit class="${{cls||''}}">${{esc(label)}}</button></form>`;
       async function pollOnce() {{
         if (!enabled || document.hidden) return;
-        if (runsEl.querySelector('details[open]')) return;
+        if (runsEl.querySelector('details[open]') || (wtEl && wtEl.querySelector('details[open]'))) return;
         try {{
           const r=await fetch(liveUrl, {{credentials:'same-origin', headers:{{'Accept':'application/json'}}}});
           if (!r.ok) return;
