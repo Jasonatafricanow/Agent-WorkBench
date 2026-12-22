@@ -360,33 +360,61 @@ class RunControlAndPatrolTests(unittest.TestCase):
         import os
         from workdesk.http_api import _is_allowed_origin
 
-        # Multi-hop X-Forwarded-Host (e.g. Tailscale/outer proxy -> fnOS nginx -> shim)
-        self.assertTrue(_is_allowed_origin(
-            {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443, 10.0.0.2:8001"},
-            "https://nas.example.ts.net:8443",
-        ))
-        # RFC 7239 Forwarded header
-        self.assertTrue(_is_allowed_origin(
-            {"Host": "127.0.0.1:8791", "Forwarded": 'for=10.0.0.5;proto=https;host="portal.example.org:8443"'},
-            "https://portal.example.org:8443",
-        ))
-        # True cross-origin still rejected
-        self.assertFalse(_is_allowed_origin(
-            {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443"},
-            "https://evil.example.com",
-        ))
-        # Explicit WORKBENCH_ALLOWED_ORIGINS allowlist
-        old = os.environ.get("WORKBENCH_ALLOWED_ORIGINS")
+        old_trust = os.environ.get("WORKBENCH_TRUST_PROXY")
+        old_allowed = os.environ.get("WORKBENCH_ALLOWED_ORIGINS")
         try:
+            os.environ.pop("WORKBENCH_TRUST_PROXY", None)
+            os.environ.pop("WORKBENCH_ALLOWED_ORIGINS", None)
+
+            # Origin: null MUST always be rejected on state-changing requests
+            self.assertFalse(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "null"))
+            self.assertFalse(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "NULL"))
+
+            # By default (WORKBENCH_TRUST_PROXY != 1), spoofed X-Forwarded-Host / Forwarded MUST NOT be trusted
+            self.assertFalse(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443, 10.0.0.2:8001"},
+                "https://nas.example.ts.net:8443",
+            ))
+            self.assertFalse(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "Forwarded": 'for=10.0.0.5;proto=https;host="portal.example.org:8443"'},
+                "https://portal.example.org:8443",
+            ))
+
+            # When explicitly behind a trusted reverse proxy (WORKBENCH_TRUST_PROXY=1), forwarded headers are honored
+            os.environ["WORKBENCH_TRUST_PROXY"] = "1"
+            self.assertTrue(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443, 10.0.0.2:8001"},
+                "https://nas.example.ts.net:8443",
+            ))
+            self.assertTrue(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "Forwarded": 'for=10.0.0.5;proto=https;host="portal.example.org:8443"'},
+                "https://portal.example.org:8443",
+            ))
+            # True cross-origin and Origin: null still rejected even with WORKBENCH_TRUST_PROXY=1
+            self.assertFalse(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443"},
+                "https://evil.example.com",
+            ))
+            self.assertFalse(_is_allowed_origin(
+                {"Host": "127.0.0.1:8791", "X-Forwarded-Host": "nas.example.ts.net:8443"},
+                "null",
+            ))
+
+            # Explicit WORKBENCH_ALLOWED_ORIGINS allowlist works without WORKBENCH_TRUST_PROXY
+            os.environ.pop("WORKBENCH_TRUST_PROXY", None)
             os.environ["WORKBENCH_ALLOWED_ORIGINS"] = "https://portal.example.org:8443, home.local"
             self.assertTrue(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "https://portal.example.org:8443"))
             self.assertTrue(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "http://home.local:8001"))
             self.assertFalse(_is_allowed_origin({"Host": "127.0.0.1:8791"}, "https://attacker.org"))
         finally:
-            if old is None:
+            if old_trust is None:
+                os.environ.pop("WORKBENCH_TRUST_PROXY", None)
+            else:
+                os.environ["WORKBENCH_TRUST_PROXY"] = old_trust
+            if old_allowed is None:
                 os.environ.pop("WORKBENCH_ALLOWED_ORIGINS", None)
             else:
-                os.environ["WORKBENCH_ALLOWED_ORIGINS"] = old
+                os.environ["WORKBENCH_ALLOWED_ORIGINS"] = old_allowed
 
     def test_context_near_limit_and_queue_timeout_trigger_patrol_wrap_up(self):
         # 1. Queue timeout (no real activity after queue_timeout_s) triggers Tier-1 stalled -> wrap_up

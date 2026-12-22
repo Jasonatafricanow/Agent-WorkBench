@@ -171,16 +171,16 @@ class TelegramCardsUxTest(Base):
         self.assertEqual(out2["status"], "ACCEPTED")
         self.assertTrue(out2["closed"])
 
-        bind_identity(self.db, provider="telegram", bot_id="xiyue", external_user_id="9001", principal_id="owner")
+        bind_identity(self.db, provider="telegram", bot_id="companion", external_user_id="9001", principal_id="owner")
         record_outbound_card(
             self.db, workspace_id="ws", platform="telegram", bot_id="default",
             chat_id="9001", message_id="777", kind="ask_human",
             task_id=tid, human_request_id="hum-999",
         )
         intake = record_inbound(
-            self.db, workspace_id="ws", platform="telegram", bot_id="xiyue",
+            self.db, workspace_id="ws", platform="telegram", bot_id="companion",
             update_id="u-1", chat_id="9001", message_id="778", external_user_id="9001",
-            raw_source_ref="tg://xiyue/9001/778", handled_inline=True, reply_to_message_id="777",
+            raw_source_ref="tg://companion/9001/778", handled_inline=True, reply_to_message_id="777",
         )
         self.assertEqual(intake["reply_context"]["human_request_id"], "hum-999")
         self.assertEqual(intake["reply_context"]["task_id"], tid)
@@ -221,7 +221,7 @@ class TelegramCardsUxTest(Base):
                 "failed": True,
                 "exit_code": 124,
                 "stop_reason": "coordinator_wrap_up:主人在 Telegram 交互卡片点击操作",
-                "error_summary": "已定位 [mind-runtime.mjs](file:///C:/projects/xiyue-service-work/mind-runtime.mjs#L602) 并保存断点",
+                "error_summary": "已定位 [mind-runtime.mjs](file:///data/app/demo-service/mind-runtime.mjs#L602) 并保存断点",
                 "text": "wrap up done",
                 "evidence_type": "system",
             },
@@ -247,7 +247,7 @@ class TelegramCardsUxTest(Base):
             "WorkBench Telegram 推送卡片重构",
             "WorkBench Telegram 推送卡片重构（含 NAS 上线）",
             1,
-            "Auto-Reviewer (agy) · ThinkPad",
+            "Auto-Reviewer (agy) · Laptop",
             {
                 "verdict": "conditional",
                 "summary": "已完成部分复核，单测尚未实跑。",
@@ -260,12 +260,12 @@ class TelegramCardsUxTest(Base):
             },
             deliverable_id="dlv-abc",
             deliverable_summary="重构推送按钮、清除 emoji、落地方案 A 零信任确认并完成 NAS 上线。",
-            artifact_ref="git:Agent-WorkBench@6fe7676 + git:xiyue-service-work@f472dc0",
-            submitter_name="Antigravity (agy) · ThinkPad",
+            artifact_ref="git:Agent-WorkBench@6fe7676 + git:demo-service@f472dc0",
+            submitter_name="Antigravity (agy) · Laptop",
         )
         self.assertIn("[待拍板 · 有条件通过] WorkBench Telegram 推送卡片重构 (v1)", txt)
         self.assertIn("做了什么：\n重构推送按钮、清除 emoji、落地方案 A 零信任确认并完成 NAS 上线。", txt)
-        self.assertIn("交付了什么：\ngit:Agent-WorkBench@6fe7676 + git:xiyue-service-work@f472dc0", txt)
+        self.assertIn("交付了什么：\ngit:Agent-WorkBench@6fe7676 + git:demo-service@f472dc0", txt)
         self.assertIn("需要你检查：\n1. [需核对] 本地单测尚未完成独立复跑", txt)
         self.assertIn("2. 待核：本地单测复跑", txt)
         self.assertNotIn("执行：", txt)

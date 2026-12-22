@@ -36,7 +36,7 @@ class SendOwnerFileTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executemany(
                 "INSERT INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
-                [("owner", "Boss", "human", NOW), ("exec-jscsr", "JSCSR agy", "agent", NOW)],
+                [("owner", "Boss", "human", NOW), ("exec-ws1", "Workstation agy", "agent", NOW)],
             )
             conn.execute(
                 "INSERT INTO workspaces(id,title,owner_id,timezone,created_at) VALUES('work','Work','owner','Asia/Shanghai',?)",
@@ -44,14 +44,14 @@ class SendOwnerFileTests(unittest.TestCase):
             )
             conn.executemany(
                 "INSERT INTO memberships(workspace_id,principal_id,role) VALUES('work',?,?)",
-                [("owner", "owner"), ("exec-jscsr", "editor")],
+                [("owner", "owner"), ("exec-ws1", "editor")],
             )
             conn.execute(
                 "INSERT INTO external_identities(provider,bot_id,external_user_id,principal_id) "
-                "VALUES('telegram','xiyue','123456','owner')"
+                "VALUES('telegram','companion','123456','owner')"
             )
-        self.exec_token = "jscsr_tok_" + "x" * 32
-        executors.register(self.db, "work", "exec-jscsr", "JSCSR agy", self.exec_token)
+        self.exec_token = "ws1_tok_" + "x" * 32
+        executors.register(self.db, "work", "exec-ws1", "Workstation agy", self.exec_token)
         self.app = WorkbenchApp(self.db, host_token="host-secret-token-123456")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         self.port = self.server.server_address[1]
@@ -73,8 +73,8 @@ class SendOwnerFileTests(unittest.TestCase):
                 "Authorization": f"Bearer {self.exec_token}",
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(len(payload_bytes)),
-                "X-File-Name": quote("../../GuSheng-v1.7.5.apk"),
-                "X-Caption": quote("股圣 v1.7.5 测试包"),
+                "X-File-Name": quote("../../DemoApp-v1.7.5.apk"),
+                "X-Caption": quote("示例应用 v1.7.5 测试包"),
                 "X-File-Kind": "document",
                 "X-Idempotency-Key": "apk-175",
             },
@@ -85,8 +85,8 @@ class SendOwnerFileTests(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertTrue(body["ok"])
         res = body["result"]
-        self.assertEqual(res["executor_id"], "exec-jscsr")
-        self.assertEqual(res["filename"], "GuSheng-v1.7.5.apk")
+        self.assertEqual(res["executor_id"], "exec-ws1")
+        self.assertEqual(res["filename"], "DemoApp-v1.7.5.apk")
         self.assertEqual(res["size_bytes"], len(payload_bytes))
 
         claimed = self.app.delivery.claim(workspace_id="work", limit=5)
@@ -94,7 +94,7 @@ class SendOwnerFileTests(unittest.TestCase):
         item = claimed[0]
         payload = item["payload"]
         self.assertEqual(payload["kind"], "owner_file")
-        self.assertEqual(format_telegram_text(payload, payload["text"]), "股圣 v1.7.5 测试包")
+        self.assertEqual(format_telegram_text(payload, payload["text"]), "示例应用 v1.7.5 测试包")
         self.assertIsNone(build_telegram_reply_markup(payload))
 
         outbox_dir = self.db.parent / "outbox_files"
@@ -203,7 +203,7 @@ class SendOwnerFileTests(unittest.TestCase):
                 wb_url=f"http://127.0.0.1:{self.port}",
                 wb_token="host-secret-token-123456",
                 workspace="work",
-                bot_tokens={"xiyue": "bot-tok"},
+                bot_tokens={"companion": "bot-tok"},
             )
 
         self.assertEqual(res["sent"], 1)
@@ -227,7 +227,7 @@ class SendOwnerFileTests(unittest.TestCase):
             wb_url=f"http://127.0.0.1:{self.port}",
             wb_token="host-secret-token-123456",
             workspace="work",
-            bot_tokens={"xiyue": "bot-tok"},
+            bot_tokens={"companion": "bot-tok"},
             outbox_files_dir=outbox_dir,
             outbox_max_age_seconds=60,
         )
@@ -252,7 +252,7 @@ class SendOwnerFileTests(unittest.TestCase):
                 wb_url=f"http://127.0.0.1:{self.port}",
                 wb_token="host-secret-token-123456",
                 workspace="work",
-                bot_tokens={"xiyue": "bot-tok"},
+                bot_tokens={"companion": "bot-tok"},
                 outbox_files_dir=outbox_dir,
             )
         self.assertEqual(res_err["sent"], 1)

@@ -43,7 +43,7 @@ class _MockExternalServices(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/v1/snapshot"):
             resp = json.dumps({
-                "subject_id": "xiyue-user",
+                "subject_id": "demo-user",
                 "items": list(self.statebar_items),
             }).encode("utf-8")
             self.send_response(200)
@@ -137,7 +137,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
         bind_identity(
             self.db,
             provider="telegram",
-            bot_id="xiyue",
+            bot_id="companion",
             external_user_id="tg-owner-1",
             principal_id="owner",
         )
@@ -186,7 +186,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             dashboard_principal="owner",
             owner_token=self.owner_token,
             companion_token=self.companion_token,
-            companion_bot_id="xiyue",
+            companion_bot_id="companion",
             clock=lambda: NOW,
             mrmem_url=self._ext_url,
             mrmem_token="mrmem-p4",
@@ -276,12 +276,12 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             {
                 "workspace_id": "ws",
                 "platform": "telegram",
-                "bot_id": "xiyue",
+                "bot_id": "companion",
                 "update_id": "upd-1",
                 "chat_id": "tg-owner-1",
                 "message_id": "msg-1",
                 "external_user_id": "tg-owner-1",
-                "raw_source_ref": "tg://xiyue/tg-owner-1/msg-1",
+                "raw_source_ref": "tg://companion/tg-owner-1/msg-1",
             },
             token=self.companion_token,
         )
@@ -336,7 +336,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
                 wb_url=self._wb_url,
                 wb_token=self.host_token,
                 workspace="ws",
-                bot_tokens={"xiyue": "tok-x", "default": "tok-d"},
+                bot_tokens={"companion": "tok-x", "default": "tok-d"},
                 statebar_bridge=sb_bridge,
             )
         self.assertEqual(res1["deferred"], 1)
@@ -365,7 +365,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             "/v1/pipeline/explain",
             {
                 "workspace_id": "ws",
-                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "tg-owner-1"},
+                "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "tg-owner-1"},
                 "subject_kind": "notice",
                 "urgency": "normal",
                 "scope": "full",
@@ -379,7 +379,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             "/v1/pipeline/explain",
             {
                 "workspace_id": "ws",
-                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "tg-owner-1"},
+                "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "tg-owner-1"},
                 "subject_kind": "notice",
                 "urgency": "p0",
                 "scope": "full",
@@ -400,7 +400,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
                 wb_url=self._wb_url,
                 wb_token=self.host_token,
                 workspace="ws",
-                bot_tokens={"xiyue": "tok-x", "default": "tok-d"},
+                bot_tokens={"companion": "tok-x", "default": "tok-d"},
                 statebar_bridge=sb_bridge,
             )
         self.assertEqual(res2["deferred"], 0)
@@ -414,8 +414,8 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             "/v1/delivery/item",
             {
                 "workspace_id": "ws",
-                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "tg-owner-1"},
-                "bot_id": "xiyue",
+                "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "tg-owner-1"},
+                "bot_id": "companion",
                 "delivery_id": oid,
             },
             token=self.companion_token,
@@ -470,7 +470,7 @@ class Phase4StatebarAndFullTriageTest(unittest.TestCase):
             "/v1/triage/full_packet",
             {
                 "workspace_id": "ws",
-                "identity": {"provider": "telegram", "bot_id": "xiyue", "external_user_id": "tg-owner-1"},
+                "identity": {"provider": "telegram", "bot_id": "companion", "external_user_id": "tg-owner-1"},
             },
             token=self.companion_token,
         )

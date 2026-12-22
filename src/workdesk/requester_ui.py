@@ -1,4 +1,4 @@
-"""Isolated collaboration portal for external/colleague requesters (e.g. Gao via fnOS account).
+"""Isolated collaboration portal for external/colleague requesters (e.g. external partner account).
 
 Every query goes through SqliteTaskService / views with `role="requester"`, enforcing SQL-level
 isolation: a requester only ever sees tasks where `requester_id == actor.principal_id`, never internal

@@ -27,8 +27,8 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
                 "INSERT INTO principals(id,display_name,kind,created_at) VALUES(?,?,?,?)",
                 [
                     ("owner", "Boss", "human", NOW),
-                    ("agy", "Antigravity (agy) · ThinkPad", "agent", NOW),
-                    ("exec-jscsr", "Antigravity (agy) · JSCSR", "agent", NOW),
+                    ("agy", "Antigravity (agy) · Laptop", "agent", NOW),
+                    ("exec-ws1", "Antigravity (agy) · Workstation", "agent", NOW),
                 ],
             )
             conn.execute(
@@ -37,12 +37,12 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
             )
             conn.executemany(
                 "INSERT INTO memberships(workspace_id,principal_id,role) VALUES('work',?,?)",
-                [("owner", "owner"), ("agy", "editor"), ("exec-jscsr", "editor")],
+                [("owner", "owner"), ("agy", "editor"), ("exec-ws1", "editor")],
             )
         self.tp_token = "tp_tok_" + "a" * 32
-        self.js_token = "js_tok_" + "b" * 32
-        executors.register(self.db, "work", "agy", "Antigravity (agy) · ThinkPad", self.tp_token)
-        executors.register(self.db, "work", "exec-jscsr", "Antigravity (agy) · JSCSR", self.js_token)
+        self.js_token = "ws_tok_" + "b" * 32
+        executors.register(self.db, "work", "agy", "Antigravity (agy) · Laptop", self.tp_token)
+        executors.register(self.db, "work", "exec-ws1", "Antigravity (agy) · Workstation", self.js_token)
         self.app = WorkbenchApp(
             self.db,
             host_token="host-secret-token-123456",
@@ -71,11 +71,11 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
 
     def test_deskflow_heartbeat_and_disconnect_alert(self):
         st1, _ = self._post_json("/v1/executor/heartbeat", self.tp_token, {
-            "status": "idle", "wake_enabled": True, "hostname": "ThinkPad", "repos": [],
+            "status": "idle", "wake_enabled": True, "hostname": "Laptop", "repos": [],
             "capabilities": {"deskflow": {"core_up": True, "daemon_up": True, "bridge_up": False, "peer_connected": True, "role": "client", "peer_ip": "192.0.2.100", "version": "v1.27.0.4"}},
         })
         st2, _ = self._post_json("/v1/executor/heartbeat", self.js_token, {
-            "status": "idle", "wake_enabled": True, "hostname": "JSCSR", "repos": [],
+            "status": "idle", "wake_enabled": True, "hostname": "Workstation", "repos": [],
             "capabilities": {"deskflow": {"core_up": True, "daemon_up": True, "bridge_up": True, "peer_connected": True, "role": "server", "peer_ip": "192.0.2.42", "version": "v1.27.0.4"}},
         })
         self.assertEqual((st1, st2), (200, 200))
@@ -88,11 +88,11 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
 
         # Now simulate disconnect when both machines are online -> blocker alert fires
         self._post_json("/v1/executor/heartbeat", self.tp_token, {
-            "status": "idle", "wake_enabled": True, "hostname": "ThinkPad", "repos": [],
+            "status": "idle", "wake_enabled": True, "hostname": "Laptop", "repos": [],
             "capabilities": {"deskflow": {"core_up": False, "daemon_up": True, "bridge_up": False, "peer_connected": False, "role": "client", "peer_ip": "", "version": "v1.27.0.4"}},
         })
         self._post_json("/v1/executor/heartbeat", self.js_token, {
-            "status": "idle", "wake_enabled": True, "hostname": "JSCSR", "repos": [],
+            "status": "idle", "wake_enabled": True, "hostname": "Workstation", "repos": [],
             "capabilities": {"deskflow": {"core_up": True, "daemon_up": True, "bridge_up": False, "peer_connected": False, "role": "server", "peer_ip": "", "version": "v1.27.0.4"}},
         })
         arch2 = self.app.mobile_architecture()
@@ -115,7 +115,7 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
                 "Content-Length": str(len(blob)),
                 "X-To-Executor": "agy",
                 "X-File-Name": quote("deskflow-opt5.msi"),
-                "X-Note": quote("JSCSR 编好的新版安装包"),
+                "X-Note": quote("Workstation 编好的新版安装包"),
             },
         )
         resp = conn.getresponse()
@@ -125,7 +125,7 @@ class DeskflowAndAgentFileTests(unittest.TestCase):
         fid = up["result"]["file_id"]
         self.assertEqual(up["result"]["sha256"], expected_sha)
 
-        # Receiver (ThinkPad agy) lists inbox
+        # Receiver (Laptop agy) lists inbox
         st, listed = self._post_json("/v1/executor/list_agent_files", self.tp_token, {"direction": "inbox"})
         self.assertEqual(st, 200)
         self.assertEqual(len(listed["result"]["files"]), 1)

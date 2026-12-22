@@ -44,7 +44,7 @@ class BossHomepageUxTest(unittest.TestCase):
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,goal,done_summary,state,priority,version,created_at,updated_at)
                    VALUES('t-cond','ws','owner','上线 MCP 徽章与上架','让公开 MCP 仓库能被官方目录和评级平台搜到',
-                          '做了什么：已把四个公开仓库上架到官方目录并补齐开源协议与安全补丁（dlv-e2a1ffc0c42e49d1846c0509b040508c，git:0116636..b6f9df9，/srv/example/xiyue-home/pi/service/nano-banana-image.mjs）',
+                          '做了什么：已把四个公开仓库上架到官方目录并补齐开源协议与安全补丁（dlv-e2a1ffc0c42e49d1846c0509b040508c，git:0116636..b6f9df9，/data/app/bot-home/pi/service/nano-banana-image.mjs）',
                           'DOING',1,1,?,?)""",
                 (NOW, NOW),
             )
@@ -55,7 +55,7 @@ class BossHomepageUxTest(unittest.TestCase):
             )
             c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
-                   VALUES('dlv-cond','ws','t-cond','4 个 MCP 仓库上架 (v1)','NAS nas.local:/srv/example/xiyue-home/pi/service/nano-banana-image.mjs | https://registry.example/mcp','SUBMITTED',1,'code','conditional',?,?)""",
+                   VALUES('dlv-cond','ws','t-cond','4 个 MCP 仓库上架 (v1)','NAS nas.local:/data/app/bot-home/pi/service/nano-banana-image.mjs | https://registry.example/mcp','SUBMITTED',1,'code','conditional',?,?)""",
                 (NOW, NOW),
             )
             c.execute(
@@ -84,7 +84,7 @@ class BossHomepageUxTest(unittest.TestCase):
         self.assertIn("看详情", rev_html)
         self.assertIn("简报状态", rev_html)
         self.assertIn("打开线上链接", rev_html)
-        self.assertNotIn("/srv/example/", rev_html)
+        self.assertNotIn("/data/app/", rev_html)
         self.assertNotIn("0116636", rev_html)
         self.assertNotIn("dlv-e2a1ffc", rev_html)
         self.assertNotIn("最终交付任务", rev_html)
@@ -97,7 +97,7 @@ class BossHomepageUxTest(unittest.TestCase):
             # Active business task with real unknown wake + delivery
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
-                   VALUES('t-live','ws','owner','修复溪月超时回路','DOING',1,1,?,?)""",
+                   VALUES('t-live','ws','owner','修复助手超时回路','DOING',1,1,?,?)""",
                 (NOW, NOW),
             )
             # Already DONE task (should be auto-filtered out)
@@ -109,7 +109,7 @@ class BossHomepageUxTest(unittest.TestCase):
             # Standing device progress card (should be auto-filtered out)
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
-                   VALUES('t-stand','ws','owner','Antigravity (agy) · ThinkPad 开发进度','READY',2,1,?,?)""",
+                   VALUES('t-stand','ws','owner','Antigravity (agy) · Laptop 开发进度','READY',2,1,?,?)""",
                 (NOW, NOW),
             )
             # Active task whose older unknown wake was superseded by a newer completed wake
@@ -133,7 +133,7 @@ class BossHomepageUxTest(unittest.TestCase):
             c.execute(
                 """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,status,dedupe_key,created_at,updated_at)
                    VALUES('d-live','ws','t-live','owner','telegram',?,'unknown','dk-live',?,?)""",
-                (json.dumps({"text": "[WorkBench]\n合规有条件通过：溪月超时整改"}, ensure_ascii=False), NOW, "2026-12-15T11:55:00Z"),
+                (json.dumps({"text": "[WorkBench]\n合规有条件通过：助手超时整改"}, ensure_ascii=False), NOW, "2026-12-15T11:55:00Z"),
             )
             c.execute(
                 """INSERT INTO delivery_outbox(id,workspace_id,task_id,recipient_principal_id,channel,payload_json,status,dedupe_key,created_at,updated_at)
@@ -149,14 +149,14 @@ class BossHomepageUxTest(unittest.TestCase):
         sec_start = html.index("id='sec-unknown'")
         sec_end = html.index("</section>", sec_start)
         unk_html = html[sec_start:sec_end]
-        self.assertIn("修复溪月超时回路", unk_html)
+        self.assertIn("修复助手超时回路", unk_html)
         self.assertIn("独立审核", unk_html)
         self.assertIn("尝试 2 次后超时/中断", unk_html)
-        self.assertIn("合规有条件通过：溪月超时整改", unk_html)
+        self.assertIn("合规有条件通过：助手超时整改", unk_html)
         self.assertIn("一键清理全部（2 条）", unk_html)
         self.assertIn("忽略（无需补发）", unk_html)
         self.assertNotIn("旧已完成任务", unk_html)
-        self.assertNotIn("ThinkPad 开发进度", unk_html)
+        self.assertNotIn("Laptop 开发进度", unk_html)
         self.assertNotIn("已续跑成功任务", unk_html)
 
     def test_dismiss_unknown_bulk_clears_all_unknown_rows(self):
@@ -198,12 +198,12 @@ class BossHomepageUxTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,goal,done_summary,state,priority,version,created_at,updated_at)
-                   VALUES('t-nb','ws','owner','为溪月解锁轻量生图工具','在保留 xiyue-pi 瘦身后精简前缀的前提下接入生图',?,'DOING',1,1,?,?)""",
+                   VALUES('t-nb','ws','owner','为助手解锁轻量生图工具','在保留 bot-pi 瘦身后精简前缀的前提下接入生图',?,'DOING',1,1,?,?)""",
                 (handin_block, NOW, NOW),
             )
             c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
-                   VALUES('dlv-nb','ws','t-nb','生图工具部署','/srv/example/xiyue-home/pi/service/nano-banana-image.mjs','SUBMITTED',1,'code','none',?,?)""",
+                   VALUES('dlv-nb','ws','t-nb','生图工具部署','/data/app/bot-home/pi/service/nano-banana-image.mjs','SUBMITTED',1,'code','none',?,?)""",
                 (NOW, NOW),
             )
         # Before brief is curated, raw done_summary/goal must NOT be scraped/chopped into homepage
@@ -229,10 +229,10 @@ class BossHomepageUxTest(unittest.TestCase):
             "action": "update_deliverable_brief",
             "nonce": "b1",
             "deliverable_id": "dlv-nb",
-            "boss_why": "替代停用的旧生图，让溪月能直接画自拍和场景图。",
-            "boss_what": "给溪月接入 Nano Banana 3 生图工具并上线 NAS。",
+            "boss_why": "替代停用的旧生图，让助手能直接画自拍和场景图。",
+            "boss_what": "给助手接入 Nano Banana 3 生图工具并上线 NAS。",
             "boss_blocker": "",
-            "boss_verify": "已上线并实测出图正常；给溪月发一句“画一张海边自拍试试”即可验收。",
+            "boss_verify": "已上线并实测出图正常；给助手发一句“画一张海边自拍试试”即可验收。",
         })
         self.assertIn("已保存", msg)
         html2 = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
@@ -241,17 +241,17 @@ class BossHomepageUxTest(unittest.TestCase):
         self.assertIn("做了什么", sec2)
         self.assertNotIn("卡在什么点", sec2)
         self.assertIn("完成与验收", sec2)
-        self.assertIn("替代停用的旧生图，让溪月能直接画自拍和场景图。", sec2)
+        self.assertIn("替代停用的旧生图，让助手能直接画自拍和场景图。", sec2)
 
         # Now add a real blocker -> 卡在什么点 appears cleanly
         app.owner_form({
             "action": "update_deliverable_brief",
             "nonce": "b2",
             "deliverable_id": "dlv-nb",
-            "boss_why": "替代停用的旧生图，让溪月能直接画自拍和场景图。",
-            "boss_what": "给溪月接入 Nano Banana 3 生图工具并上线 NAS。",
+            "boss_why": "替代停用的旧生图，让助手能直接画自拍和场景图。",
+            "boss_what": "给助手接入 Nano Banana 3 生图工具并上线 NAS。",
             "boss_blocker": "需确认旧底图目录是否清理。",
-            "boss_verify": "给溪月发一句“画一张海边自拍试试”即可验收。",
+            "boss_verify": "给助手发一句“画一张海边自拍试试”即可验收。",
         })
         html3 = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
         sec3 = html3[html3.index("id='sec-review-pending'"):html3.index("</section>", html3.index("id='sec-review-pending'"))]
@@ -262,19 +262,19 @@ class BossHomepageUxTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
                 """INSERT INTO tasks(id,workspace_id,requester_id,title,state,priority,version,created_at,updated_at)
-                   VALUES('t-exp','ws','owner','溪月生图能力','DOING',1,1,?,?)""",
+                   VALUES('t-exp','ws','owner','助手生图能力','DOING',1,1,?,?)""",
                 (NOW, NOW),
             )
             c.execute(
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,boss_summary,verify_hint,created_at,updated_at)
-                   VALUES('dlv-exp','ws','t-exp','生图工具','nas:xiyue','SUBMITTED',1,'code','none',
-                          '给溪月接上了生图功能，支持文生图和按底图画自拍。',
-                          '给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。',?,?)""",
+                   VALUES('dlv-exp','ws','t-exp','生图工具','nas:companion','SUBMITTED',1,'code','none',
+                          '给助手接上了生图功能，支持文生图和按底图画自拍。',
+                          '给助手发一句“画一张海边自拍试试”，出图正常即可点签收。',?,?)""",
                 (NOW, NOW),
             )
         html = render_dashboard(self.svc, self.actor, str(self.db), NOW, owner_csrf="csrf-1")
-        self.assertIn("给溪月接上了生图功能，支持文生图和按底图画自拍。", html)
-        self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", html)
+        self.assertIn("给助手接上了生图功能，支持文生图和按底图画自拍。", html)
+        self.assertIn("给助手发一句“画一张海边自拍试试”，出图正常即可点签收。", html)
 
     def test_autoreviewer_boss_brief_takes_priority_on_homepage_and_telegram(self):
         from workdesk import DelegationProfileAdmin
@@ -296,7 +296,7 @@ class BossHomepageUxTest(unittest.TestCase):
                 {
                     "op": "create_task",
                     "ref": "t1",
-                    "title": "为溪月解锁轻量生图工具",
+                    "title": "为助手解锁轻量生图工具",
                     "goal": "旧的复杂背景目标文本",
                     "state": "READY",
                     "priority": 1,
@@ -333,7 +333,7 @@ class BossHomepageUxTest(unittest.TestCase):
                     "op": "executor_submit_deliverable",
                     "assignment_id": aid,
                     "title": "生图工具部署",
-                    "artifact_ref": "nas:xiyue",
+                    "artifact_ref": "nas:companion",
                     "summary": "很长很长的旧技术交付描述",
                     "boss_summary": "旧的执行方摘要",
                     "verify_hint": "旧的验收提示",
@@ -358,10 +358,10 @@ class BossHomepageUxTest(unittest.TestCase):
                     "summary": "技术复核全部通过，容器健康且双模式生图实测成功。",
                     "checks": [{"item": "服务健康检查", "result": "pass", "evidence": "200 OK"}],
                     "issues": [],
-                    "boss_why": "让溪月能在聊天里直接按你的要求画自拍和场景图。",
-                    "boss_what": "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。",
+                    "boss_why": "让助手能在聊天里直接按你的要求画自拍和场景图。",
+                    "boss_what": "给助手接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。",
                     "boss_blocker": "",
-                    "boss_verify": "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。",
+                    "boss_verify": "给助手发一句“画一张海边自拍试试”，出图正常即可点签收。",
                     "evidence_type": "reported_third_party",
                 },
             ],
@@ -371,10 +371,10 @@ class BossHomepageUxTest(unittest.TestCase):
             c.row_factory = sqlite3.Row
             row = c.execute("SELECT * FROM deliverable_reviews WHERE deliverable_id=?", (sub["deliverable_id"],)).fetchone()
             self.assertIsNotNone(row)
-            self.assertEqual(row["boss_why"], "让溪月能在聊天里直接按你的要求画自拍和场景图。")
-            self.assertEqual(row["boss_what"], "给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。")
+            self.assertEqual(row["boss_why"], "让助手能在聊天里直接按你的要求画自拍和场景图。")
+            self.assertEqual(row["boss_what"], "给助手接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。")
             self.assertEqual(row["boss_blocker"], "")
-            self.assertEqual(row["boss_verify"], "给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。")
+            self.assertEqual(row["boss_verify"], "给助手发一句“画一张海边自拍试试”，出图正常即可点签收。")
             review_obj = dict(row)
             review_obj["checks"] = json.loads(review_obj["checks_json"])
             review_obj["issues"] = json.loads(review_obj["issues_json"])
@@ -393,27 +393,27 @@ class BossHomepageUxTest(unittest.TestCase):
         self.assertIn("做了什么", rev_html)
         self.assertNotIn("卡在什么点", rev_html)
         self.assertIn("完成与验收", rev_html)
-        self.assertIn("让溪月能在聊天里直接按你的要求画自拍和场景图。", rev_html)
-        self.assertIn("给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", rev_html)
-        self.assertIn("给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", rev_html)
+        self.assertIn("让助手能在聊天里直接按你的要求画自拍和场景图。", rev_html)
+        self.assertIn("给助手接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", rev_html)
+        self.assertIn("给助手发一句“画一张海边自拍试试”，出图正常即可点签收。", rev_html)
         self.assertNotIn("旧的执行方摘要", rev_html)
 
         for notice in (
             outbox_text,
             format_review_notice(
-                "为溪月解锁轻量生图工具",
+                "为助手解锁轻量生图工具",
                 "生图工具部署",
                 1,
                 "Auto-Reviewer",
                 review_obj,
                 deliverable_summary="很长很长的旧技术交付描述",
-                artifact_ref="nas:xiyue",
+                artifact_ref="nas:companion",
             ),
         ):
-            self.assertIn("为什么做：\n让溪月能在聊天里直接按你的要求画自拍和场景图。", notice)
-            self.assertIn("做了什么：\n给溪月接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", notice)
+            self.assertIn("为什么做：\n让助手能在聊天里直接按你的要求画自拍和场景图。", notice)
+            self.assertIn("做了什么：\n给助手接好了生图工具，支持文生图和按人像底图出图，已上线实测通过。", notice)
             self.assertNotIn("卡在什么点：", notice)
-            self.assertIn("需要你检查：\n给溪月发一句“画一张海边自拍试试”，出图正常即可点签收。", notice)
+            self.assertIn("需要你检查：\n给助手发一句“画一张海边自拍试试”，出图正常即可点签收。", notice)
             self.assertNotIn("很长很长的旧技术交付描述", notice)
 
     def test_zero_wake_supersede_and_merge_retire_deliverables_into_done_task(self):
@@ -433,8 +433,8 @@ class BossHomepageUxTest(unittest.TestCase):
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
                    VALUES(?,?,?,?,?,'SUBMITTED',1,'deploy','conditional',?,?)""",
                 [
-                    ("dlv-old-1", "ws", "t-old-1", "8000ms 放宽", "nas:xiyue", NOW, NOW),
-                    ("dlv-old-2", "ws", "t-old-2", "v1.6.7 修复", "http://198.51.100.5/", NOW, NOW),
+                    ("dlv-old-1", "ws", "t-old-1", "8000ms 放宽", "nas:companion", NOW, NOW),
+                    ("dlv-old-2", "ws", "t-old-2", "v1.6.7 修复", "http://192.0.2.5/", NOW, NOW),
                 ],
             )
 
@@ -508,8 +508,8 @@ class BossHomepageUxTest(unittest.TestCase):
         from workdesk.policy import set_workspace_policy
 
         set_workspace_policy(self.db, "ws", governance_mode="solo")
-        register(self.db, "ws", "dev_tp", "ThinkPad", "a" * 40)
-        register(self.db, "ws", "dev_pc", "JSCSR", "b" * 40)
+        register(self.db, "ws", "dev_tp", "Laptop", "a" * 40)
+        register(self.db, "ws", "dev_pc", "Workstation", "b" * 40)
         DelegationProfileAdmin(self.db, clock=lambda: NOW).publish(
             owner=self.actor, work_class=REPORT_WORK_CLASS, max_autonomy_level="agent_supervised", allowed_actions=[]
         )
@@ -520,7 +520,7 @@ class BossHomepageUxTest(unittest.TestCase):
             idempotency_key="del-sync-1",
             operations=[{
                 "op": "executor_delegate",
-                "title": "JSCSR 同步最新交单脚本",
+                "title": "Workstation 同步最新交单脚本",
                 "to_executor_id": "dev_pc",
                 "next_action": "拉取 main 并同步脚本",
                 "evidence_type": "reported_third_party",
@@ -565,8 +565,8 @@ class BossHomepageUxTest(unittest.TestCase):
                 """INSERT INTO deliverables(id,workspace_id,task_id,title,artifact_ref,status,revision,kind,review_status,created_at,updated_at)
                    VALUES(?,?,?,?,?,'SUBMITTED',1,'deploy','conditional',?,?)""",
                 [
-                    ("dlv-a", "ws", "t-a", "v1.6.7 热修", "http://198.51.100.5/", NOW, NOW),
-                    ("dlv-b", "ws", "t-b", "v1.6.9 完整版", "http://198.51.100.5/", NOW, NOW),
+                    ("dlv-a", "ws", "t-a", "v1.6.7 热修", "http://192.0.2.5/", NOW, NOW),
+                    ("dlv-b", "ws", "t-b", "v1.6.9 完整版", "http://192.0.2.5/", NOW, NOW),
                     ("dlv-c", "ws", "t-c", "同步脚本", "git:repo@1", NOW, NOW),
                     ("dlv-d", "ws", "t-d", "批量单", "git:repo@2", NOW, NOW),
                 ],
@@ -660,17 +660,17 @@ class BossHomepageUxTest(unittest.TestCase):
         from workdesk import DelegationProfileAdmin
         from workdesk.executors import REPORT_WORK_CLASS, inbox, record_heartbeat, register
 
-        register(self.db, "ws", "claude", "Claude Code · ThinkPad", "c" * 40)
-        register(self.db, "ws", "agy", "Antigravity (agy) · ThinkPad", "a" * 40)
+        register(self.db, "ws", "claude", "Claude Code · Laptop", "c" * 40)
+        register(self.db, "ws", "agy", "Antigravity (agy) · Laptop", "a" * 40)
         DelegationProfileAdmin(self.db, clock=lambda: NOW).publish(
             owner=self.actor, work_class=REPORT_WORK_CLASS, max_autonomy_level="agent_supervised", allowed_actions=[]
         )
         claude_actor = ActorContext("ws", "claude", "editor", "executor")
         agy_actor = ActorContext("ws", "agy", "editor", "executor")
-        record_heartbeat(self.db, claude_actor, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
-        record_heartbeat(self.db, agy_actor, {"host_name": "ThinkPad", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, claude_actor, {"host_name": "Laptop", "runner_status": "idle"}, now=NOW)
+        record_heartbeat(self.db, agy_actor, {"host_name": "Laptop", "runner_status": "idle"}, now=NOW)
 
-        # Case 1: Normal unpinned task -> Claude billing past due -> auto-fallback to ThinkPad agy!
+        # Case 1: Normal unpinned task -> Claude billing past due -> auto-fallback to Laptop agy!
         t1 = self.svc.apply(
             actor=self.actor, idempotency_key="fb-create-1",
             operations=[
@@ -692,7 +692,7 @@ class BossHomepageUxTest(unittest.TestCase):
              "text": "Claude Code can't use your Claude subscription", "evidence_type": "reported_third_party"}
         ])[0]
         self.assertEqual(fail_res["fallback_switched_to"], "agy")
-        # ThinkPad agy immediately has the handoff job in its inbox!
+        # Laptop agy immediately has the handoff job in its inbox!
         agy_jobs = [j for j in inbox(self.db, agy_actor, now=NOW)["assignments"] if j["task_id"] == t1]
         self.assertEqual(len(agy_jobs), 1)
         with closing(sqlite3.connect(self.db)) as c:

@@ -32,7 +32,7 @@ from urllib.parse import unquote, urlparse
 from .approvals import ApprovalService
 from .contracts import ActorContext
 from .dispatcher import Dispatcher
-from .errors import Forbidden, InvalidOperation, NotFound, WorkbenchError
+from .errors import ConflictError, Forbidden, InvalidOperation, NotFound, WorkbenchError
 from .identity import SqlIdentityProvider, finish_inbound, record_edit, record_inbound, record_outbound_card, record_retract
 from .insights import schedule_load, stagnation
 from . import views
@@ -56,15 +56,20 @@ def _origin_hostname(raw: str) -> str | None:
     return host.lower() if host else None
 
 
-def _is_allowed_origin(headers, origin: str | None) -> bool:
-    """Same-host Origin check that tolerates multi-hop X-Forwarded-Host, RFC 7239 Forwarded, and WORKBENCH_ALLOWED_ORIGINS."""
-    if not origin or origin == "null":
-        return True
-    origin_host = _origin_hostname(origin)
+def _is_allowed_origin(headers, origin: str | None, *, require_origin: bool = False) -> bool:
+    """Same-host Origin check; rejects Origin: null and trusts forwarded headers only when WORKBENCH_TRUST_PROXY=1."""
+    if origin is None or not str(origin).strip():
+        return not require_origin
+    clean_origin = str(origin).strip()
+    if clean_origin.lower() == "null":
+        return False
+    origin_host = _origin_hostname(clean_origin)
     if not origin_host:
         return False
     allowed: set[str] = set()
-    for hdr_name in ("Host", "X-Forwarded-Host"):
+    trust_proxy = os.environ.get("WORKBENCH_TRUST_PROXY") == "1"
+    host_headers = ("Host", "X-Forwarded-Host") if trust_proxy else ("Host",)
+    for hdr_name in host_headers:
         raw = headers.get(hdr_name)
         if not raw:
             continue
@@ -72,15 +77,16 @@ def _is_allowed_origin(headers, origin: str | None) -> bool:
             h = _origin_hostname(part)
             if h:
                 allowed.add(h)
-    fwd = headers.get("Forwarded")
-    if fwd:
-        for item in fwd.split(","):
-            for seg in item.split(";"):
-                k, sep, v = seg.strip().partition("=")
-                if sep and k.strip().lower() == "host":
-                    h = _origin_hostname(v.strip().strip('"'))
-                    if h:
-                        allowed.add(h)
+    if trust_proxy:
+        fwd = headers.get("Forwarded")
+        if fwd:
+            for item in fwd.split(","):
+                for seg in item.split(";"):
+                    k, sep, v = seg.strip().partition("=")
+                    if sep and k.strip().lower() == "host":
+                        h = _origin_hostname(v.strip().strip('"'))
+                        if h:
+                            allowed.add(h)
     extra_env = os.environ.get("WORKBENCH_ALLOWED_ORIGINS", "")
     for part in extra_env.split(","):
         h = _origin_hostname(part)
@@ -1026,13 +1032,19 @@ class WorkbenchApp:
         self.tasks.apply(actor=self.owner_actor, idempotency_key=f"owner-web:{form.get('nonce', '')}", operations=ops)
         return message
 
+    def owner_api_auth_kind(self, auth: str | None) -> str | None:
+        """Return 'bearer' or 'basic' for valid owner auth on mobile/widget JSON endpoints, else None."""
+        if not self.owner_token or not self.owner_actor or not auth:
+            return None
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), self.owner_token):
+            return "bearer"
+        if self.check_dashboard(auth) == "owner":
+            return "basic"
+        return None
+
     def check_owner_api(self, auth: str | None) -> bool:
         """Accept either Bearer <owner_token> or Basic owner auth for mobile/widget JSON endpoints."""
-        if not self.owner_token or not self.owner_actor or not auth:
-            return False
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), self.owner_token):
-            return True
-        return self.check_dashboard(auth) == "owner"
+        return self.owner_api_auth_kind(auth) is not None
 
     def mobile_today(self) -> dict[str, Any]:
         """Compact JSON snapshot for Android app & Home Screen Widget (NOW, Next, Deferred, counts)."""
@@ -1629,6 +1641,11 @@ class WorkbenchApp:
         now = self.clock()
         sha_hex = hashlib.sha256(raw_bytes).hexdigest()
 
+        sender_label = getattr(executor, "display_name", None) or executor.principal_id
+        text = clean_caption or f"{safe_name}（来自 {sender_label}，{len(raw_bytes) / (1024 * 1024):.2f} MB）"
+        dedupe_suffix = (idempotency_key or "").strip()[:80] or f"{sha_hex[:16]}:{uuid.uuid4().hex[:8]}"
+        dedupe_key = f"owner-file:{executor.principal_id}:{dedupe_suffix}"
+
         with closing(connect(self.db)) as conn:
             since_1h = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
             recent_n = int(conn.execute(
@@ -1636,8 +1653,6 @@ class WorkbenchApp:
                    WHERE workspace_id=? AND dedupe_key LIKE ? AND created_at>=?""",
                 (ws, f"owner-file:{executor.principal_id}:%", since_1h),
             ).fetchone()[0])
-            if recent_n >= 20:
-                raise InvalidOperation("file delivery rate limit reached (max 20/hour per executor)")
             owner_row = conn.execute(
                 "SELECT owner_id AS id FROM workspaces WHERE id=? LIMIT 1",
                 (ws,),
@@ -1654,9 +1669,50 @@ class WorkbenchApp:
             if owner_row is None:
                 raise NotFound("owner principal not found for workspace")
             owner_id = str(owner_row["id"])
+            existing = conn.execute(
+                """SELECT id, status, recipient_principal_id, channel, payload_json, task_id
+                   FROM delivery_outbox WHERE workspace_id=? AND dedupe_key=?""",
+                (ws, dedupe_key),
+            ).fetchone()
 
-        dedupe_suffix = (idempotency_key or "").strip()[:80] or f"{sha_hex[:16]}:{uuid.uuid4().hex[:8]}"
-        dedupe_key = f"owner-file:{executor.principal_id}:{dedupe_suffix}"
+        # Check idempotency / conflict BEFORE writing up to 50 MB to disk!
+        if existing is not None:
+            try:
+                old_payload = json.loads(existing["payload_json"] or "{}")
+            except ValueError:
+                old_payload = {}
+            old_atts = old_payload.get("attachments") or []
+            old_kind = old_atts[0].get("kind") if old_atts and isinstance(old_atts[0], dict) else None
+            same_req = (
+                existing["recipient_principal_id"] == owner_id
+                and existing["channel"] == "telegram"
+                and existing["task_id"] == clean_tid
+                and old_payload.get("kind") == "owner_file"
+                and old_payload.get("sha256") == sha_hex
+                and old_payload.get("filename") == safe_name
+                and int(old_payload.get("size_bytes") or 0) == len(raw_bytes)
+                and old_payload.get("text") == text
+                and old_kind == clean_kind
+            )
+            if not same_req:
+                raise ConflictError(
+                    "dedupe_key already used with a different file or payload",
+                    code="delivery_dedupe_conflict",
+                )
+            return {
+                "executor_id": executor.principal_id,
+                "delivery_id": existing["id"],
+                "status": existing["status"],
+                "duplicate": True,
+                "filename": safe_name,
+                "size_bytes": len(raw_bytes),
+                "sha256": sha_hex,
+                "queued": True,
+            }
+
+        if recent_n >= 20:
+            raise InvalidOperation("file delivery rate limit reached (max 20/hour per executor)")
+
         outbox_dir = Path(self.db).resolve().parent / "outbox_files"
         outbox_dir.mkdir(parents=True, exist_ok=True)
         stored_name = f"{uuid.uuid4().hex[:12]}_{safe_name}"
@@ -1667,8 +1723,6 @@ class WorkbenchApp:
         except OSError:
             pass
 
-        sender_label = getattr(executor, "display_name", None) or executor.principal_id
-        text = clean_caption or f"{safe_name}（来自 {sender_label}，{len(raw_bytes) / (1024 * 1024):.2f} MB）"
         payload = {
             "kind": "owner_file",
             "text": text,
@@ -1678,14 +1732,21 @@ class WorkbenchApp:
             "sha256": sha_hex,
             "attachments": [{"kind": clean_kind, "name": safe_name, "disk_relpath": stored_name}],
         }
-        queued = self.delivery.enqueue(
-            workspace_id=ws,
-            recipient_id=owner_id,
-            channel="telegram",
-            payload=payload,
-            dedupe_key=dedupe_key,
-            task_id=clean_tid,
-        )
+        try:
+            queued = self.delivery.enqueue(
+                workspace_id=ws,
+                recipient_id=owner_id,
+                channel="telegram",
+                payload=payload,
+                dedupe_key=dedupe_key,
+                task_id=clean_tid,
+            )
+        except BaseException:
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         if queued.get("duplicate"):
             try:
                 target_path.unlink(missing_ok=True)
@@ -1730,7 +1791,7 @@ class WorkbenchApp:
         note: str = "",
         task_id: str = "",
     ) -> dict[str, Any]:
-        """Stage a binary file (<= 50 MB) for another registered executor (ThinkPad <-> JSCSR) without touching clipboard."""
+        """Stage a binary file (<= 50 MB) for another registered executor (e.g. laptop <-> workstation) without touching clipboard."""
         if not raw_bytes:
             raise InvalidOperation("file content cannot be empty", field="file")
         if len(raw_bytes) > MAX_OWNER_FILE_BYTES:
@@ -1956,6 +2017,7 @@ class WorkbenchApp:
                 updates_sb_ids=updates_sb_ids,
                 contradicts_sb_ids=contradicts_sb_ids,
                 auto_chain_task=auto_chain_task,
+                trusted_internal=True,
             )
             out: dict[str, Any] = {
                 "stored": True,
@@ -2045,6 +2107,7 @@ class WorkbenchApp:
                     artifact_slot=slot,
                     updates_sb_ids=draft_sbs or None,
                     auto_chain_task=False,
+                    trusted_internal=True,
                 )
                 return {
                     "stored": True,
@@ -2078,6 +2141,7 @@ class WorkbenchApp:
                 artifact_slot=slot,
                 contradicts_sb_ids=draft_sbs or None,
                 auto_chain_task=False,
+                trusted_internal=True,
             )
             return {
                 "stored": True,
@@ -2141,6 +2205,7 @@ class WorkbenchApp:
                 artifact_slot=slot,
                 updates_sb_ids=[prev_slot_sb] if prev_slot_sb else None,
                 auto_chain_task=not bool(prev_slot_sb),
+                trusted_internal=True,
             )
             return {
                 "stored": True,
@@ -2200,6 +2265,7 @@ class WorkbenchApp:
                 note_kind="merge_bridge",
                 after_sb_ids=after_ids or None,
                 auto_chain_task=False,
+                trusted_internal=True,
             )
             out["bridged"] = True
             out["queued"] = bool(res.get("queued"))
@@ -2248,6 +2314,7 @@ class WorkbenchApp:
                     artifact_slot=slot,
                     updates_sb_ids=prev_slot_sbs,
                     auto_chain_task=False,
+                    trusted_internal=True,
                 )
                 slot_updates.append({
                     "artifact_slot": slot,
@@ -2483,14 +2550,13 @@ class WorkbenchApp:
         running_exec_wakes = [w for w in active_wakes if w.get("origin") not in ("workbench.review", "workbench.triage")]
 
         def _device_group(label: str, pid: str, name: str) -> str:
-            raw = f"{label} {pid} {name}".lower()
-            if "thinkpad" in raw:
-                return "ThinkPad"
-            if "jscsr" in raw:
-                return "JSCSR"
-            if "nas" in raw or "trim" in raw:
+            clean_label = str(label or "").strip()
+            raw = f"{clean_label} {pid} {name}".lower()
+            if "nas" in raw and not clean_label:
                 return "NAS"
-            return label or "其他节点"
+            if clean_label:
+                return clean_label
+            return "其他节点"
 
         devices_map: dict[str, list[dict[str, Any]]] = {}
         deskflow_by_device: dict[str, dict[str, Any]] = {}
@@ -2549,7 +2615,7 @@ class WorkbenchApp:
             }
             for grp, ags in sorted(
                 devices_map.items(),
-                key=lambda kv: {"ThinkPad": 0, "JSCSR": 1, "NAS": 2}.get(kv[0], 9),
+                key=lambda kv: (1 if kv[0].upper() == "NAS" else 0, kv[0].lower()),
             )
         ]
 
@@ -2613,7 +2679,7 @@ class WorkbenchApp:
             {
                 "id": "execute",
                 "title": "2. 双机执行",
-                "owner": "ThinkPad / JSCSR Agent",
+                "owner": "多机执行 Agent",
                 "count": int(doing_n),
                 "status": "error" if not exec_online else ("busy" if running_exec_wakes else "ok"),
                 "detail": f"进行中 {doing_n} · 活跃唤醒 {len(running_exec_wakes)}" + ("" if exec_online else " · 无在线执行器"),
@@ -2646,20 +2712,26 @@ class WorkbenchApp:
 
         deskflow_nodes = [
             deskflow_by_device[k]
-            for k in sorted(deskflow_by_device.keys(), key=lambda x: {"ThinkPad": 0, "JSCSR": 1}.get(x, 9))
+            for k in sorted(deskflow_by_device.keys(), key=lambda x: x.lower())
         ]
         df_available = bool(deskflow_nodes)
         df_linked = any(n["peer_connected"] for n in deskflow_nodes)
         df_all_core = df_available and all(n["core_up"] for n in deskflow_nodes)
-        thinkpad_online = any(d["name"] == "ThinkPad" and d["online_count"] > 0 for d in devices_list)
-        jscsr_online = any(d["name"] == "JSCSR" and d["online_count"] > 0 for d in devices_list)
+        df_online_count = sum(
+            1 for d in devices_list if d["name"] in deskflow_by_device and d["online_count"] > 0
+        )
+        pair_label = (
+            " ⇄ ".join(n["device"] for n in deskflow_nodes[:2])
+            if len(deskflow_nodes) >= 2
+            else (deskflow_nodes[0]["device"] if deskflow_nodes else "双机")
+        )
         if not df_available:
             df_status = "unknown"
             df_summary = "等待双机上报 Deskflow 状态"
         elif df_linked and df_all_core:
             df_status = "ok"
             ver_tag = next((n["version"] for n in deskflow_nodes if n["version"]), "")
-            df_summary = f"ThinkPad ⇄ JSCSR 已直连 (:24800)" + (f" · {ver_tag}" if ver_tag else "")
+            df_summary = f"{pair_label} 已直连 (:24800)" + (f" · {ver_tag}" if ver_tag else "")
         elif df_all_core:
             df_status = "warn"
             df_summary = "Deskflow 进程在线但双机未建立 :24800 连接"
@@ -2667,13 +2739,13 @@ class WorkbenchApp:
             df_status = "error"
             down_devs = [n["device"] for n in deskflow_nodes if not n["core_up"]]
             df_summary = f"Deskflow 异常：{'/'.join(down_devs)} 核心未运行"
-        if df_available and thinkpad_online and jscsr_online and (not df_linked or not df_all_core):
+        if df_available and df_online_count >= 2 and (not df_linked or not df_all_core):
             blockers.append({
                 "wake_id": "",
                 "kind": "deskflow",
                 "where": "Deskflow 管路",
                 "task_id": "",
-                "title": "ThinkPad ⇄ JSCSR Deskflow 直连异常",
+                "title": f"{pair_label} Deskflow 直连异常",
                 "reason": df_summary,
                 "at": now,
             })
@@ -3144,8 +3216,32 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
             if route == "/requester/ops":
                 return self._requester_post()
             if route in ("/api/mobile/quick_add", "/api/mobile/action"):
-                if not app.check_owner_api(self.headers.get("Authorization")):
+                auth_kind = app.owner_api_auth_kind(self.headers.get("Authorization"))
+                if not auth_kind:
                     return self._send(401, {"ok": False, "code": "UNAUTHORIZED"})
+                basic_csrf_header_ok = True
+                if auth_kind == "basic":
+                    ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if ctype != "application/json":
+                        return self._send(415, {"ok": False, "code": "UNSUPPORTED_MEDIA_TYPE",
+                                                "message": "Content-Type must be application/json"})
+                    sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if sec_fetch == "cross-site":
+                        return self._send(403, {"ok": False, "code": "CROSS_ORIGIN"})
+                    origin = self.headers.get("Origin")
+                    if not _is_allowed_origin(self.headers, origin, require_origin=True):
+                        return self._send(403, {"ok": False, "code": "CROSS_ORIGIN"})
+                    expected_csrf = csrf_value(app.owner_token)
+                    x_csrf = self.headers.get("X-CSRF-Token")
+                    x_req_with = (self.headers.get("X-Requested-With") or "").strip()
+                    if x_csrf is not None:
+                        if not hmac.compare_digest(x_csrf, expected_csrf):
+                            return self._send(403, {"ok": False, "code": "CSRF"})
+                        basic_csrf_header_ok = True
+                    elif x_req_with:
+                        basic_csrf_header_ok = True
+                    else:
+                        basic_csrf_header_ok = False
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > 64_000:
                     return self._send(413, {"ok": False, "code": "TOO_LARGE"})
@@ -3153,6 +3249,10 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     body = json.loads(self._read_body(length).decode("utf-8") or "{}")
                     if not isinstance(body, dict):
                         raise InvalidOperation("JSON body must be an object")
+                    if auth_kind == "basic" and not basic_csrf_header_ok:
+                        body_csrf = body.get("csrf")
+                        if not isinstance(body_csrf, str) or not hmac.compare_digest(body_csrf, csrf_value(app.owner_token)):
+                            return self._send(403, {"ok": False, "code": "CSRF"})
                     res = (app.mobile_quick_add(body) if route == "/api/mobile/quick_add"
                            else app.mobile_action(body))
                     app._emit_human_presence(
@@ -3293,10 +3393,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             include_spans=bool(body.get("include_spans", False)),
                         )
                     elif action == "memory_tree":
+                        req_pm = str(body.get("profile_mode") or "work").strip().lower() or "work"
+                        if req_pm != "work":
+                            raise Forbidden("executors may only mount memory_tree with profile_mode='work'")
                         result = app.memory_bridge.tree_mount(
                             executor,
                             scope=body.get("scope"),
-                            profile_mode=str(body.get("profile_mode") or "work"),
+                            profile_mode="work",
                             stable_key=body.get("stable_key"),
                             module_hints=body.get("module_hints"),
                             query=str(body.get("query") or ""),
@@ -3309,19 +3412,23 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                             as_of=body.get("as_of"),
                         )
                     elif action == "memory_write":
+                        if body.get("inline_proposal") or body.get("updates_sb_ids") or body.get("contradicts_sb_ids"):
+                            raise Forbidden(
+                                "executors cannot supply inline_proposal, updates_sb_ids, or contradicts_sb_ids"
+                            )
                         result = app.memory_bridge.write(
                             executor, summary=body.get("summary", ""),
                             idempotency_key=body.get("idempotency_key", ""),
                             task_id=body.get("task_id"), assignment_id=body.get("assignment_id"),
                             session_id=body.get("session_id"), source_ref=body.get("source_ref"),
-                            source_kind=body.get("source_kind"),
+                            source_kind="tool_log",
                             facets=body.get("facets"),
-                            standing=bool(body.get("standing", False)),
+                            standing=False,
                             occurred_at_hint=body.get("occurred_at_hint"),
-                            inline_proposal=body.get("inline_proposal"),
+                            inline_proposal=None,
                             after_sb_ids=body.get("after_sb_ids"),
-                            updates_sb_ids=body.get("updates_sb_ids"),
-                            contradicts_sb_ids=body.get("contradicts_sb_ids"),
+                            updates_sb_ids=None,
+                            contradicts_sb_ids=None,
                         )
                     elif action == "task_query":
                         from .audit_query import query as audit_query

@@ -15,6 +15,7 @@ except ImportError:  # MCP Python SDK 1.x
 from bridge import (
     AGENTS, database, digest, download_agent_file, http_call, principals,
     settings, state_dir, upload_agent_file, upload_owner_file,
+    validate_download_dir, validate_upload_path,
 )
 
 
@@ -608,23 +609,27 @@ def server(agent):
             payload["parent_assignment_id"] = parent_assignment_id
         return http_call(config, agent, "delegate", payload)
 
-    def _pack_attachments(raw):
+    def _pack_attachments(raw, config=None):
         if not raw:
             return None
         img_ext = (".png", ".jpg", ".jpeg", ".webp", ".gif")
         packed = []
         for item in (raw if isinstance(raw, list) else [raw])[:8]:
             if isinstance(item, str):
-                p = Path(item.strip())
+                candidate = item.strip()
+                if not candidate:
+                    continue
+                p = Path(candidate).expanduser()
                 if p.is_file():
-                    data = p.read_bytes()
-                    kind = "photo" if p.suffix.lower() in img_ext else "document"
+                    safe_p = validate_upload_path(candidate, config)
+                    data = safe_p.read_bytes()
+                    kind = "photo" if safe_p.suffix.lower() in img_ext else "document"
                     if len(data) <= 250_000:
-                        packed.append({"kind": kind, "name": p.name, "bytes_b64": base64.b64encode(data).decode("ascii")})
+                        packed.append({"kind": kind, "name": safe_p.name, "bytes_b64": base64.b64encode(data).decode("ascii")})
                     else:
-                        packed.append({"kind": kind, "path": str(p), "name": p.name})
-                elif item.strip():
-                    packed.append(item.strip())
+                        packed.append({"kind": kind, "path": str(safe_p), "name": safe_p.name})
+                else:
+                    packed.append(candidate)
             elif isinstance(item, dict):
                 packed.append(item)
         return packed or None
@@ -653,7 +658,7 @@ def server(agent):
             "unverified": unverified or [],
             "repo_ref": repo_ref or None,
         }
-        packed = _pack_attachments(attachments)
+        packed = _pack_attachments(attachments, config)
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "ask_human", payload)
@@ -777,10 +782,14 @@ def server(agent):
             payload["next_action"] = next_action.strip()
         if agent_notes.strip():
             payload["agent_notes"] = agent_notes.strip()[:2000]
-        packed = _pack_attachments(attachments)
+        packed = _pack_attachments(attachments, config)
         if packed:
             payload["attachments"] = packed
         return http_call(config, agent, "submit_deliverable", payload)
+
+    def _assert_file_transfer_allowed() -> None:
+        if os.environ.get("WORKBENCH_READONLY") or os.environ.get("WORKBENCH_WRAPUP"):
+            raise PermissionError("file transfer tools are disabled during read-only review and wrap_up turns")
 
     @mcp.tool()
     def send_file_to_owner(file_path: str, caption: str = "", kind: str = "document",
@@ -788,10 +797,9 @@ def server(agent):
         """Send a local file (APK, zip, PDF, image, report — up to 50 MB) directly to the owner's Telegram via the companion bot.
         Streams raw binary through WorkBench to NAS outbox delivery (no SSH key needed, no 260 KB base64 cap).
         kind: 'document' (default, keeps original filename & quality) or 'photo'."""
+        _assert_file_transfer_allowed()
         config = settings()
-        p = Path(file_path).expanduser().resolve()
-        if not p.is_file():
-            raise ValueError(f"file not found: {file_path}")
+        p = validate_upload_path(file_path, config)
         key = send_id.strip() or digest("send-file", agent, p.name, str(p.stat().st_size), caption.strip())[:32]
         return upload_owner_file(
             config,
@@ -805,14 +813,17 @@ def server(agent):
 
     @mcp.tool()
     def send_file_to_agent(to_executor_id: str, file_path: str, note: str = "", task_id: str = "") -> dict:
-        """Send a local file (up to 50 MB) to another registered WorkBench executor (e.g. ThinkPad <-> JSCSR) via NAS staging.
+        """Send a local file (up to 50 MB) to another registered WorkBench executor (e.g. laptop <-> workstation) via NAS staging.
         Never touches the user's Windows clipboard (Deskflow/DeskBridge stays exclusively for human Ctrl+C/V).
         Get `to_executor_id` from list_agents; the receiving agent fetches it with list_inbox_files + download_inbox_file."""
+        _assert_file_transfer_allowed()
+        config = settings()
+        p = validate_upload_path(file_path, config)
         return upload_agent_file(
-            settings(),
+            config,
             agent,
             to_executor_id=to_executor_id.strip(),
-            file_path=file_path,
+            file_path=str(p),
             note=note.strip(),
             task_id=task_id.strip(),
         )
@@ -828,7 +839,10 @@ def server(agent):
     @mcp.tool()
     def download_inbox_file(file_id: str, dest_dir: str = "") -> dict:
         """Download a staged peer file by file_id into %LOCALAPPDATA%/AgentWorkBench/inbox (or dest_dir) with SHA-256 verification."""
-        return download_agent_file(settings(), agent, file_id.strip(), dest_dir=dest_dir.strip() or None)
+        _assert_file_transfer_allowed()
+        config = settings()
+        out_dir = validate_download_dir(dest_dir.strip() or None, config)
+        return download_agent_file(config, agent, file_id.strip(), dest_dir=str(out_dir))
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",

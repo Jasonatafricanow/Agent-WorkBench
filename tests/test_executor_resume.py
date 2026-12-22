@@ -85,7 +85,7 @@ class ExecutorResumeTests(unittest.TestCase):
         )
 
     def test_self_resume_after_unknown_failure_direct_leased_and_no_audit_read(self):
-        item = self._create_assigned_task(title="JSCSR 失败救场测试", executor_id="agent", ask="补齐配置并验证")
+        item = self._create_assigned_task(title="Workstation 失败救场测试", executor_id="agent", ask="补齐配置并验证")
         tid = item["task_id"]
         aid = item["assignment_id"]
 
@@ -187,8 +187,8 @@ class ExecutorResumeTests(unittest.TestCase):
 
     def test_cross_device_guard_and_fallback_with_owner_notice(self):
         # Both agent and helper are online.
-        self.call("agent", "heartbeat", status="idle", wake_enabled=True, hostname="JSCSR")
-        self.call("helper", "heartbeat", status="idle", wake_enabled=True, hostname="ThinkPad")
+        self.call("agent", "heartbeat", status="idle", wake_enabled=True, hostname="Workstation")
+        self.call("helper", "heartbeat", status="idle", wake_enabled=True, hostname="Laptop")
 
         item = self._create_assigned_task(title="跨机权限边界测试", executor_id="agent")
         tid = item["task_id"]
@@ -211,7 +211,7 @@ class ExecutorResumeTests(unittest.TestCase):
 
         res = self.call(
             "helper", "resume_task", task_id=tid, idempotency_key="x-ok",
-            reason="JSCSR 无头权限失败，改由 ThinkPad 交互接手",
+            reason="Workstation 无头权限失败，改由 Laptop 交互接手",
         )
         self.assertEqual(res["takeover_mode"], "cross_device_fallback")
         self.assertTrue(res["cross_device_handoff"])
