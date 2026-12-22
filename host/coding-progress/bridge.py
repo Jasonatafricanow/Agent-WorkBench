@@ -140,6 +140,7 @@ ALLOWED_ACTIONS = (
     "resume_task", "promote_session_task", "find_active_tasks", "merge_tasks",
     "interactive_close", "pipeline_trace", "pipeline_explain",
     "full_triage_packet", "submit_full_triage", "list_agent_files",
+    "worktree_sync", "worktree_ops",
 )
 
 REMOTE_EXECUTOR = f"""import http.client,json,sys
@@ -973,6 +974,12 @@ def run():
         result["pending"] = db.execute("SELECT COUNT(*) FROM outbox WHERE sent IS NULL").fetchone()[0] - result["held"]
         result["heartbeats"] = send_heartbeats(config, db=db)
         result["inbox_tasks"] = poll_peer_inbox(config, db=db)
+        try:
+            from worktree import execute_worktree_ops
+            wt_agent = next(iter(principals(config)), None)
+            result["worktree_ops"] = len(execute_worktree_ops(config, wt_agent)) if wt_agent else 0
+        except Exception:
+            result["worktree_ops"] = 0
         try:
             from wake_runner import dispatch_pending
             result["woken"] = len(dispatch_pending(config, db=db))

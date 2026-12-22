@@ -32,7 +32,7 @@ def install(clients):
     if not (dest / "settings.json").is_file():
         raise RuntimeError("configure the WorkBench reporting cards first")
     src = Path(__file__).resolve().parent
-    for name in ("device_store.py", "sources.py", "bridge.py", "agent_mcp.py", "wake_runner.py"):
+    for name in ("device_store.py", "sources.py", "worktree.py", "bridge.py", "agent_mcp.py", "wake_runner.py"):
         target = dest / name
         if src != dest and (not target.exists() or (src / name).read_bytes() != target.read_bytes()):
             tmp = target.with_suffix(".installing")

@@ -15,8 +15,8 @@ CODE = set(".py .pyi .js .jsx .ts .tsx .mjs .cjs .vue .svelte .html .css .scss .
 EXCLUDED = {
     ".git", ".ssh", ".claude", ".codex", ".gemini", ".venv", "node_modules", ".aws",
     "secrets", "credentials", "__pycache__",
-    # 屏蔽临时草稿与非仓库杂项目录，防止在设备聚合卡里刷出【local】【w】【_scratch】等无效标签
-    "_scratch", "_archive", "local", "tmp", "temp", "w",
+    # 屏蔽临时草稿、worktree 容器目录与非仓库杂项目录，防止在设备聚合卡里刷出无效标签
+    "_scratch", "_archive", "local", "tmp", "temp", "w", ".wb-worktrees",
 }
 NON_REPO_NAMES = {"仓库与分支", "任务目标", "交单", "最后一舞"}
 PRIVATE = re.compile(r"(^\.|secret|credential|passwd|password|api[_-]?key|token|^auth\.json$|\.env($|\.))", re.I)
@@ -166,6 +166,17 @@ def project_file(value, cwd, roots, *, directory=False):
         if not root:
             return None
         relative = path.relative_to(root)
+        # Unwrap `<root>/.wb-worktrees/<repo>/t-<task>/<file>` so edits in task worktrees map cleanly to `<repo>`.
+        if len(relative.parts) >= 4 and relative.parts[0].casefold() == ".wb-worktrees":
+            wt_repo_name = relative.parts[1]
+            sub_parts = relative.parts[3:]
+            if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in sub_parts):
+                return None
+            if not directory and path.suffix.lower() not in CODE and path.name not in ("Makefile", "Dockerfile", "CMakeLists.txt"):
+                return None
+            if wt_repo_name in NON_REPO_NAMES or wt_repo_name.casefold() in EXCLUDED:
+                return None
+            return wt_repo_name, "/".join(sub_parts)
         if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in relative.parts):
             return None
         if not directory and path.suffix.lower() not in CODE and path.name not in ("Makefile", "Dockerfile", "CMakeLists.txt"):

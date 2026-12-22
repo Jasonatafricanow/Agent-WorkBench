@@ -35,8 +35,7 @@ from .dispatcher import Dispatcher
 from .errors import ConflictError, Forbidden, InvalidOperation, NotFound, WorkbenchError
 from .identity import SqlIdentityProvider, finish_inbound, record_edit, record_inbound, record_outbound_card, record_retract
 from .insights import schedule_load, stagnation
-from . import views
-from . import executors
+from . import executors, views, worktrees
 from .outboxes import DeliveryOutbox, MemoryPointerQueue
 from .panel_base import base_path, url_for
 from .runtime_bridge import HostOutcome
@@ -293,6 +292,8 @@ class WorkbenchApp:
                 source_ref=body["source_ref"], now=now),
             "/v1/executor/runs": lambda: self._executor_runs(body, now=now),
             "/v1/executor/control": lambda: self._executor_control(body, now=now),
+            "/v1/worktrees/list": lambda: self._worktrees_list(body),
+            "/v1/worktrees/request": lambda: self._worktrees_request(body, now=now),
             "/v1/executor/route": lambda: executors.select_best_executor(
                 self.db, ws,
                 project_title=body.get("project_title"),
@@ -482,7 +483,8 @@ class WorkbenchApp:
                                   "/v1/delivery/item", "/v1/pipeline/trace", "/v1/pipeline/explain",
                                   "/v1/pipeline/export_timeline",
                                   "/v1/triage/full_packet", "/v1/triage/full_submit",
-                                  "/v1/executor/runs", "/v1/executor/control"})
+                                  "/v1/executor/runs", "/v1/executor/control",
+                                  "/v1/worktrees/list", "/v1/worktrees/request"})
 
     def _executor_runs(self, body: dict, *, now: str) -> dict:
         ws = body.get("workspace_id")
@@ -538,6 +540,44 @@ class WorkbenchApp:
             now=now,
         )
 
+    def _worktrees_list(self, body: dict) -> dict:
+        ws = body.get("workspace_id")
+        if body.get("identity"):
+            actor = self.actor(body)
+            if actor.role not in ("owner", "editor"):
+                raise Forbidden("only owner or editor may inspect task worktrees")
+        return {
+            "worktrees": worktrees.list_task_worktrees(
+                self.db,
+                ws,
+                task_id=str(body.get("task_id") or "").strip() or None,
+                host_id=str(body.get("host_id") or "").strip() or None,
+                include_pruned=bool(body.get("include_pruned", False)),
+            )
+        }
+
+    def _worktrees_request(self, body: dict, *, now: str) -> dict:
+        ws = body.get("workspace_id")
+        requested_by = str(body.get("requested_by") or "").strip()
+        if body.get("identity"):
+            actor = self.actor(body)
+            if actor.role != "owner":
+                raise Forbidden("only owner may request worktree merge or prune")
+            if not requested_by:
+                requested_by = actor.principal_id
+        return {
+            "worktree": worktrees.request_worktree_action(
+                self.db,
+                ws,
+                task_id=str(body.get("task_id") or ""),
+                action=str(body.get("action") or ""),
+                host_id=str(body.get("host_id") or ""),
+                requested_by=requested_by or "owner",
+                reason=str(body.get("reason") or ""),
+                now=now,
+            )
+        }
+
     def check_companion(self, header: str | None, path: str, body: dict) -> bool:
         """The companion token only reaches its routes, and only as its own bot (identity or inbound bot_id)."""
         if not self.companion_token or not header or path not in self.COMPANION_ROUTES:
@@ -548,7 +588,10 @@ class WorkbenchApp:
                     "/v1/pipeline/export_timeline",
                     "/v1/triage/full_packet", "/v1/triage/full_submit"):
             bot = (body.get("identity") or {}).get("bot_id") or body.get("bot_id")
-        elif path.startswith("/v1/tools/") or path in ("/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control"):
+        elif path.startswith("/v1/tools/") or path in (
+            "/v1/approvals/decide", "/v1/executor/runs", "/v1/executor/control",
+            "/v1/worktrees/list", "/v1/worktrees/request",
+        ):
             bot = (body.get("identity") or {}).get("bot_id")
         else:
             bot = body.get("bot_id")
@@ -3461,6 +3504,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 "/v1/executor/pipeline_export_timeline",
                 "/v1/executor/full_triage_packet", "/v1/executor/submit_full_triage",
                 "/v1/executor/list_agent_files",
+                "/v1/executor/worktree_sync", "/v1/executor/worktree_ops",
             )
             executor = executors.resolve(app.db, auth) if executor_route else None
             if executor_route and executor is None:
@@ -3484,6 +3528,12 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = executors.roster_details(app.db, executor, now=app.clock())
                     elif action == "heartbeat":
                         result = executors.record_heartbeat(app.db, executor, body, now=app.clock())
+                    elif action == "worktree_sync":
+                        result = worktrees.sync_worktree(app.db, executor, body, now=app.clock())
+                    elif action == "worktree_ops":
+                        result = worktrees.list_pending_ops(
+                            app.db, executor, host_id=str(body.get("host_id") or ""), now=app.clock()
+                        )
                     elif action == "memory_search":
                         result = app.memory_bridge.search(
                             executor, query=body.get("query", ""),
@@ -3649,7 +3699,7 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "deliverable_id", "artifact_slot", "risk_tier",
                                                           "keep_open", "milestone", "next_action", "next_step",
-                                                          "kind", "executor_model") if k in body}}
+                                                          "kind", "executor_model", "worktree_evidence") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "submit_review":

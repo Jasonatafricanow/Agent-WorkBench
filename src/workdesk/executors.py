@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import uuid
 
+from . import worktrees
 from .contracts import ActorContext
 from .errors import Forbidden, InvalidOperation, NotFound
 from .storage import read_snapshot, utc_now, write_transaction
@@ -1192,6 +1193,7 @@ def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
     with read_snapshot(database) as conn:
         hbs = heartbeats_map(conn, workspace, ref)
         all_execs = roster(conn, workspace)
+        wt_rows = worktrees.list_task_worktrees_conn(conn, workspace, include_pruned=False)
         dev_rows = conn.execute(
             """SELECT d.id AS device_id, d.label AS device_label, k.client, k.principal_id
                FROM coding_devices d
@@ -1305,6 +1307,26 @@ def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
     wrap_up_runs = sum(1 for r in active_runs if r["live_state"] == "wrap_up")
     hosts_online = sum(1 for h in hosts if h["online"])
 
+    wt_by_task: dict[str, dict] = {}
+    for wt in wt_rows:
+        wt_by_task.setdefault(wt["task_id"], wt)
+    for run in active_runs:
+        wt = wt_by_task.get(run["task_id"])
+        if wt is not None:
+            run["worktree"] = {
+                "host_id": wt["host_id"],
+                "repo_key": wt["repo_key"],
+                "branch_name": wt["branch_name"],
+                "state": wt["state"],
+                "head_sha": wt["head_sha"],
+                "remote_pushed_sha": wt["remote_pushed_sha"],
+                "dirty_count": wt["dirty_count"],
+                "diff_summary": wt["diff_summary"],
+            }
+    active_worktrees = sum(1 for w in wt_rows if w["state"] in ("active", "awaiting_review", "merge_requested"))
+    conflict_worktrees = sum(1 for w in wt_rows if w["state"] == "conflict")
+    orphan_worktrees = sum(1 for w in wt_rows if w["state"] == "orphan_unknown")
+
     return {
         "generated_at": ref,
         "summary": {
@@ -1322,9 +1344,13 @@ def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
             "wrap_up_runs": wrap_up_runs,
             "hosts_online": hosts_online,
             "hosts_total": len(hosts),
+            "active_worktrees": active_worktrees,
+            "conflict_worktrees": conflict_worktrees,
+            "orphan_worktrees": orphan_worktrees,
         },
         "hosts": hosts,
         "active_runs": active_runs,
+        "worktrees": wt_rows,
     }
 
 
@@ -1651,6 +1677,39 @@ def _can_claim_dev_wake(conn, workspace: str, actor_id: str, row, hbs: dict, ref
     return False, False, None
 
 
+def _same_host_reviewers(
+    conn, workspace: str, host_id: str, hbs: dict[str, dict], *, exclude_principal: str | None = None
+) -> list[str]:
+    """Return online eligible reviewers located on `host_id` (for unpushed local worktree affinity)."""
+    needle = (host_id or "").strip().lower()
+    if not needle:
+        return []
+    dev_labels = {
+        r["principal_id"]: str(r["label"] or "").strip().lower()
+        for r in conn.execute(
+            """SELECT k.principal_id, d.label FROM coding_device_clients k
+               JOIN coding_devices d ON d.id=k.device_id AND d.workspace_id=k.workspace_id
+               WHERE k.workspace_id=? AND d.revoked_at IS NULL""",
+            (workspace,),
+        ).fetchall()
+    }
+    matched: list[str] = []
+    for pid, _ in roster(conn, workspace):
+        if pid == exclude_principal or is_pool_id(pid):
+            continue
+        hb = hbs.get(pid) or {}
+        if not hb.get("online"):
+            continue
+        hb_host = str(hb.get("hostname") or "").strip().lower()
+        dev_host = dev_labels.get(pid, "")
+        if needle not in (hb_host, dev_host):
+            continue
+        caps = hb.get("capabilities") or {}
+        if _is_review_only_executor(pid, hb) or "review" in (caps.get("roles") or ()):
+            matched.append(pid)
+    return matched
+
+
 def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: str | None, hbs: dict, ref: str) -> bool:
     """Return True if `actor_id` is authorized and routed to claim a pending workbench.review wake."""
     if submitter and submitter == actor_id:
@@ -1659,11 +1718,18 @@ def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: 
     target_pool = row["target_pool"]
     if rev_exec == actor_id:
         return True
+    wt = worktrees.latest_task_worktree(conn, workspace, row["task_id"])
+    affinity_order: list[str] | None = None
+    if wt and wt["state"] in ("active", "awaiting_review") and not wt.get("remote_pushed_sha"):
+        same_host = _same_host_reviewers(conn, workspace, wt["host_id"], hbs, exclude_principal=submitter)
+        if same_host:
+            affinity_order = same_host
     if rev_exec == POOL_REVIEW or target_pool == POOL_REVIEW:
         routed = _select_best_executor_conn(
             conn, workspace,
             project_title=row["project_title"],
             project_id=row["project_id"],
+            preferred_order=affinity_order,
             pool=POOL_REVIEW,
             exclude_principal=submitter,
             now=ref,
@@ -1677,6 +1743,7 @@ def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: 
             conn, workspace,
             project_title=row["project_title"],
             project_id=row["project_id"],
+            preferred_order=affinity_order,
             pool=POOL_REVIEW,
             exclude_principal=submitter,
             now=ref,
@@ -1833,6 +1900,9 @@ def inbox(database, actor, *, now: str | None = None):
             item["latest_checkpoint"], item["resume_context"] = build_dev_resume_payload(
                 conn, actor.workspace_id, tid
             )
+            wt = worktrees.latest_task_worktree(conn, actor.workspace_id, tid)
+            if wt is not None:
+                item["worktree"] = wt
             out.append(item)
 
         # Independent deliverable review assignments (direct, pool:review, or online standby fallback).
@@ -1893,6 +1963,9 @@ def inbox(database, actor, *, now: str | None = None):
                 "recommended_model": select_review_model(row["executor_model"], policy=rp),
                 "previous_reviews": prev,
             }
+            wt = worktrees.latest_task_worktree(conn, actor.workspace_id, row["task_id"])
+            if wt is not None:
+                r["worktree"] = wt
             out.append(r)
 
         # 3. Pending lightweight AI triage assignments (`workbench.triage`) for reviewers

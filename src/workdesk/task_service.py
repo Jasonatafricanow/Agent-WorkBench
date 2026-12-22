@@ -3454,14 +3454,39 @@ class _Batch:
             self.c.execute("UPDATE tasks SET next_action=? WHERE workspace_id=? AND id=?",
                            (next_act_dlv, self.ws, task["id"]))
             self.touched.setdefault(task["id"], task["version"])
+        raw_wt_ev = op.get("worktree_evidence")
+        wt_ev = raw_wt_ev if isinstance(raw_wt_ev, dict) else None
+        if wt_ev is not None:
+            raw_dirty = wt_ev.get("dirty_count")
+            if isinstance(raw_dirty, (int, float)) and not isinstance(raw_dirty, bool) and int(raw_dirty) > 0:
+                raise InvalidOperation(
+                    f"工作树存在 {int(raw_dirty)} 个未提交的脏文件，请先清理或提交后再交单",
+                    field="worktree_evidence",
+                )
         attachments = _normalize_attachments(op.get("attachments"), allow_paths=False)
         ev_after = {"deliverable_id": did, "title": title, "artifact_ref": artifact_ref,
                     "revision": revision, "status": "SUBMITTED", "kind": kind, "keep_open": bool(keep_open)}
         if executor_model:
             ev_after["executor_model"] = executor_model
+        if wt_ev is not None:
+            git_ev = {
+                k: wt_ev[k]
+                for k in (
+                    "repo_key", "branch_name", "base_sha", "head_sha",
+                    "remote_pushed_sha", "dirty_count", "diff_summary", "test_exit_code",
+                )
+                if k in wt_ev and wt_ev[k] not in (None, "")
+            }
+            if git_ev:
+                ev_after["git_evidence"] = git_ev
         if attachments:
             # Keep task_events.after_json lightweight so timeline() never loads base64 blobs.
             ev_after["attachment_count"] = len(attachments)
+        from . import worktrees
+        worktrees.mark_awaiting_review_conn(
+            self.c, self.ws, task["id"], executor_id=self.actor.principal_id,
+            evidence=wt_ev, now=self.now,
+        )
         ev_id = self.event(task["id"], "deliverable_submitted",
                            {"reason": summary or f"提交交付物：{title} (v{revision})", "source_ref": job["id"]},
                            evidence, after=ev_after)

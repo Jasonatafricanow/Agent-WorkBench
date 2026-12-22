@@ -3,7 +3,7 @@
 `src/workdesk/_resources/db/schema.sql` is the single bootstrap schema (`v1`),
 upgraded automatically by numbered, immutable SQL migrations in
 `src/workdesk/_resources/db/migrations/` tracked in `schema_migrations`
-(currently **Schema v32**, `0002`–`0032`, executed by `workdesk --db <path> migrate`
+(currently **Schema v33**, `0002`–`0033`, executed by `workdesk --db <path> migrate`
 or on server startup). `CREATE TABLE IF NOT EXISTS` does not upgrade a deployed table.
 
 **Single SQL source of truth:** Both source checkouts and installed wheels load

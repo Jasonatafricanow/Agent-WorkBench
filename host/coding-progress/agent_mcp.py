@@ -77,6 +77,36 @@ def server(agent):
         if any(pat in lowered for pat in _RAW_DUMP_PATTERNS):
             raise ValueError(f"{field_name} 严禁直接粘贴原始机器报错/堆栈/退出码，请先翻译为中文大白话说明原因与下一步。")
 
+    def _active_worktree_snapshot(config, *, push_remote: bool = False) -> dict | None:
+        wt_path = str(os.environ.get("WORKBENCH_WORKTREE_PATH") or "").strip()
+        if not wt_path:
+            return None
+        try:
+            import worktree
+        except ImportError:
+            return None
+        if not worktree.is_real_git_repo(wt_path):
+            return None
+        return worktree.snapshot_evidence(
+            wt_path,
+            base_sha=str(os.environ.get("WORKBENCH_WORKTREE_BASE_SHA") or "").strip(),
+            repo_key=str(os.environ.get("WORKBENCH_REPO_KEY") or "").strip(),
+            push_remote=push_remote,
+        )
+
+    def _assert_clean_worktree(config, *, action_label: str, push_remote: bool = False) -> dict | None:
+        snap = _active_worktree_snapshot(config, push_remote=push_remote)
+        if snap is None:
+            return None
+        if int(snap.get("dirty_count") or 0) > 0:
+            sample = "、".join((snap.get("dirty_files") or [])[:6])
+            raise ValueError(
+                f"当前任务 worktree（{snap.get('branch_name') or 'branch'}）存在 {snap['dirty_count']} 个未提交的脏文件"
+                + (f"：{sample}" if sample else "")
+                + f"；请先 git commit 或清理干净后再调用 {action_label}。"
+            )
+        return snap
+
     def native_session(value):
         key = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID", "agy": "AGY_SESSION_ID"}.get(agent)
         raw = value or (os.environ.get(key) if key else None)
@@ -500,6 +530,7 @@ def server(agent):
             if final:
                 _validate_handin_text(done, field_name="done", require_min_len=8)
                 _validate_handin_text(summary, field_name="summary", require_min_len=8)
+                _assert_clean_worktree(config, action_label="report_progress(final=True)", push_remote=False)
             uid = digest("checkpoint", agent, dest, session, checkpoint_id)
             details = [label + value.strip() for label, value in (
                 ("做了什么：", summary), ("为什么：", why), ("完成了什么：", done), ("遇到的困难：", difficulties),
@@ -745,6 +776,8 @@ def server(agent):
             )
         if summary.strip():
             _validate_handin_text(summary, field_name="summary", require_min_len=8)
+        auto_push = bool((config.get("wake_runner") or {}).get("worktree_auto_push", False))
+        wt_snap = _assert_clean_worktree(config, action_label="submit_deliverable", push_remote=auto_push)
         clean_kind = kind.strip().lower()
         key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, artifact_slot, clean_kind)[:32]
         payload = {
@@ -785,6 +818,18 @@ def server(agent):
         packed = _pack_attachments(attachments, config)
         if packed:
             payload["attachments"] = packed
+        if wt_snap is not None:
+            payload["worktree_evidence"] = {
+                "repo_key": wt_snap.get("repo_key") or "",
+                "branch_name": wt_snap.get("branch_name") or "",
+                "worktree_path": wt_snap.get("worktree_path") or "",
+                "base_sha": wt_snap.get("base_sha") or "",
+                "head_sha": wt_snap.get("head_sha") or "",
+                "remote_pushed_sha": wt_snap.get("remote_pushed_sha") or "",
+                "dirty_count": int(wt_snap.get("dirty_count") or 0),
+                "diff_summary": wt_snap.get("diff_summary") or "",
+                "diff_stat": wt_snap.get("diff_stat") or {},
+            }
         return http_call(config, agent, "submit_deliverable", payload)
 
     def _assert_file_transfer_allowed() -> None:

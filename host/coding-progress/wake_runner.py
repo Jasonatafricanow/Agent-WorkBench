@@ -700,6 +700,16 @@ def build_review_prompt(agent, job):
         lines.append(f"- **任务目标**: {job['goal']}")
     if job.get("done_summary"):
         lines.append(f"- **执行方自述摘要**: {sanitize_text(job['done_summary'], 1200)}")
+    wt = job.get("worktree") if isinstance(job.get("worktree"), dict) else None
+    if wt and wt.get("branch_name"):
+        wt_line = f"- **任务隔离分支**: `{wt['branch_name']}`"
+        if wt.get("base_sha") and wt.get("head_sha"):
+            wt_line += f"（`{wt['base_sha'][:10]}..{wt['head_sha'][:10]}`）"
+        if wt.get("diff_summary"):
+            wt_line += f" · {wt['diff_summary']}"
+        lines.append(wt_line)
+        if wt.get("worktree_path"):
+            lines.append(f"- **Worktree 路径**: `{wt['worktree_path']}`（请在此分支/目录下只读核验）")
     prev = rc.get("previous_reviews") or []
     if prev:
         last = prev[0]
@@ -891,6 +901,10 @@ def build_prompt(agent, job, config):
         lines.append(f"- **目标与说明**: {job['goal']}")
     if job.get("next_action"):
         lines.append(f"- **下一步要求**: {job['next_action']}")
+    wt = job.get("worktree") if isinstance(job.get("worktree"), dict) else None
+    if wt and wt.get("branch_name"):
+        lines.append(f"- **隔离分支 (Worktree)**: `{wt['branch_name']}`（工作目录 `{wt.get('worktree_path', '')}`）")
+        lines.append("  - 所有代码改动必须留在当前隔离分支内，交单（`submit_deliverable` / `report_progress(final=True)`）前务必 `git commit` 清理干净工作树；严禁直接合并或推送 `main`。")
     if chk:
         lines.append("")
         lines.append("### 上一棒交接书签（latest_checkpoint）")
@@ -1223,10 +1237,13 @@ def _is_full_access_enabled(config, agent_cfg, *, is_review):
     return bool(wr.get("full_access", False))
 
 
-def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None):
+def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None, cwd_override=None):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     matched_repo = _match_repo_from_job(job, roots) if roots else None
-    cwd = matched_repo or (roots[0] if roots else str(Path.home()))
+    if cwd_override and Path(cwd_override).is_dir():
+        cwd = str(Path(cwd_override))
+    else:
+        cwd = matched_repo or (roots[0] if roots else str(Path.home()))
     timeout_s = int(timeout_override) if timeout_override is not None else int(
         agent_cfg.get("timeout_seconds") or config.get("wake_runner", {}).get("timeout_seconds") or 900
     )
@@ -1240,7 +1257,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
         if is_review:
             settings_file = sd / f"agy-review-{agent}-settings.json"
-            scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
+            read_roots = list(dict.fromkeys([*roots, *([cwd] if cwd_override else [])]))
+            scoped_read = [f"read_file({p})" for r in read_roots for p in dict.fromkeys((r, Path(r).as_posix()))]
             mcp_allow = "mcp(workbench-review/*)" if agent == "reviewer" else "mcp(workbench-dev/*)"
             mcp_deny = ["mcp(workbench-dev/*)"] if agent == "reviewer" else []
             allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
@@ -1257,7 +1275,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             settings_file = sd / "agy-wake-settings.json"
             # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
             # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
-            scoped = [f"{tool}({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))
+            rw_roots = list(dict.fromkeys([*roots, *([cwd] if cwd_override else [])]))
+            scoped = [f"{tool}({p})" for r in rw_roots for p in dict.fromkeys((r, Path(r).as_posix()))
                       for tool in ("read_file", "write_file")]
             allow = agent_cfg.get("allow") or ["mcp(workbench-dev/*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
             deny = agent_cfg.get("deny") or ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
@@ -1307,7 +1326,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             model = agent_cfg.get("model")
         if model:
             cmd += ["--model", model]
-        add_dirs = [matched_repo] if (matched_repo and not agent_cfg.get("include_all_roots")) else roots[:4]
+        primary_dir = cwd if cwd_override else matched_repo
+        add_dirs = [primary_dir] if (primary_dir and not agent_cfg.get("include_all_roots")) else roots[:4]
         for r in add_dirs:
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
@@ -1341,7 +1361,8 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             job.get("task_id"), cwd, force_fresh=_should_start_fresh_session(job)
         )
         cmd += session_args
-        for r in roots[:4]:
+        add_claude_dirs = list(dict.fromkeys([*([cwd] if cwd_override else []), *roots[:4]]))[:5]
+        for r in add_claude_dirs:
             cmd += ["--add-dir", r]
         if model:
             cmd += ["--model", model]
@@ -2235,6 +2256,128 @@ def spawn_async(agent, assignment_id):
     )
 
 
+def _host_label(config):
+    import socket
+    return str((config or {}).get("label") or socket.gethostname()).strip()
+
+
+def _prepare_task_worktree(config, agent, job, agent_cfg, call, *, is_review_run=False):
+    """Pre-run hook: ensure isolated `1 Task = 1 Branch = 1 Worktree` (or bind read-only review worktree)."""
+    wr_cfg = (config or {}).get("wake_runner") or {}
+    if not wr_cfg.get("worktree_enabled", True):
+        return None
+    if job.get("origin") == "workbench.triage" or job.get("triage_context"):
+        return None
+    try:
+        import worktree
+    except ImportError:
+        return None
+
+    roots = [str(Path(r)) for r in ((config or {}).get("roots") or []) if Path(r).is_dir()]
+    job_wt = job.get("worktree") if isinstance(job.get("worktree"), dict) else {}
+
+    if is_review_run:
+        # Read-only reviewer: if the task's worktree exists locally inside authorized roots, point cwd directly to it.
+        wt_p = str(job_wt.get("worktree_path") or "").strip()
+        if wt_p and Path(wt_p).is_dir() and worktree.is_real_git_repo(wt_p):
+            wt_resolved = Path(wt_p).resolve()
+            if not roots or any(worktree._is_within(wt_resolved, r) for r in roots):
+                return {
+                    "is_review_wt": True,
+                    "repo_key": str(job_wt.get("repo_key") or ""),
+                    "branch_name": str(job_wt.get("branch_name") or ""),
+                    "worktree_path": str(wt_resolved),
+                    "base_sha": str(job_wt.get("base_sha") or ""),
+                    "head_sha": str(job_wt.get("head_sha") or ""),
+                }
+        return None
+
+    matched_repo = _match_repo_from_job(job, roots) if roots else None
+    if not matched_repo or not worktree.is_real_git_repo(matched_repo):
+        return None
+
+    host_id = _host_label(config)
+    same_host = (str(job_wt.get("host_id") or "").strip().lower() == host_id.lower()) if job_wt else False
+    expected_head = str(job_wt.get("head_sha") or "") if same_host else str(job_wt.get("remote_pushed_sha") or "")
+    remote_sha = str(job_wt.get("remote_pushed_sha") or "")
+    base_ref = str(job_wt.get("base_ref") or wr_cfg.get("worktree_base_ref") or "")
+    wt_root = agent_cfg.get("worktree_root") or wr_cfg.get("worktree_root") or config.get("worktree_root")
+    link_hooks = agent_cfg.get("worktree_link_hooks") or wr_cfg.get("worktree_link_hooks") or []
+
+    wt_info = worktree.ensure_worktree(
+        matched_repo,
+        job["task_id"],
+        base_ref=base_ref,
+        expected_head_sha=expected_head,
+        remote_pushed_sha=remote_sha,
+        worktree_root=wt_root,
+        roots=roots,
+        link_hooks=link_hooks,
+    )
+    wt_info["host_id"] = host_id
+    wt_info["is_review_wt"] = False
+    try:
+        call(config, agent, "worktree_sync", {
+            "task_id": job["task_id"],
+            "host_id": host_id,
+            "repo_key": wt_info["repo_key"],
+            "branch_name": wt_info["branch_name"],
+            "worktree_path": wt_info["worktree_path"],
+            "base_ref": wt_info["base_ref"],
+            "base_sha": wt_info["base_sha"],
+            "head_sha": wt_info["head_sha"],
+            "dirty_count": 0,
+            "state": "active",
+        })
+    except (TransportError, ValueError):
+        pass
+    return wt_info
+
+
+def _finalize_task_worktree(config, agent, job, wt_info, final_status, call):
+    """Post-run hook: capture mechanical git evidence and sync worktree state back to WorkBench SQL."""
+    if not wt_info or wt_info.get("is_review_wt"):
+        return None
+    try:
+        import worktree
+    except ImportError:
+        return None
+    wt_path = wt_info.get("worktree_path") or ""
+    if not wt_path or not worktree.is_real_git_repo(wt_path):
+        return None
+    wr_cfg = (config or {}).get("wake_runner") or {}
+    auto_push = bool(wr_cfg.get("worktree_auto_push", False))
+    try:
+        snap = worktree.snapshot_evidence(
+            wt_path,
+            base_sha=str(wt_info.get("base_sha") or ""),
+            repo_key=str(wt_info.get("repo_key") or ""),
+            push_remote=(auto_push and final_status == "completed"),
+        )
+    except Exception:
+        return None
+    next_state = "awaiting_review" if (final_status == "completed" and snap.get("clean")) else "active"
+    try:
+        call(config, agent, "worktree_sync", {
+            "task_id": job["task_id"],
+            "host_id": wt_info.get("host_id") or _host_label(config),
+            "repo_key": snap.get("repo_key") or wt_info.get("repo_key") or "",
+            "branch_name": snap.get("branch_name") or wt_info.get("branch_name") or "",
+            "worktree_path": snap.get("worktree_path") or wt_path,
+            "base_ref": wt_info.get("base_ref") or "",
+            "base_sha": wt_info.get("base_sha") or "",
+            "head_sha": snap.get("head_sha") or "",
+            "remote_pushed_sha": snap.get("remote_pushed_sha") or "",
+            "dirty_count": int(snap.get("dirty_count") or 0),
+            "diff_summary": snap.get("diff_summary") or "",
+            "diff_stat": snap.get("diff_stat") or {},
+            "state": next_state,
+        })
+    except (TransportError, ValueError):
+        pass
+    return snap
+
+
 def execute_assignment(agent, assignment_id, call=http_call):
     config = settings()
     if not is_runner_enabled(config, agent):
@@ -2310,19 +2453,76 @@ def execute_assignment(agent, assignment_id, call=http_call):
             )
             db.commit()
 
-        prompt = build_prompt(agent, job, config)
-        cmd, cwd, _ = build_command(agent, exe, prompt, config, job, agent_cfg, timeout_override=soft_s)
         is_review_run = (
             (job.get("origin") in ("workbench.review", "workbench.triage"))
             or bool(job.get("review_context"))
             or bool(job.get("triage_context"))
             or (agent == "reviewer")
         )
+        wt_info = None
+        try:
+            wt_info = _prepare_task_worktree(config, agent, job, agent_cfg, call, is_review_run=is_review_run)
+        except Exception as wt_exc:
+            err_msg = sanitize_text(str(wt_exc), 300)
+            host_id = _host_label(config)
+            try:
+                call(config, agent, "worktree_sync", {
+                    "task_id": job["task_id"],
+                    "host_id": host_id,
+                    "repo_key": str((job.get("worktree") or {}).get("repo_key") or job.get("project_title") or "repo"),
+                    "branch_name": str(getattr(wt_exc, "branch_name", "") or f"wb/t-{job['task_id']}"),
+                    "worktree_path": str(getattr(wt_exc, "worktree_path", "") or ""),
+                    "head_sha": str(getattr(wt_exc, "actual_head_sha", "") or ""),
+                    "state": "conflict",
+                    "last_error": err_msg,
+                })
+            except (TransportError, ValueError):
+                pass
+            try:
+                call(config, agent, "report", {
+                    "assignment_id": assignment_id,
+                    "idempotency_key": "wakerun-wt-conflict-" + digest(assignment_id)[:24],
+                    "text": f"【Worktree 冲突已停机保护】本机 {agent} 检测到任务隔离工作树异常，拒绝盲目覆盖：{err_msg}",
+                    "final": False,
+                    "failed": True,
+                    "exit_code": 2,
+                    "stop_reason": "worktree_conflict",
+                    "error_summary": err_msg,
+                })
+            except TransportError:
+                pass
+            with database(state_dir() / "outbox.sqlite") as db:
+                ensure_tables(db)
+                db.execute(
+                    "UPDATE wake_runs SET status='reported_fallback', finished_at=?, exit_code=2, summary=? WHERE assignment_id=?",
+                    (_utc_now(), err_msg, assignment_id),
+                )
+                db.commit()
+            return {"status": "worktree_conflict", "exit_code": 2, "summary": err_msg}
+
+        eff_job = dict(job)
+        if wt_info:
+            eff_job["worktree"] = {**(job.get("worktree") or {}), **wt_info}
+        prompt = build_prompt(agent, eff_job, config)
+        cmd, cwd, _ = build_command(
+            agent, exe, prompt, config, eff_job, agent_cfg,
+            timeout_override=soft_s,
+            cwd_override=(wt_info["worktree_path"] if wt_info else None),
+        )
+        wt_env = {}
+        if wt_info and not wt_info.get("is_review_wt"):
+            wt_env = {
+                "WORKBENCH_WORKTREE_PATH": str(wt_info["worktree_path"]),
+                "WORKBENCH_WORKTREE_BRANCH": str(wt_info["branch_name"]),
+                "WORKBENCH_WORKTREE_BASE_SHA": str(wt_info.get("base_sha") or ""),
+                "WORKBENCH_REPO_KEY": str(wt_info.get("repo_key") or ""),
+            }
         env = _build_child_env(
             agent_cfg,
             assignment_id=assignment_id,
             task_id=job["task_id"],
             is_review=is_review_run,
+            extra=wt_env or None,
         )
 
         # Report busy heartbeat right before starting the Run
@@ -2422,6 +2622,8 @@ def execute_assignment(agent, assignment_id, call=http_call):
         else:
             final_status = "reported_fallback"
 
+        wt_snap = _finalize_task_worktree(config, agent, job, wt_info, final_status, call)
+
         if still_open:
             norm_continue_stop = _normalize_continue_stop_reason(stop_reason) if wrapped_up_ok else None
             reason_tag = f" · reason={stop_reason}" if stop_reason else ""
@@ -2486,7 +2688,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 send_heartbeats(config, db=db, call=call, agent_filter=agent, status_override=next_status)
             except Exception:
                 pass
-        return {
+        out_res = {
             "status": final_status,
             "exit_code": exit_code,
             "still_open": still_open,
@@ -2494,6 +2696,9 @@ def execute_assignment(agent, assignment_id, call=http_call):
             "wrapped_up": wrapped_up_ok,
             "summary": clean_tail,
         }
+        if wt_snap is not None:
+            out_res["worktree"] = wt_snap
+        return out_res
     finally:
         _release_lock(lock)
         try:
@@ -2532,11 +2737,19 @@ def dispatch_pending(config=None, db=None, call=http_call, *, sync=False):
                 continue
             for job in jobs:
                 aid = job.get("assignment_id")
+                tid = job.get("task_id")
                 if not aid or aid in standing or job.get("status") != "pending":
                     continue
                 seen = conn.execute("SELECT status FROM wake_runs WHERE assignment_id=?", (aid,)).fetchone()
                 if seen:
                     continue
+                if tid:
+                    same_task_running = conn.execute(
+                        "SELECT 1 FROM wake_runs WHERE task_id=? AND status='running' LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if same_task_running:
+                        continue
                 if sync:
                     res = execute_assignment(agent, aid, call=call)
                     dispatched.append({"agent": agent, "assignment_id": aid, "result": res})
