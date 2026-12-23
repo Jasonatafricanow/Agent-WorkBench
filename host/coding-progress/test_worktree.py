@@ -170,6 +170,15 @@ class WorktreePhaseBTests(unittest.TestCase):
                 sources.project_file(str(p_self / "root_note.py"), str(p_self), [repo]),
                 ("service-core", "root_note.py"),
             )
+            # directory=True at worktree root must unwrap cleanly (used for Bash/TodoWrite checks)
+            self.assertEqual(
+                sources.project_file(str(pa), str(pa), [root], directory=True),
+                ("service-core", "."),
+            )
+            self.assertEqual(
+                sources.project_file(str(p_self), str(p_self), [repo], directory=True),
+                ("service-core", "."),
+            )
 
     def test_snapshot_evidence_dirty_gate_and_cross_device_remote_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,6 +298,16 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "dev-wip")
             _git(repo, "checkout", "main")
             _git(repo, "branch", "-d", "dev-wip")
+
+            # Refuses to merge onto detached HEAD
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "--detach", head_sha)
+            detached_res = worktree.merge_worktree(
+                repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1
+            )
+            self.assertFalse(detached_res["ok"])
+            self.assertEqual(detached_res["state"], "conflict")
+            _git(repo, "checkout", "main")
 
             merged = worktree.merge_worktree(
                 repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1

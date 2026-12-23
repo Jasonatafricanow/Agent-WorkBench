@@ -103,7 +103,8 @@ class HostLiveObservabilityTests(unittest.TestCase):
             f"p = subprocess.Popen({inner_cmd!r}, shell=True); "
             "time.sleep(6); p.terminate()"
         )
-        parent = subprocess.Popen([sys.executable, "-c", code])
+        popen_kw = {"start_new_session": True} if os.name != "nt" else {}
+        parent = subprocess.Popen([sys.executable, "-c", code], **popen_kw)
         try:
             detected = False
             child_cmd = ""
@@ -297,6 +298,16 @@ class HostLiveObservabilityTests(unittest.TestCase):
                                 }
                             }
                         ),
+                        json.dumps(
+                            {
+                                "payload": {
+                                    "info": {
+                                        "last_token_usage": {"total_tokens": 1111},
+                                        "model_context_window": 200000,
+                                    }
+                                }
+                            }
+                        ),
                     ]
                 ),
                 encoding="utf-8",
@@ -309,6 +320,16 @@ class HostLiveObservabilityTests(unittest.TestCase):
                             {
                                 "payload": {
                                     "item": {"type": "CommandExecution", "command": "pytest b"}
+                                }
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "payload": {
+                                    "info": {
+                                        "last_token_usage": {"total_tokens": 9999},
+                                        "model_context_window": 200000,
+                                    }
                                 }
                             }
                         ),
@@ -327,6 +348,26 @@ class HostLiveObservabilityTests(unittest.TestCase):
             self.assertIn("pytest a", res_a["last_action"])
             self.assertIn("pytest b", res_b["last_action"])
             self.assertEqual(res_c, {})
+
+            # _extract_cli_context_usage must also stay isolated per cwd/transcript_path
+            ctx_a = wake_runner._extract_cli_context_usage(
+                "codex", started, cwd=wt_a, home=root
+            )
+            ctx_b = wake_runner._extract_cli_context_usage(
+                "codex", started, cwd=wt_b, home=root
+            )
+            self.assertEqual(ctx_a.get("context_tokens"), 1111)
+            self.assertEqual(ctx_b.get("context_tokens"), 9999)
+
+            # POSIX _signal_posix_group_if_isolated must NEVER killpg caller's own PGID
+            with (
+                mock.patch.object(wake_runner.os, "name", "posix"),
+                mock.patch.object(wake_runner.os, "getpgid", return_value=4242, create=True),
+                mock.patch.object(wake_runner.os, "getpgrp", return_value=4242, create=True),
+                mock.patch.object(wake_runner.os, "killpg", create=True) as mock_killpg,
+            ):
+                self.assertFalse(wake_runner._signal_posix_group_if_isolated(999, 15))
+                mock_killpg.assert_not_called()
 
     def test_git_live_snapshot_on_real_temp_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,6 +448,16 @@ class HostLiveObservabilityTests(unittest.TestCase):
                     )
                 s3 = cmd3[cmd3.index("--settings") + 1]
                 self.assertTrue(Path(s3).is_file())
+                # Wrap-up command also isolates per assignment_id and scopes cwd reads
+                wt_cwd = str(st / "custom-wt")
+                wcmd, _ = wake_runner.build_wrapup_command(
+                    "agy", "agy.exe", "wrap", {"roots": []}, {"assignment_id": "aid-w1"},
+                    {}, wt_cwd, 60,
+                )
+                ws = wcmd[wcmd.index("--settings") + 1]
+                self.assertIn("run-settings", ws)
+                wdoc = json.loads(Path(ws).read_text(encoding="utf-8"))
+                self.assertIn(f"read_file({wt_cwd})", wdoc["permissions"]["allow"])
 
 
 if __name__ == "__main__":

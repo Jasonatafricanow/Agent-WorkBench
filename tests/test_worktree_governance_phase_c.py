@@ -256,6 +256,17 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         self.assertIn("wb:wt:am:dlv-88", cbs_dlv)
         self.assertIn("wb:wt:dc:task-88", cbs_dlv)
         self.assertIn("wb:fold", cbs_dlv)
+        # Escalated card (REVIEW_REQUIRED) omits wb:wt:am:* so user cannot hit invalid flow
+        m_esc = build_telegram_reply_markup({
+            "deliverable_id": "dlv-88",
+            "task_id": "task-88",
+            "verdict": "failed",
+            "escalated": True,
+            "worktree_branch": "wb/t-task-88",
+        })
+        cbs_esc = [btn["callback_data"] for row in m_esc["inline_keyboard"] for btn in row]
+        self.assertNotIn("wb:wt:am:dlv-88", cbs_esc)
+        self.assertIn("wb:wt:dc:task-88", cbs_esc)
         for row in m_dlv["inline_keyboard"]:
             for btn in row:
                 self.assertIsNone(_EMOJI_RE.search(btn["text"]))
@@ -492,6 +503,48 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         p_cf = patrol.patrol_workspace(self.f.db, "ws", now=self.now, auto_intervene=True)
         self.assertIn(tid1, {x["task_id"] for x in p_cf["worktrees"]["conflicts_notified"]})
 
+        # 3c. Resuming a DONE+conflict worktree reopens task to READY and enqueues a wake_event
+        req_reopen = Request(
+            self.f.base + "/v1/worktrees/request",
+            data=json.dumps({
+                "workspace_id": "ws",
+                "action": "resume",
+                "task_id": tid1,
+                "reason": "reopen DONE conflict",
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {'t' * 32}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req_reopen, timeout=10) as resp:
+            reopen_res = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(reopen_res["result"]["target_executor_id"], "dev-a")
+        self.assertEqual(self.f.q("SELECT state FROM tasks WHERE id=?", tid1)[0][0], "READY")
+        self.assertGreater(
+            self.f.q(
+                "SELECT COUNT(*) FROM wake_events WHERE task_id=? AND status='pending'", tid1
+            )[0][0],
+            0,
+        )
+
+        # 3d. Host-API-only app (owner_actor=None) resolves owner from SQL without 500
+        prev_owner = self.f.app.owner_actor
+        try:
+            self.f.app.owner_actor = None
+            st_no_own, _ = self._exec_post(self.tok_a, "/v1/executor/worktree_sync", {
+                "task_id": tid1,
+                "host_id": "Host-Alpha",
+                "repo_key": "Agent-WorkBench",
+                "branch_name": f"wb/t-{tid1}",
+                "head_sha": "e" * 40,
+                "state": "merged",
+            })
+            self.assertEqual(st_no_own, 200)
+        finally:
+            self.f.app.owner_actor = prev_owner
+
         # 4. Cross-host switch_host without remote_pushed_sha MUST be blocked (P1-2)
         st_blk, blk_res = self._mobile_post(
             "/api/mobile/action",
@@ -532,7 +585,35 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
             "active",
         )
 
-        # 4c. Once remote_pushed_sha is recorded, cross-host switch_host to dev-b succeeds
+        # 4c. Stale remote_pushed_sha (head != pushed) STILL blocks cross-host switch_host
+        self._exec_post(
+            self.tok_a,
+            "/v1/executor/worktree_sync",
+            {
+                "task_id": tid2,
+                "host_id": "Host-Alpha",
+                "repo_key": "Agent-WorkBench",
+                "branch_name": f"wb/t-{tid2}",
+                "head_sha": "d" * 40,
+                "remote_pushed_sha": "1" * 40,
+                "dirty_count": 0,
+                "state": "orphan_unknown",
+                "last_error": "租约失联",
+            },
+        )
+        st_stale, _ = self._mobile_post(
+            "/api/mobile/action",
+            {
+                "action": "worktree_action",
+                "wt_action": "switch_host",
+                "task_id": tid2,
+                "host_id": "Host-Alpha",
+                "target_executor_id": "dev-b",
+            },
+        )
+        self.assertEqual(st_stale, 400)
+
+        # Once remote_pushed_sha matches head_sha and tree is clean, cross-host switch succeeds
         self._exec_post(
             self.tok_a,
             "/v1/executor/worktree_sync",
@@ -543,6 +624,7 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
                 "branch_name": f"wb/t-{tid2}",
                 "head_sha": "d" * 40,
                 "remote_pushed_sha": "d" * 40,
+                "dirty_count": 0,
                 "state": "orphan_unknown",
                 "last_error": "租约失联",
             },

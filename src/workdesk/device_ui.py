@@ -211,9 +211,9 @@ def _render_fleet_cards_inner(fleet: dict) -> str:
 
 
 def _render_fleet_strip(fleet: dict) -> str:
-    if not (fleet.get("hosts") or []):
-        return ""
-    return f"<div id=wb-live-fleet class=fleet-strip>{_render_fleet_cards_inner(fleet)}</div>"
+    inner = _render_fleet_cards_inner(fleet)
+    hidden = "" if inner else " style='display:none'"
+    return f"<div id=wb-live-fleet class=fleet-strip{hidden}>{inner}</div>"
 
 
 def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
@@ -1159,7 +1159,10 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
           if (!r.ok) return;
           const d=await r.json();
           if (!d || !d.ok || !d.fragments) return;
-          if (fleetEl && typeof d.fragments.fleet==='string') fleetEl.innerHTML=d.fragments.fleet;
+          if (fleetEl && typeof d.fragments.fleet==='string') {{
+            fleetEl.innerHTML=d.fragments.fleet;
+            fleetEl.style.display=d.fragments.fleet ? '' : 'none';
+          }}
           if (typeof d.fragments.runs==='string') runsEl.innerHTML=d.fragments.runs;
           if (wtEl && typeof d.fragments.worktrees==='string') wtEl.innerHTML=d.fragments.worktrees;
           if (wtCountEl && typeof d.fragments.worktree_count==='string') {{

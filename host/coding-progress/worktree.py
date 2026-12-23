@@ -609,6 +609,15 @@ def merge_worktree(
     cur_br_res = _git_run(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
     cur_br = (cur_br_res.stdout or "").strip() if cur_br_res.returncode == 0 else ""
     eff_target = (target_branch or cur_br or "main").strip()
+    if not cur_br or cur_br == "HEAD" or eff_target == "HEAD":
+        return {
+            "ok": False,
+            "state": "conflict",
+            "error": (
+                "main repository checkout is on detached HEAD; "
+                "refusing to merge onto an unnamed commit"
+            ),
+        }
     if cur_br != eff_target:
         return {
             "ok": False,

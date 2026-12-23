@@ -1165,7 +1165,17 @@ def compute_three_stage_timeouts(config, agent_cfg, job=None):
     }
 
 
-def _extract_cli_context_usage(cli, started_epoch, *, log_path=None, session_id=None, home=None):
+def _extract_cli_context_usage(
+    cli,
+    started_epoch,
+    *,
+    log_path=None,
+    session_id=None,
+    home=None,
+    transcript_path=None,
+    cwd=None,
+    assignment_id=None,
+):
     """Extract real context token usage from Codex rollout logs or Claude main-turn transcripts."""
     base_home = Path(home) if home is not None else Path.home()
     cutoff = started_epoch - 5.0
@@ -1184,20 +1194,29 @@ def _extract_cli_context_usage(cli, started_epoch, *, log_path=None, session_id=
         return res
 
     if cli == "codex":
-        candidates = []
-        sess_root = base_home / ".codex" / "sessions"
-        if sess_root.is_dir():
-            for path in sess_root.glob("*/*/*/rollout-*.jsonl"):
-                try:
-                    st = path.stat()
-                    if st.st_mtime >= cutoff:
-                        candidates.append((st.st_mtime, path))
-                except OSError:
-                    continue
-        if log_path and Path(log_path).is_file():
-            candidates.append((started_epoch, Path(log_path)))
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _, path in candidates[:3]:
+        targets = []
+        if transcript_path and Path(transcript_path).is_file():
+            targets.append(Path(transcript_path))
+        else:
+            candidates = []
+            sess_root = base_home / ".codex" / "sessions"
+            if sess_root.is_dir():
+                for path in sess_root.glob("*/*/*/rollout-*.jsonl"):
+                    try:
+                        st = path.stat()
+                        if st.st_mtime >= cutoff:
+                            candidates.append((st.st_mtime, path))
+                    except OSError:
+                        continue
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            picked = _select_codex_rollout(
+                candidates, cwd=cwd, assignment_id=assignment_id, log_path=log_path
+            )
+            if picked is not None:
+                targets.append(picked)
+            elif log_path and Path(log_path).is_file():
+                targets.append(Path(log_path))
+        for path in targets:
             try:
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
@@ -1281,6 +1300,30 @@ def _is_full_access_enabled(config, agent_cfg, *, is_review):
     return bool(wr.get("full_access", False))
 
 
+def _write_agy_settings(sd: Path, settings_file: Path, payload: str, aid_raw: str, role_tag: str):
+    """Write isolated per-assignment agy settings and best-effort atomic legacy mirror."""
+    if aid_raw:
+        safe_aid = re.sub(r"[^A-Za-z0-9_.-]+", "_", aid_raw)[:64]
+        run_settings_dir = sd / "run-settings"
+        run_settings_dir.mkdir(parents=True, exist_ok=True)
+        effective = run_settings_dir / f"agy-{role_tag}-{safe_aid}.json"
+        effective.write_text(payload, encoding="utf-8")
+    else:
+        effective = settings_file
+    tmp_settings = settings_file.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
+    try:
+        tmp_settings.write_text(payload, encoding="utf-8")
+        os.replace(tmp_settings, settings_file)
+    except OSError:
+        try:
+            tmp_settings.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not aid_raw:
+            settings_file.write_text(payload, encoding="utf-8")
+    return effective
+
+
 def build_command(
     agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None, cwd_override=None
 ):
@@ -1345,28 +1388,10 @@ def build_command(
             indent=2,
         )
         aid_raw = str(job.get("assignment_id") or "").strip()
-        if aid_raw:
-            safe_aid = re.sub(r"[^A-Za-z0-9_.-]+", "_", aid_raw)[:64]
-            run_settings_dir = sd / "run-settings"
-            run_settings_dir.mkdir(parents=True, exist_ok=True)
-            role_tag = f"review-{agent}" if is_review else "wake"
-            effective_settings_file = run_settings_dir / f"agy-{role_tag}-{safe_aid}.json"
-            effective_settings_file.write_text(settings_payload, encoding="utf-8")
-        else:
-            effective_settings_file = settings_file
-        # Best-effort atomic mirror to legacy shared path so concurrent Windows runs never
-        # crash with WinError 32 while existing inspection tools stay compatible.
-        tmp_settings = settings_file.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
-        try:
-            tmp_settings.write_text(settings_payload, encoding="utf-8")
-            os.replace(tmp_settings, settings_file)
-        except OSError:
-            try:
-                tmp_settings.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if not aid_raw:
-                settings_file.write_text(settings_payload, encoding="utf-8")
+        role_tag = f"review-{agent}" if is_review else "wake"
+        effective_settings_file = _write_agy_settings(
+            sd, settings_file, settings_payload, aid_raw, role_tag
+        )
         if agent_cfg.get("protocol") == "acp" or agent_cfg.get("use_acp"):
             cmd = [exe, "acp", "--settings", str(effective_settings_file)]
             if full_access and not is_review:
@@ -1505,26 +1530,41 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
     full_access = False  # Hardcoded: wrap-up turns must never elevate permissions
     assert not full_access
     if cli == "agy":
-        settings_file = state_dir() / (f"agy-review-{agent}-wrapup-settings.json" if is_review else "agy-wrapup-settings.json")
-        scoped_read = [f"read_file({p})" for r in roots for p in dict.fromkeys((r, Path(r).as_posix()))]
         sd = state_dir()
+        settings_file = sd / (
+            f"agy-review-{agent}-wrapup-settings.json" if is_review else "agy-wrapup-settings.json"
+        )
+        read_roots = list(dict.fromkeys([*roots, *([str(cwd)] if cwd else [])]))
+        scoped_read = [
+            f"read_file({p})"
+            for r in read_roots
+            for p in dict.fromkeys((r, Path(r).as_posix()))
+        ]
         sd_reads = [f"read_file({p})" for p in dict.fromkeys((str(sd), sd.as_posix()))]
         if is_review and agent == "reviewer":
             allow = ["mcp(workbench-review/*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-dev/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY]
+            deny = [
+                "mcp(workbench-dev/*)", "write_file(*)",
+                "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY,
+            ]
         else:
             allow = ["mcp(workbench-dev/*)", "mcp(*)", *scoped_read, *sd_reads]
-            deny = ["mcp(workbench-review/*)", "write_file(*)", "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY]
-        settings_file.write_text(
-            json.dumps(
-                {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+            deny = [
+                "mcp(workbench-review/*)", "write_file(*)",
+                "read_file(*.dpapi)", "write_file(*.dpapi)", *_AGY_FILE_TRANSFER_DENY,
+            ]
+        payload = json.dumps(
+            {"enableTerminalSandbox": False, "permissions": {"allow": allow, "deny": deny}},
+            ensure_ascii=False,
+            indent=2,
         )
-        cmd = [exe, "-p", wrapup_prompt, "--output-format", "text",
-               "--print-timeout", f"{grace_seconds + 30}s", "--settings", str(settings_file)]
+        aid_raw = str(job.get("assignment_id") or "").strip()
+        role_tag = f"review-{agent}-wrapup" if is_review else "wrapup"
+        eff_wrap_settings = _write_agy_settings(sd, settings_file, payload, aid_raw, role_tag)
+        cmd = [
+            exe, "-p", wrapup_prompt, "--output-format", "text",
+            "--print-timeout", f"{grace_seconds + 30}s", "--settings", str(eff_wrap_settings),
+        ]
         if session_id:
             cmd += ["--resume", str(session_id)]
         if is_review:
@@ -1563,18 +1603,24 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
     raise ValueError(f"unsupported wake runner agent: {agent}")
 
 
+def _signal_posix_group_if_isolated(pid: int, sig: int) -> bool:
+    """Signal process group only when child runs in its own PGID (never self-kill caller)."""
+    if os.name == "nt" or not (hasattr(os, "killpg") and hasattr(os, "getpgid")):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == os.getpgrp():
+            return False
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
 def _terminate_process(proc):
     if proc is None or proc.poll() is not None:
         return
-    if os.name != "nt" and hasattr(os, "killpg"):
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-    else:
+    if not _signal_posix_group_if_isolated(proc.pid, signal.SIGTERM):
         try:
             proc.terminate()
         except OSError:
@@ -1593,11 +1639,9 @@ def _terminate_process(proc):
             )
         except (OSError, subprocess.SubprocessError):
             pass
-    elif hasattr(os, "killpg"):
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+    else:
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        _signal_posix_group_if_isolated(proc.pid, sigkill)
     try:
         proc.kill()
         proc.wait(timeout=3)
@@ -2014,7 +2058,14 @@ def _inspect_run_progress(
 
     last_ctx_tokens = int(state.get("context_tokens") or 0)
     usage = _extract_cli_context_usage(
-        cli, started_epoch, log_path=log_path, session_id=session_id, home=home
+        cli,
+        started_epoch,
+        log_path=log_path,
+        session_id=session_id,
+        home=home,
+        transcript_path=transcript_path,
+        cwd=cwd,
+        assignment_id=assignment_id,
     )
     ctx_tokens = int(usage.get("context_tokens") or last_ctx_tokens)
 
@@ -2794,6 +2845,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 loop_repeat_threshold=0,
                 idle_timeout_s=0,
                 phase="wrap_up",
+                base_sha=str((wt_info or {}).get("base_sha") or ""),
             )
             wrap_output = wrap_res["output_text"] or ""
             output_text = wrap_output or main_output

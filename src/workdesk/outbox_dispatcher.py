@@ -108,11 +108,17 @@ def _build_worktree_decision_markup(tid: str, fold_btn: dict) -> dict:
     }
 
 
-def _append_worktree_merge_row(rows: list, payload: dict, did: str, tid: str, tid_ok: bool) -> None:
-    if payload.get("worktree_branch") and len(f"wb:wt:am:{did}") <= 64:
-        wt_row = [{"text": "签收并合并", "callback_data": f"wb:wt:am:{did}"}]
-        if tid_ok and len(f"wb:wt:dc:{tid}") <= 64:
-            wt_row.append({"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"})
+def _append_worktree_merge_row(
+    rows: list, payload: dict, did: str, tid: str, tid_ok: bool, *, escalated: bool = False
+) -> None:
+    if not payload.get("worktree_branch"):
+        return
+    wt_row: list[dict] = []
+    if not escalated and len(f"wb:wt:am:{did}") <= 64:
+        wt_row.append({"text": "签收并合并", "callback_data": f"wb:wt:am:{did}"})
+    if tid_ok and len(f"wb:wt:dc:{tid}") <= 64:
+        wt_row.append({"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"})
+    if wt_row:
         rows.append(wt_row)
 
 
@@ -159,7 +165,7 @@ def build_telegram_reply_markup(
         if tid_ok:
             row1.append({"text": "打回返工", "callback_data": f"wb:tr:{tid}"})
         rows = [row1]
-        _append_worktree_merge_row(rows, payload, did, tid, tid_ok)
+        _append_worktree_merge_row(rows, payload, did, tid, tid_ok, escalated=escalated)
         if tid_ok:
             rows.append([
                 {"text": "写批示", "callback_data": f"wb:tn:{tid}"},

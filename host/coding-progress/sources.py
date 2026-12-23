@@ -152,14 +152,18 @@ def discover_repos(roots, limit=40):
     return found
 
 
-def _unwrap_worktree_rel(root: Path, relative: Path):
+def _unwrap_worktree_rel(root: Path, relative: Path, *, directory: bool = False):
     parts = relative.parts
-    if len(parts) < 3 or parts[0].casefold() != ".wb-worktrees":
+    if not parts or parts[0].casefold() != ".wb-worktrees":
         return None
     if len(parts) >= 4 and parts[2].startswith("t-"):
         return parts[1], parts[3:]
-    if parts[1].startswith("t-"):
+    if directory and len(parts) == 3 and parts[2].startswith("t-"):
+        return parts[1], ()
+    if len(parts) >= 3 and parts[1].startswith("t-"):
         return root.name, parts[2:]
+    if directory and len(parts) == 2 and parts[1].startswith("t-"):
+        return root.name, ()
     return None
 
 
@@ -177,7 +181,7 @@ def project_file(value, cwd, roots, *, directory=False):
         if not root:
             return None
         relative = path.relative_to(root)
-        unwrapped = _unwrap_worktree_rel(root, relative)
+        unwrapped = _unwrap_worktree_rel(root, relative, directory=directory)
         check_parts = unwrapped[1] if unwrapped else relative.parts
         if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in check_parts):
             return None
@@ -189,7 +193,7 @@ def project_file(value, cwd, roots, *, directory=False):
             wt_repo = unwrapped[0]
             if wt_repo in NON_REPO_NAMES or wt_repo.casefold() in EXCLUDED:
                 return None
-            return wt_repo, "/".join(check_parts)
+            return wt_repo, ("/".join(check_parts) if check_parts else ".")
         repo = path if directory else path.parent
         while repo != root and not (repo / ".git").exists():
             repo = repo.parent

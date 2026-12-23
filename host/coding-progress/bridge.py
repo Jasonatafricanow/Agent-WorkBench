@@ -853,15 +853,16 @@ def probe_deskflow_status():
 
 
 def _read_local_wake_runs(db, agent):
-    """Read running slots and latest run record for `agent` from local SQLite."""
+    """Read running slots, count, and latest run record for `agent` from local SQLite."""
     running_payload = []
     recent_run = None
+    running_count = 0
     try:
         has_tbl = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_runs'"
         ).fetchone()
         if not has_tbl:
-            return running_payload, recent_run
+            return running_payload, recent_run, running_count
         cols = {r[1] for r in db.execute("PRAGMA table_info(wake_runs)").fetchall()}
         has_pids = "worker_pid" in cols and "child_pid" in cols
         pid_cols = ", worker_pid, child_pid" if has_pids else ""
@@ -870,6 +871,7 @@ def _read_local_wake_runs(db, agent):
             "WHERE agent=? AND status='running' ORDER BY started_at DESC",
             (agent,),
         ).fetchall()
+        running_count = len(running_rows)
         for rrow in running_rows[:8]:
             entry = {
                 "assignment_id": rrow["assignment_id"],
@@ -889,7 +891,7 @@ def _read_local_wake_runs(db, agent):
             recent_run = dict(last_r)
     except sqlite3.Error:
         pass
-    return running_payload, recent_run
+    return running_payload, recent_run, running_count
 
 
 def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
@@ -934,13 +936,13 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
             max_conc = 1
         active_slots = 1 if (st == "busy" and act_aid) else 0
         if db is not None:
-            active_runs_payload, recent_run = _read_local_wake_runs(db, agent)
+            active_runs_payload, recent_run, running_count = _read_local_wake_runs(db, agent)
             if active_runs_payload:
                 if not status_override:
                     st = "busy"
                     act_aid = active_runs_payload[0]["assignment_id"]
                     act_tid = active_runs_payload[0]["task_id"]
-                active_slots = max(active_slots, len(active_runs_payload))
+                active_slots = max(active_slots, running_count)
         models_cat = discover_models_catalog(config, agent=agent)
         df_status = probe_deskflow_status()
         payload = {
