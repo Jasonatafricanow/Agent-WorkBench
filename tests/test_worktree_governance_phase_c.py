@@ -262,6 +262,13 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         self.assertIn(f"wb/t-{tid}", payload["text"])
 
     def test_web_devices_mobile_hub_accept_merge_switch_host_and_discard(self) -> None:
+        # Register heartbeats so dev-a belongs to Host-Alpha and dev-b to Host-Beta
+        self._exec_post(self.tok_a, "/v1/executor/heartbeat", {
+            "status": "idle", "wake_enabled": True, "hostname": "Host-Alpha",
+        })
+        self._exec_post(self.tok_b, "/v1/executor/heartbeat", {
+            "status": "idle", "wake_enabled": True, "hostname": "Host-Beta",
+        })
         tid1, aid1 = self._create_task("Mobile accept and merge feature", "pc-ui-1")
         tid2, _ = self._create_task("Orphan switch host feature", "pc-ui-2")
 
@@ -320,7 +327,8 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         self.assertEqual(dlv_item["worktree"]["branch_name"], f"wb/t-{tid1}")
         self.assertEqual(dlv_item["worktree"]["diff_stat"]["files_changed"], 2)
 
-        # 3. Mobile accept_and_merge accepts deliverable, closes task, AND sets merge_requested
+        # 3. Mobile accept_and_merge accepts deliverable & sets merge_requested,
+        #    deferring DONE until Host confirms state='merged' via worktree_sync.
         st_am, am_res = self._mobile_post("/api/mobile/action", {
             "action": "worktree_action",
             "wt_action": "accept_and_merge",
@@ -331,10 +339,83 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         self.assertEqual(st_am, 200)
         self.assertEqual(am_res["worktree"]["state"], "merge_requested")
         self.assertEqual(am_res["worktree"]["requested_action"], "merge_ff")
+        self.assertNotEqual(self.f.q("SELECT state FROM tasks WHERE id=?", tid1)[0][0], "DONE")
+        self.assertEqual(
+            self.f.q("SELECT status FROM deliverables WHERE id=?", dlv_item["id"])[0][0],
+            "ACCEPTED",
+        )
+        # Host executes merge and syncs state='merged' -> task auto-closes to DONE
+        st_mg, _ = self._exec_post(self.tok_a, "/v1/executor/worktree_sync", {
+            "task_id": tid1,
+            "host_id": "Host-Alpha",
+            "repo_key": "Agent-WorkBench",
+            "branch_name": f"wb/t-{tid1}",
+            "head_sha": "e" * 40,
+            "state": "merged",
+        })
+        self.assertEqual(st_mg, 200)
         self.assertEqual(self.f.q("SELECT state FROM tasks WHERE id=?", tid1)[0][0], "DONE")
-        self.assertEqual(self.f.q("SELECT status FROM deliverables WHERE id=?", dlv_item["id"])[0][0], "ACCEPTED")
 
-        # 4. Web /owner/ops switch_host reassigns orphan task to dev-b
+        # 3b. Conflict reported even on a DONE/accepted task MUST still surface patrol alert
+        st_cf, _ = self._exec_post(self.tok_a, "/v1/executor/worktree_sync", {
+            "task_id": tid1,
+            "host_id": "Host-Alpha",
+            "repo_key": "Agent-WorkBench",
+            "branch_name": f"wb/t-{tid1}",
+            "head_sha": "e" * 40,
+            "state": "conflict",
+            "last_error": "post-accept merge conflict",
+        })
+        self.assertEqual(st_cf, 200)
+        p_cf = patrol.patrol_workspace(self.f.db, "ws", now=self.now, auto_intervene=True)
+        self.assertIn(tid1, {x["task_id"] for x in p_cf["worktrees"]["conflicts_notified"]})
+
+        # 4. Cross-host switch_host without remote_pushed_sha MUST be blocked (P1-2)
+        st_blk, blk_res = self._mobile_post("/api/mobile/action", {
+            "action": "worktree_action",
+            "wt_action": "switch_host",
+            "task_id": tid2,
+            "host_id": "Host-Alpha",
+            "target_executor_id": "dev-b",
+        })
+        self.assertEqual(st_blk, 400)
+        self.assertEqual(blk_res["code"], "INVALID")
+        self.assertIn("remote_pushed_sha", blk_res["message"])
+
+        # 4b. /v1/worktrees/request supports Telegram `resume` (same-host) and resets orphan -> active
+        req_rs = Request(
+            self.f.base + "/v1/worktrees/request",
+            data=json.dumps({
+                "workspace_id": "ws",
+                "action": "resume",
+                "task_id": tid2,
+                "reason": "Telegram wb:wt:rs",
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {'t' * 32}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req_rs, timeout=10) as resp:
+            rs_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(rs_body["result"]["target_executor_id"], "dev-a")
+        self.assertEqual(
+            worktrees.list_task_worktrees(self.f.db, "ws", task_id=tid2)[0]["state"],
+            "active",
+        )
+
+        # 4c. Once remote_pushed_sha is recorded, cross-host switch_host to dev-b succeeds
+        self._exec_post(self.tok_a, "/v1/executor/worktree_sync", {
+            "task_id": tid2,
+            "host_id": "Host-Alpha",
+            "repo_key": "Agent-WorkBench",
+            "branch_name": f"wb/t-{tid2}",
+            "head_sha": "d" * 40,
+            "remote_pushed_sha": "d" * 40,
+            "state": "orphan_unknown",
+            "last_error": "租约失联",
+        })
         st_sw, loc_sw = self.f.post_form(self.f.form(
             back="/devices",
             action="worktree_action",
@@ -346,9 +427,46 @@ class WorktreeGovernancePhaseCTests(unittest.TestCase):
         self.assertEqual(st_sw, 303)
         self.assertIn("ok=", loc_sw)
         resp_row = self.f.q(
-            "SELECT current_executor_id FROM task_responsibilities WHERE task_id=? AND status='active'", tid2
+            "SELECT current_executor_id FROM task_responsibilities WHERE task_id=? AND status='active'",
+            tid2,
         )
         self.assertEqual(resp_row[0][0], "dev-b")
+
+        # 4d. /v1/worktrees/request supports deliverable_id-only accept_and_merge (wb:wt:am:<did>)
+        tid3, aid3 = self._create_task("Telegram accept merge via deliverable_id", "pc-ui-3")
+        self._exec_post(self.tok_a, "/v1/executor/claim", {"assignment_id": aid3, "idempotency_key": "c-ui-3"})
+        self._exec_post(self.tok_a, "/v1/executor/worktree_sync", {
+            "task_id": tid3, "host_id": "Host-Alpha", "repo_key": "Agent-WorkBench",
+            "branch_name": f"wb/t-{tid3}", "head_sha": "f" * 40, "state": "awaiting_review",
+        })
+        _, sub3 = self._exec_post(self.tok_a, "/v1/executor/submit_deliverable", {
+            "idempotency_key": "dlv-ui-3", "assignment_id": aid3,
+            "title": "TG deliverable", "artifact_ref": f"wb/t-{tid3}", "kind": "general",
+        })
+        did3 = sub3["result"]["deliverable_id"]
+        req_am = Request(
+            self.f.base + "/v1/worktrees/request",
+            data=json.dumps({
+                "workspace_id": "ws",
+                "action": "accept_and_merge",
+                "deliverable_id": did3,
+                "reason": "Telegram wb:wt:am",
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {'t' * 32}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req_am, timeout=10) as resp:
+            am3 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(am3["result"]["task_id"], tid3)
+        self.assertEqual(am3["result"]["worktree"]["state"], "merge_requested")
+
+        # 4e. /api/owner/live-fleet?fragments=1 returns unified SSR fragments including worktrees
+        live_frag = json.loads(self.f.get("/api/owner/live-fleet?fragments=1", self.f.owner_auth))
+        self.assertIn("fragments", live_frag)
+        self.assertIn(f"wb/t-{tid2}", live_frag["fragments"]["worktrees"])
 
         # 5. Web /owner/ops discard sets prune_requested with action='discard'
         st_dc, loc_dc = self.f.post_form(self.f.form(

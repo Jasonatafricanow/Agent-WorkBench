@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -401,7 +402,7 @@ def _summarize_stream_json_record(rec):
     return ""
 
 
-def _git_live_snapshot(cwd):
+def _git_live_snapshot(cwd, *, base_sha=""):
     """Collect lightweight working-tree truth (branch, HEAD sha, dirty count, diff stat) for live UI."""
     if not cwd or not Path(cwd).is_dir() or getattr(subprocess.run, "__module__", "") != "subprocess":
         return {}
@@ -423,9 +424,18 @@ def _git_live_snapshot(cwd):
         if st.returncode == 0:
             dirty_lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
             snap["dirty_count"] = len(dirty_lines)
-        ds = subprocess.run(["git", "diff", "--shortstat"], **kw)
-        if ds.returncode == 0 and ds.stdout.strip():
-            raw_ds = ds.stdout.strip()
+        raw_ds = ""
+        clean_base = str(base_sha or "").strip()
+        diff_cmds = (
+            [["git", "diff", "--shortstat", clean_base], ["git", "diff", "--shortstat"]]
+            if clean_base else [["git", "diff", "--shortstat", "HEAD"], ["git", "diff", "--shortstat"]]
+        )
+        for dcmd in diff_cmds:
+            ds = subprocess.run(dcmd, **kw)
+            if ds.returncode == 0 and ds.stdout.strip():
+                raw_ds = ds.stdout.strip()
+                break
+        if raw_ds:
             m_files = re.search(r"(\d+)\s+file", raw_ds)
             m_ins = re.search(r"(\d+)\s+insertion", raw_ds)
             m_del = re.search(r"(\d+)\s+deletion", raw_ds)
@@ -1287,10 +1297,7 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             ensure_ascii=False,
             indent=2,
         )
-        # Keep legacy path updated for backward compatibility & inspection, while isolating concurrent runs per assignment_id.
-        settings_file.write_text(settings_payload, encoding="utf-8")
         aid_raw = str(job.get("assignment_id") or "").strip()
-        effective_settings_file = settings_file
         if aid_raw:
             safe_aid = re.sub(r"[^A-Za-z0-9_.-]+", "_", aid_raw)[:64]
             run_settings_dir = sd / "run-settings"
@@ -1298,6 +1305,18 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             role_tag = f"review-{agent}" if is_review else "wake"
             effective_settings_file = run_settings_dir / f"agy-{role_tag}-{safe_aid}.json"
             effective_settings_file.write_text(settings_payload, encoding="utf-8")
+        else:
+            effective_settings_file = settings_file
+            tmp_settings = settings_file.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                tmp_settings.write_text(settings_payload, encoding="utf-8")
+                os.replace(tmp_settings, settings_file)
+            except OSError:
+                try:
+                    tmp_settings.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                settings_file.write_text(settings_payload, encoding="utf-8")
         if agent_cfg.get("protocol") == "acp" or agent_cfg.get("use_acp"):
             cmd = [exe, "acp", "--settings", str(effective_settings_file)]
             if full_access and not is_review:
@@ -1489,10 +1508,19 @@ def build_wrapup_command(agent, exe, wrapup_prompt, config, job, agent_cfg, cwd,
 def _terminate_process(proc):
     if proc is None or proc.poll() is not None:
         return
-    try:
-        proc.terminate()
-    except OSError:
-        pass
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=5)
         return
@@ -1506,6 +1534,11 @@ def _terminate_process(proc):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.SubprocessError):
+            pass
+    elif hasattr(os, "killpg"):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
             pass
     try:
         proc.kill()
@@ -1640,7 +1673,42 @@ def _parse_claude_live_progress(started_epoch, *, log_path=None, session_id=None
     }
 
 
-def _parse_codex_live_progress(started_epoch, *, log_path=None, home=None):
+def _codex_rollout_meta_match(path, *, cwd=None, assignment_id=None):
+    """Return ('match' | 'mismatch' | 'unknown') by inspecting a Codex rollout header."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return "unknown"
+    if assignment_id and str(assignment_id) in head:
+        return "match"
+    found_cwd = ""
+    for ln in head.splitlines()[:8]:
+        if not ln.startswith("{"):
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else rec
+        cand_cwd = payload.get("cwd") or rec.get("cwd")
+        if isinstance(cand_cwd, str) and cand_cwd.strip():
+            found_cwd = cand_cwd.strip()
+            break
+    if not cwd:
+        return "unknown"
+    norm_want = os.path.normcase(os.path.normpath(str(cwd).strip()))
+    if found_cwd:
+        norm_got = os.path.normcase(os.path.normpath(found_cwd))
+        return "match" if norm_got == norm_want else "mismatch"
+    return "unknown"
+
+
+def _parse_codex_live_progress(
+    started_epoch, *, log_path=None, cwd=None, assignment_id=None, home=None
+):
     """Extract live tool steps, focus, repeat streaks, and rollout size for Codex runs."""
     base_home = Path(home) if home is not None else Path.home()
     cutoff = started_epoch - 5.0
@@ -1655,7 +1723,20 @@ def _parse_codex_live_progress(started_epoch, *, log_path=None, home=None):
             except OSError:
                 continue
     candidates.sort(key=lambda item: item[0], reverse=True)
-    target = candidates[0][1] if candidates else None
+    target = None
+    if cwd or assignment_id:
+        fallback_unknown = None
+        for _, cand in candidates:
+            verdict = _codex_rollout_meta_match(cand, cwd=cwd, assignment_id=assignment_id)
+            if verdict == "match":
+                target = cand
+                break
+            if verdict == "unknown" and fallback_unknown is None:
+                fallback_unknown = cand
+        if target is None:
+            target = fallback_unknown
+    elif candidates:
+        target = candidates[0][1]
     if target is None and log_path and Path(log_path).is_file():
         target = Path(log_path)
     if target is None or not target.is_file():
@@ -1822,7 +1903,9 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=Non
                 recent_steps = parsed["recent_steps"]
             repeat_count = int(parsed.get("repeat_count") or 0)
     elif cli == "codex":
-        parsed = _parse_codex_live_progress(started_epoch, log_path=log_path, home=home)
+        parsed = _parse_codex_live_progress(
+            started_epoch, log_path=log_path, cwd=cwd, assignment_id=assignment_id, home=home
+        )
         if parsed:
             transcript_path = parsed.get("transcript_path") or transcript_path
             tr_size = int(parsed.get("transcript_size") or tr_size)
@@ -1854,7 +1937,7 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=Non
     git_snap = dict(state.get("git_snap") or {})
     last_git_mono = float(state.get("last_git_mono") or 0.0)
     if cwd and (not last_git_mono or (now_mono - last_git_mono) >= 15.0):
-        fresh_git = _git_live_snapshot(cwd)
+        fresh_git = _git_live_snapshot(cwd, base_sha=str(state.get("base_sha") or ""))
         if fresh_git:
             git_snap = fresh_git
         last_git_mono = now_mono
@@ -1908,6 +1991,7 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=Non
         "git_snap": git_snap,
         "git_sig": cur_git_sig,
         "last_git_mono": last_git_mono,
+        "base_sha": state.get("base_sha") or "",
     }
     telemetry = {
         "worker_pid": os.getpid(),
@@ -1951,6 +2035,7 @@ def _run_monitored_process(
     total_timeout_s=None,
     phase="main",
     progress_inspector=None,
+    base_sha="",
 ):
     """Run an agent CLI process with live Popen polling, telemetry heartbeats, loop/idle watchdog, and control pull."""
     # Backwards-compatibility shim: if a legacy unit test mocks subprocess.run directly, honor it.
@@ -2002,6 +2087,7 @@ def _run_monitored_process(
         "log_size": 0,
         "step_count": 0,
         "transcript_size": 0,
+        "base_sha": str(base_sha or ""),
     }
     if watch_state["cli"] == "claude" and isinstance(cmd, (list, tuple)):
         for flag in ("--session-id", "--resume"):
@@ -2022,15 +2108,17 @@ def _run_monitored_process(
             if phase == "wrap_up":
                 log_fp.write(b"\n--- [wake_runner] entering wrap_up grace turn ---\n")
                 log_fp.flush()
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            popen_kw = {
+                "cwd": cwd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fp,
+                "stderr": subprocess.STDOUT,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            }
+            if os.name != "nt":
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kw)
             try:
                 with database(state_dir() / "outbox.sqlite") as _pid_db:
                     ensure_tables(_pid_db)
@@ -2551,6 +2639,7 @@ def execute_assignment(agent, assignment_id, call=http_call):
             idle_timeout_s=idle_timeout_s,
             total_timeout_s=total_s,
             phase="main",
+            base_sha=str((wt_info or {}).get("base_sha") or ""),
         )
         exit_code = run_res["exit_code"]
         main_output = run_res["output_text"]

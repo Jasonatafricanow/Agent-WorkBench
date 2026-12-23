@@ -11,6 +11,7 @@ import {
   formatInboundText,
   openSpool,
   parseAcceptCallbackData,
+  parseWorktreeCallbackData,
   resolveAcceptDeliverableId,
 } from '../host/pi-workbot/intake-helpers.mjs';
 import { retryMemoryWrites } from '../host/pi-workbot/memory-retry.mjs';
@@ -169,4 +170,21 @@ test('pi-workbot one-click accept helpers build inline keyboard and resolve deli
   assert.equal(resolveAcceptDeliverableId('dlv-explicit extra', { deliverable_id: 'dlv-card' }), 'dlv-explicit');
   assert.equal(resolveAcceptDeliverableId('', { deliverable_id: 'dlv-card' }), 'dlv-card');
   assert.equal(resolveAcceptDeliverableId('', null), null);
+});
+
+test('pi-workbot parseWorktreeCallbackData parses accept_and_merge, resume, and discard', () => {
+  assert.deepEqual(
+    parseWorktreeCallbackData('wb:wt:am:dlv-1'),
+    { action: 'accept_and_merge', deliverable_id: 'dlv-1' },
+  );
+  assert.deepEqual(
+    parseWorktreeCallbackData('wb:wt:rs:t-1'),
+    { action: 'resume', task_id: 't-1' },
+  );
+  assert.deepEqual(
+    parseWorktreeCallbackData('wb:wt:dc:t-1'),
+    { action: 'discard', task_id: 't-1' },
+  );
+  assert.equal(parseWorktreeCallbackData('wb:wt:am:'), null);
+  assert.equal(parseWorktreeCallbackData('wb:other:1'), null);
 });

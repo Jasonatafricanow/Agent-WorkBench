@@ -4,15 +4,51 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import agent_mcp
 import bridge
 import sources
 import wake_runner
 import worktree
+
+
+def _load_agent_mcp():
+    try:
+        import agent_mcp as mod
+        return mod
+    except ModuleNotFoundError as exc:
+        if exc.name and not exc.name.startswith("mcp"):
+            raise
+
+        class _StubTool:
+            def __init__(self, fn):
+                self.fn = fn
+
+        class _StubFastMCP:
+            def __init__(self, name, instructions=""):
+                self.name = name
+                self.instructions = instructions
+                self._tool_manager = types.SimpleNamespace(_tools={})
+
+            def tool(self):
+                def _reg(fn):
+                    self._tool_manager._tools[fn.__name__] = _StubTool(fn)
+                    return fn
+                return _reg
+
+        mcp_pkg = types.ModuleType("mcp")
+        srv_pkg = types.ModuleType("mcp.server")
+        fast_mod = types.ModuleType("mcp.server.fastmcp")
+        fast_mod.FastMCP = _StubFastMCP
+        with mock.patch.dict(
+            sys.modules,
+            {"mcp": mcp_pkg, "mcp.server": srv_pkg, "mcp.server.fastmcp": fast_mod},
+        ):
+            import importlib
+            return importlib.import_module("agent_mcp")
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -118,6 +154,17 @@ class WorktreePhaseBTests(unittest.TestCase):
             (pa / ".env").write_text("TOKEN=x\n", encoding="utf-8")
             self.assertIsNone(sources.project_file(str(pa / ".env"), str(pa), [root]))
 
+            # Single-repo root config (`roots=[str(repo)]`) keeps `.wb-worktrees/<repo>/t-<slug>`
+            wt_self = worktree.ensure_worktree(repo, "task-self-root", roots=[str(repo)])
+            p_self = Path(wt_self["worktree_path"])
+            self.assertEqual(p_self.parent.name, "service-core")
+            self.assertEqual(p_self.parent.parent.name, worktree.WORKTREE_DIR_NAME)
+            (p_self / "root_note.py").write_text("OK = 1\n", encoding="utf-8")
+            self.assertEqual(
+                sources.project_file(str(p_self / "root_note.py"), str(p_self), [repo]),
+                ("service-core", "root_note.py"),
+            )
+
     def test_snapshot_evidence_dirty_gate_and_cross_device_remote_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -220,6 +267,17 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertFalse(blocked["ok"])
             self.assertEqual(blocked["state"], "conflict")
             (repo / "dirty_main.txt").unlink()
+
+            # Refuses to switch developer checkout away from another active branch
+            _git(repo, "checkout", "-b", "dev-wip")
+            wrong_br = worktree.merge_worktree(
+                repo, wt1["branch_name"], target_branch="main", mode="merge_ff", worktree_path=p1
+            )
+            self.assertFalse(wrong_br["ok"])
+            self.assertEqual(wrong_br["state"], "conflict")
+            self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "dev-wip")
+            _git(repo, "checkout", "main")
+            _git(repo, "branch", "-d", "dev-wip")
 
             merged = worktree.merge_worktree(repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1)
             self.assertTrue(merged["ok"])
@@ -390,17 +448,18 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertIn("1 files", wt_syncs[-1]["diff_summary"])
 
             # Verify agent_mcp anti-fake-done gate on the real worktree
+            agent_mcp_mod = _load_agent_mcp()
             wt_dir = Path(captured["wt_path"])
             (wt_dir / "dirty_leftover.py").write_text("DIRTY = 1\n", encoding="utf-8")
-            with mock.patch.object(agent_mcp, "settings", return_value=cfg), \
-                 mock.patch.object(agent_mcp, "state_dir", return_value=state), \
-                 mock.patch.object(agent_mcp, "http_call", side_effect=fake_call), \
+            with mock.patch.object(agent_mcp_mod, "settings", return_value=cfg), \
+                 mock.patch.object(agent_mcp_mod, "state_dir", return_value=state), \
+                 mock.patch.object(agent_mcp_mod, "http_call", side_effect=fake_call), \
                  mock.patch.dict(os.environ, {
                      "WORKBENCH_WORKTREE_PATH": str(wt_dir),
                      "WORKBENCH_WORKTREE_BASE_SHA": base_sha,
                      "WORKBENCH_REPO_KEY": "alpha-proj",
                  }):
-                mcp_srv = agent_mcp.server("agy")
+                mcp_srv = agent_mcp_mod.server("agy")
                 # Locate registered tools via FastMCP / MCPServer tool manager
                 tool_fn_dlv = mcp_srv._tool_manager._tools["submit_deliverable"].fn
                 tool_fn_rp = mcp_srv._tool_manager._tools["report_progress"].fn

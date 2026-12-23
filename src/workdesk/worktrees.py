@@ -592,6 +592,27 @@ def mark_awaiting_review_conn(
     )
 
 
+def mark_resumed_conn(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    task_id: str,
+    host_id: str,
+    *,
+    stamp: str,
+) -> bool:
+    """Reset an `orphan_unknown` or `conflict` worktree to `active` upon owner resume."""
+    if not has_task_worktrees_table(conn):
+        return False
+    cur = conn.execute(
+        """UPDATE task_worktrees
+           SET state='active', last_error='', updated_at=?
+           WHERE workspace_id=? AND task_id=? AND host_id=?
+             AND state IN ('orphan_unknown', 'conflict')""",
+        (stamp, workspace_id, task_id, host_id),
+    )
+    return cur.rowcount > 0
+
+
 def _enqueue_worktree_owner_notice(
     conn: sqlite3.Connection,
     *,
@@ -787,12 +808,12 @@ def reconcile_worktrees_for_patrol(
                 "previous_state": r["state"],
             })
 
-        # 3. Conflict worktrees -> deduped owner decision card
+        # 3. Conflict worktrees -> deduped owner decision card (even if task is DONE)
         conf_rows = conn.execute(
             """SELECT w.*, t.title AS task_title
                FROM task_worktrees w
                JOIN tasks t ON t.workspace_id=w.workspace_id AND t.id=w.task_id
-               WHERE w.workspace_id=? AND w.state='conflict' AND t.state NOT IN ('DONE','CANCELLED')""",
+               WHERE w.workspace_id=? AND w.state='conflict' AND t.state!='CANCELLED'""",
             (workspace_id,),
         ).fetchall()
         for r in conf_rows:

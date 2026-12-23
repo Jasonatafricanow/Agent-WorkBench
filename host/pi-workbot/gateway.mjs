@@ -12,7 +12,10 @@ import { pathToFileURL } from 'node:url';
 import { wb } from './workbench-client.mjs';
 import { createWorkbenchTools, retryMemoryWrites } from './tools.mjs';
 import { setTurn, clearTurn } from './turn-context.mjs';
-import { buildAcceptCardReplyMarkup, compactSpool as compactSpoolFile, extractAttachments, formatInboundText, parseAcceptCallbackData, resolveAcceptDeliverableId } from './intake-helpers.mjs';
+import {
+  buildAcceptCardReplyMarkup, compactSpool as compactSpoolFile, extractAttachments,
+  formatInboundText, parseAcceptCallbackData, parseWorktreeCallbackData, resolveAcceptDeliverableId,
+} from './intake-helpers.mjs';
 
 const RUNTIME = process.env.PI_RUNTIME || '/opt/pi-runtime';
 const require = createRequire(RUNTIME + '/package.json');
@@ -320,25 +323,73 @@ bot.command('accept', async ctx => {
 
 bot.on('callback_query:data', async ctx => {
   const deliverableId = parseAcceptCallbackData(ctx.callbackQuery?.data);
-  if (!deliverableId) return;
+  if (deliverableId) {
+    const chatId = ctx.callbackQuery?.message?.chat?.id || ctx.from?.id;
+    const cbId = ctx.callbackQuery?.id || String(ctx.update.update_id);
+    const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(ctx.from.id) };
+    try {
+      const out = await runOwnerAcceptConfirm({
+        identity,
+        updateId: `cb:${ctx.update.update_id}`,
+        chatId,
+        messageId: `cb:${cbId}`,
+        replyToMessageId: ctx.callbackQuery?.message?.message_id || null,
+        rawDeliverableId: deliverableId,
+        reason: 'Telegram 回调按钮一键确认收货并结案',
+      });
+      await ctx.answerCallbackQuery({ text: out.ok ? '已确认签收' : '签收未完成' }).catch(() => {});
+      if (chatId) await bot.api.sendMessage(chatId, out.message).catch(() => {});
+    } catch (error) {
+      await ctx.answerCallbackQuery({ text: '签收失败', show_alert: true }).catch(() => {});
+      if (chatId) await bot.api.sendMessage(chatId, '签收未完成：' + (error.message || error.code)).catch(() => {});
+    }
+    return;
+  }
+
+  const wtOp = parseWorktreeCallbackData(ctx.callbackQuery?.data);
+  if (!wtOp) return;
   const chatId = ctx.callbackQuery?.message?.chat?.id || ctx.from?.id;
   const cbId = ctx.callbackQuery?.id || String(ctx.update.update_id);
   const identity = { provider: 'telegram', bot_id: BOT_ID, external_user_id: String(ctx.from.id) };
+  const sourceRef = `tg://${BOT_ID}/${chatId}/cb:${cbId}`;
   try {
-    const out = await runOwnerAcceptConfirm({
-      identity,
-      updateId: `cb:${ctx.update.update_id}`,
-      chatId,
-      messageId: `cb:${cbId}`,
-      replyToMessageId: ctx.callbackQuery?.message?.message_id || null,
-      rawDeliverableId: deliverableId,
-      reason: 'Telegram 回调按钮一键确认收货并结案',
+    const intake = await wb('/v1/intake/inbound', {
+      platform: 'telegram',
+      bot_id: BOT_ID,
+      update_id: `cb:${ctx.update.update_id}`,
+      chat_id: String(chatId),
+      message_id: `cb:${cbId}`,
+      external_user_id: String(ctx.from.id),
+      raw_source_ref: sourceRef,
+      handled_inline: true,
+      reply_to_message_id: ctx.callbackQuery?.message?.message_id
+        ? String(ctx.callbackQuery.message.message_id)
+        : null,
     });
-    await ctx.answerCallbackQuery({ text: out.ok ? '已确认签收' : '签收未完成' }).catch(() => {});
-    if (chatId) await bot.api.sendMessage(chatId, out.message).catch(() => {});
+    if (intake.accepted && intake.wake_event_id) {
+      await wb('/v1/wake/settle', {
+        event_id: intake.wake_event_id,
+        status: 'completed',
+        run_ref: 'worktree-callback',
+      }).catch(() => {});
+      await wb('/v1/intake/finish', { inbox_id: intake.inbox_id, ok: true }).catch(() => {});
+    }
+    const res = await wb('/v1/worktrees/request', {
+      identity,
+      idempotency_key: `tg-wt:${BOT_ID}:${chatId}:${cbId}`,
+      action: wtOp.action,
+      task_id: wtOp.task_id || '',
+      deliverable_id: wtOp.deliverable_id || '',
+      reason: `Telegram 回调按钮触发 ${wtOp.action}`,
+    });
+    const msg = res?.message || `已下发工作树指令：${wtOp.action}`;
+    await ctx.answerCallbackQuery({ text: '指令已下发' }).catch(() => {});
+    if (chatId) await bot.api.sendMessage(chatId, msg).catch(() => {});
   } catch (error) {
-    await ctx.answerCallbackQuery({ text: '签收失败', show_alert: true }).catch(() => {});
-    if (chatId) await bot.api.sendMessage(chatId, '签收未完成：' + (error.message || error.code)).catch(() => {});
+    await ctx.answerCallbackQuery({ text: '操作未完成', show_alert: true }).catch(() => {});
+    if (chatId) {
+      await bot.api.sendMessage(chatId, '工作树操作失败：' + (error.message || error.code)).catch(() => {});
+    }
   }
 });
 

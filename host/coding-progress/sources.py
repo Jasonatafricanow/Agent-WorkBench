@@ -152,6 +152,17 @@ def discover_repos(roots, limit=40):
     return found
 
 
+def _unwrap_worktree_rel(root: Path, relative: Path):
+    parts = relative.parts
+    if len(parts) < 3 or parts[0].casefold() != ".wb-worktrees":
+        return None
+    if len(parts) >= 4 and parts[2].startswith("t-"):
+        return parts[1], parts[3:]
+    if parts[1].startswith("t-"):
+        return root.name, parts[2:]
+    return None
+
+
 def project_file(value, cwd, roots, *, directory=False):
     if not isinstance(value, str) or not value.strip():
         return None
@@ -166,21 +177,19 @@ def project_file(value, cwd, roots, *, directory=False):
         if not root:
             return None
         relative = path.relative_to(root)
-        # Unwrap `<root>/.wb-worktrees/<repo>/t-<task>/<file>` so edits in task worktrees map cleanly to `<repo>`.
-        if len(relative.parts) >= 4 and relative.parts[0].casefold() == ".wb-worktrees":
-            wt_repo_name = relative.parts[1]
-            sub_parts = relative.parts[3:]
-            if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in sub_parts):
-                return None
-            if not directory and path.suffix.lower() not in CODE and path.name not in ("Makefile", "Dockerfile", "CMakeLists.txt"):
-                return None
-            if wt_repo_name in NON_REPO_NAMES or wt_repo_name.casefold() in EXCLUDED:
-                return None
-            return wt_repo_name, "/".join(sub_parts)
-        if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in relative.parts):
+        unwrapped = _unwrap_worktree_rel(root, relative)
+        check_parts = unwrapped[1] if unwrapped else relative.parts
+        if any(p.casefold() in EXCLUDED or PRIVATE.search(p) for p in check_parts):
             return None
-        if not directory and path.suffix.lower() not in CODE and path.name not in ("Makefile", "Dockerfile", "CMakeLists.txt"):
+        if not directory and path.suffix.lower() not in CODE and path.name not in (
+            "Makefile", "Dockerfile", "CMakeLists.txt"
+        ):
             return None
+        if unwrapped:
+            wt_repo = unwrapped[0]
+            if wt_repo in NON_REPO_NAMES or wt_repo.casefold() in EXCLUDED:
+                return None
+            return wt_repo, "/".join(check_parts)
         repo = path if directory else path.parent
         while repo != root and not (repo / ".git").exists():
             repo = repo.parent

@@ -86,10 +86,11 @@ class HostLiveObservabilityTests(unittest.TestCase):
             self.assertEqual(hb_by_agent["agy"]["active_slots"], 1)
 
     def test_probe_child_tree_detects_real_spawned_subcommand(self):
-        # Parent spawns a nested shell -> child python sleeping briefly
+        # Pass a shell command string so cmd.exe (/c) and POSIX (/bin/sh -c) keep -c args intact.
+        inner_cmd = f'"{sys.executable}" -c "import time; time.sleep(6)"'
         code = (
-            "import subprocess, sys, time; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], shell=True); "
+            "import subprocess, time; "
+            f"p = subprocess.Popen({inner_cmd!r}, shell=True); "
             "time.sleep(6); p.terminate()"
         )
         parent = subprocess.Popen([sys.executable, "-c", code])
@@ -169,6 +170,36 @@ class HostLiveObservabilityTests(unittest.TestCase):
             self.assertIn("FileChange", tel_cx["recent_steps"])
             self.assertIn("executors.py", tel_cx["last_action"])
 
+    def test_codex_concurrent_rollouts_isolated_by_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            started = time.time() - 2.0
+            cx_dir = root / ".codex" / "sessions" / "2026" / "12" / "23"
+            cx_dir.mkdir(parents=True)
+            wt_a = str((root / "wt-a").resolve())
+            wt_b = str((root / "wt-b").resolve())
+            r_a = cx_dir / "rollout-a.jsonl"
+            r_b = cx_dir / "rollout-b.jsonl"
+            r_a.write_text("\n".join([
+                json.dumps({"type": "session_meta", "payload": {"cwd": wt_a}}),
+                json.dumps({"payload": {"item": {"type": "CommandExecution", "command": "pytest a"}}}),
+            ]), encoding="utf-8")
+            r_b.write_text("\n".join([
+                json.dumps({"type": "session_meta", "payload": {"cwd": wt_b}}),
+                json.dumps({"payload": {"item": {"type": "CommandExecution", "command": "pytest b"}}}),
+            ]), encoding="utf-8")
+            os.utime(r_a, (started + 1, started + 1))
+            os.utime(r_b, (started + 5, started + 5))
+
+            res_a = wake_runner._parse_codex_live_progress(started, cwd=wt_a, home=root)
+            res_b = wake_runner._parse_codex_live_progress(started, cwd=wt_b, home=root)
+            res_c = wake_runner._parse_codex_live_progress(
+                started, cwd=str((root / "wt-other").resolve()), home=root
+            )
+            self.assertIn("pytest a", res_a["last_action"])
+            self.assertIn("pytest b", res_b["last_action"])
+            self.assertEqual(res_c, {})
+
     def test_git_live_snapshot_on_real_temp_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "sample"
@@ -180,13 +211,23 @@ class HostLiveObservabilityTests(unittest.TestCase):
             (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
             subprocess.run(["git", "add", "app.py"], **kw)
             subprocess.run(["git", "commit", "-m", "init"], **kw)
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), text=True
+            ).strip()
             (repo / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
 
-            snap = wake_runner._git_live_snapshot(str(repo))
+            snap = wake_runner._git_live_snapshot(str(repo), base_sha=base_sha)
             self.assertEqual(snap["branch_name"], "wb/t-demo")
             self.assertTrue(len(snap["head_sha"]) >= 7)
             self.assertEqual(snap["dirty_count"], 1)
             self.assertIn("+1/-0", snap["diff_summary"])
+
+            # After git commit inside worktree, diff_summary stays non-empty against base_sha
+            subprocess.run(["git", "add", "app.py"], **kw)
+            subprocess.run(["git", "commit", "-m", "commit work"], **kw)
+            snap_post = wake_runner._git_live_snapshot(str(repo), base_sha=base_sha)
+            self.assertEqual(snap_post["dirty_count"], 0)
+            self.assertIn("+1/-0", snap_post["diff_summary"])
 
     def test_child_env_strips_paid_api_keys_and_isolates_concurrent_agy_settings(self):
         with mock.patch.dict(os.environ, {
@@ -217,6 +258,7 @@ class HostLiveObservabilityTests(unittest.TestCase):
                 self.assertNotEqual(s1, s2)
                 self.assertTrue(Path(s1).is_file())
                 self.assertTrue(Path(s2).is_file())
+                self.assertFalse((st / "agy-wake-settings.json").exists())
 
 
 if __name__ == "__main__":

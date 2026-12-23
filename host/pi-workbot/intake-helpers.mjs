@@ -98,3 +98,20 @@ export function resolveAcceptDeliverableId(matchText, replyContext) {
   const fromCard = String(replyContext?.deliverable_id || '').trim();
   return fromCard || null;
 }
+
+export function parseWorktreeCallbackData(data) {
+  const raw = String(data || '').trim();
+  if (raw.startsWith('wb:wt:am:')) {
+    const deliverableId = raw.slice('wb:wt:am:'.length).trim();
+    return deliverableId ? { action: 'accept_and_merge', deliverable_id: deliverableId } : null;
+  }
+  if (raw.startsWith('wb:wt:rs:')) {
+    const taskId = raw.slice('wb:wt:rs:'.length).trim();
+    return taskId ? { action: 'resume', task_id: taskId } : null;
+  }
+  if (raw.startsWith('wb:wt:dc:')) {
+    const taskId = raw.slice('wb:wt:dc:'.length).trim();
+    return taskId ? { action: 'discard', task_id: taskId } : null;
+  }
+  return null;
+}

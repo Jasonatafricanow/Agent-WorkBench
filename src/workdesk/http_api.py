@@ -40,7 +40,7 @@ from .outboxes import DeliveryOutbox, MemoryPointerQueue
 from .panel_base import base_path, url_for
 from .runtime_bridge import HostOutcome
 from .scheduler import fire_due, observe_watch
-from .storage import connect, utc_now
+from .storage import connect, utc_now, write_transaction
 from .task_service import SqliteTaskService, latest_done_summary
 
 
@@ -559,24 +559,250 @@ class WorkbenchApp:
     def _worktrees_request(self, body: dict, *, now: str) -> dict:
         ws = body.get("workspace_id")
         requested_by = str(body.get("requested_by") or "").strip()
+        source_prefix = "companion"
         if body.get("identity"):
             actor = self.actor(body)
             if actor.role != "owner":
                 raise Forbidden("only owner may request worktree merge or prune")
+            bot_id = str((body.get("identity") or {}).get("bot_id") or "companion").strip()
+            source_prefix = f"companion:{bot_id}"
             if not requested_by:
-                requested_by = actor.principal_id
+                requested_by = f"{source_prefix}:{actor.principal_id}"
+        act = str(body.get("action") or body.get("wt_action") or "").strip().lower()
+        if act in ("accept_and_merge", "resume", "switch_host"):
+            msg, detail = self._execute_owner_worktree_action(
+                task_id=str(body.get("task_id") or ""),
+                wt_action=act,
+                host_id=str(body.get("host_id") or ""),
+                deliverable_id=str(body.get("deliverable_id") or ""),
+                merge_mode=str(body.get("merge_mode") or "merge_ff").strip().lower(),
+                target_executor_id=str(body.get("target_executor_id") or ""),
+                allow_unpushed_reset=bool(body.get("allow_unpushed_reset")),
+                reason=str(body.get("reason") or ""),
+                source_prefix=source_prefix,
+                key=str(body.get("idempotency_key") or body.get("key") or ""),
+            )
+            return {"message": msg, **detail}
         return {
             "worktree": worktrees.request_worktree_action(
                 self.db,
                 ws,
                 task_id=str(body.get("task_id") or ""),
-                action=str(body.get("action") or ""),
+                action=act,
                 host_id=str(body.get("host_id") or ""),
                 requested_by=requested_by or "owner",
                 reason=str(body.get("reason") or ""),
                 now=now,
             )
         }
+
+    def _auto_close_task_after_worktree_merge(self, wt_row: dict[str, Any]) -> None:
+        if wt_row.get("state") != "merged":
+            return
+        ws = self.owner_actor.workspace_id
+        tid = str(wt_row.get("task_id") or "").strip()
+        if not tid:
+            return
+        with closing(connect(self.db)) as conn:
+            trow = conn.execute(
+                "SELECT state, version FROM tasks WHERE workspace_id=? AND id=?", (ws, tid)
+            ).fetchone()
+            if trow is None or trow["state"] in ("DONE", "CANCELLED"):
+                return
+            dlvs = conn.execute(
+                "SELECT status, keep_open FROM deliverables WHERE workspace_id=? AND task_id=?",
+                (ws, tid),
+            ).fetchall()
+        if not dlvs:
+            return
+        has_closable = any(
+            r["status"] == "ACCEPTED" and int(r["keep_open"] or 0) == 0 for r in dlvs
+        )
+        has_pending = any(r["status"] not in ("ACCEPTED", "REJECTED") for r in dlvs)
+        if not has_closable or has_pending:
+            return
+        head_tag = (wt_row.get("head_sha") or "merged")[:12]
+        try:
+            self.tasks.apply(
+                actor=self.owner_actor,
+                idempotency_key=f"wt-merged-close:{tid}:{head_tag}",
+                operations=[{
+                    "op": "transition",
+                    "task_id": tid,
+                    "expected_version": int(trow["version"]),
+                    "to": "DONE",
+                    "evidence_type": "verified_tool",
+                    "source_ref": (
+                        f"worktree:{wt_row.get('host_id', '')}:{wt_row.get('branch_name', '')}"
+                    ),
+                    "reason": f"Host ({wt_row.get('host_id')}) 已完成本地主干合并，自动结案",
+                }],
+            )
+        except WorkbenchError:
+            pass
+
+    def _owner_wt_accept_and_merge(
+        self,
+        *,
+        clean_tid: str,
+        clean_did: str,
+        host_id: str,
+        merge_mode: str,
+        reason: str,
+        source_prefix: str,
+        eff_key: str,
+        req_by: str,
+        now: str,
+    ) -> tuple[str, dict[str, Any]]:
+        ws = self.owner_actor.workspace_id
+        mode = merge_mode if merge_mode in ("merge_ff", "merge_squash") else "merge_ff"
+        with closing(connect(self.db)) as conn:
+            if clean_did:
+                drow = conn.execute(
+                    """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
+                       FROM deliverables d
+                       JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                       WHERE d.workspace_id=? AND d.id=?""",
+                    (ws, clean_did),
+                ).fetchone()
+            elif clean_tid:
+                drow = conn.execute(
+                    """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
+                       FROM deliverables d
+                       JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
+                       WHERE d.workspace_id=? AND d.task_id=?
+                         AND d.status NOT IN ('ACCEPTED','REJECTED')
+                       ORDER BY d.updated_at DESC LIMIT 1""",
+                    (ws, clean_tid),
+                ).fetchone()
+            else:
+                drow = None
+        if drow is not None:
+            clean_tid = clean_tid or str(drow["task_id"])
+            clean_did = str(drow["id"])
+            base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
+            if drow["status"] != "ACCEPTED":
+                self.tasks.apply(
+                    actor=self.owner_actor,
+                    idempotency_key=f"{source_prefix}:am:{eff_key}",
+                    operations=[{
+                        "op": "update_deliverable",
+                        "deliverable_id": clean_did,
+                        "task_id": clean_tid,
+                        "expected_version": int(drow["version"]),
+                        "status": "ACCEPTED",
+                        "reason": reason or "主人确认签收并授权合并工作树",
+                        **base,
+                    }],
+                )
+                self.sync_deliverable_decision_memory(
+                    self.owner_actor,
+                    deliverable_id=clean_did,
+                    task_id=clean_tid,
+                    decision="approved",
+                    reason=reason or "签收并授权合并工作树",
+                    idempotency_key=f"{source_prefix}:am-mem:{clean_did}:{eff_key}",
+                )
+        if not clean_tid:
+            raise InvalidOperation("task_id or deliverable_id is required", field="task_id")
+        wt = worktrees.request_worktree_action(
+            self.db,
+            ws,
+            task_id=clean_tid,
+            action=mode,
+            host_id=host_id,
+            requested_by=req_by,
+            reason=reason or "主人点击签收并合并",
+            now=now,
+        )
+        return f"已签收并下发合并指令（{wt['branch_name']} -> {wt['host_id']}，待合并后自动结案）", {
+            "worktree": wt,
+            "deliverable_id": clean_did or None,
+            "task_id": clean_tid,
+        }
+
+    def _owner_wt_reassign(
+        self,
+        *,
+        clean_tid: str,
+        wt_action: str,
+        target_executor_id: str,
+        allow_unpushed_reset: bool,
+        reason: str,
+        source_prefix: str,
+        eff_key: str,
+        now: str,
+    ) -> tuple[str, dict[str, Any]]:
+        ws = self.owner_actor.workspace_id
+        if not clean_tid:
+            raise InvalidOperation("task_id is required", field="task_id")
+        with closing(connect(self.db)) as conn:
+            enrolled = dict(executors.roster(conn, ws))
+            trow = conn.execute(
+                "SELECT state, version FROM tasks WHERE workspace_id=? AND id=?", (ws, clean_tid)
+            ).fetchone()
+            wt = worktrees.latest_task_worktree(conn, ws, clean_tid)
+            if trow is None:
+                raise NotFound("task not found")
+            target = target_executor_id.strip()
+            if wt_action == "resume" and not target:
+                if wt and wt.get("executor_id") and wt["executor_id"] in enrolled:
+                    target = str(wt["executor_id"])
+                elif wt and wt.get("host_id"):
+                    for eid in enrolled:
+                        if worktrees.resolve_executor_host_id(conn, ws, eid).lower() == str(wt["host_id"]).lower():
+                            target = eid
+                            break
+            if not target or target not in enrolled:
+                raise InvalidOperation("请选择目标在线执行 Agent", field="target_executor_id")
+            target_host = worktrees.resolve_executor_host_id(conn, ws, target)
+            is_cross_host = bool(
+                wt is not None
+                and wt.get("host_id")
+                and target_host.lower() != str(wt["host_id"]).lower()
+            )
+            if is_cross_host and not wt.get("remote_pushed_sha") and not allow_unpushed_reset:
+                raise InvalidOperation(
+                    f"工作树 {wt['branch_name']} 在 {wt['host_id']} 尚未推送至远端（无 remote_pushed_sha），"
+                    f"跨设备切换至 {target_host} 会丢失未推送提交；请在原设备重派续跑或勾选放弃未推改动",
+                    field="target_executor_id",
+                )
+        base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
+        ops: list[dict[str, Any]] = []
+        if trow["state"] in ("WAITING", "BLOCKED", "INBOX"):
+            ops.append({
+                "op": "transition",
+                "task_id": clean_tid,
+                "expected_version": int(trow["version"]),
+                "to": "READY",
+                "reason": reason or f"主人重派续跑至 {enrolled[target]}",
+                **base,
+            })
+        ops.append({
+            "op": "assign_responsibility",
+            "task_id": clean_tid,
+            "expected_version": int(trow["version"]),
+            "executor_id": target,
+            "work_class": executors.REPORT_WORK_CLASS,
+            "autonomy_level": "agent_bounded",
+            "allowed_actions": [],
+            "reason": reason or f"主人从工作树面板重派至 {enrolled[target]}",
+            **base,
+        })
+        self.tasks.apply(
+            actor=self.owner_actor,
+            idempotency_key=f"{source_prefix}:{wt_action}:{eff_key}",
+            operations=ops,
+        )
+        if wt is not None and not is_cross_host and wt.get("state") in ("orphan_unknown", "conflict"):
+            with write_transaction(self.db) as conn:
+                worktrees.mark_resumed_conn(conn, ws, clean_tid, wt["host_id"], stamp=now)
+        msg = (
+            f"已将任务重派至原设备 {enrolled[target]} 续跑"
+            if not is_cross_host
+            else f"已将任务切换并派单至 {enrolled[target]}，将按远端分支无缝续跑"
+        )
+        return msg, {"task_id": clean_tid, "target_executor_id": target}
 
     def _execute_owner_worktree_action(
         self,
@@ -587,6 +813,7 @@ class WorkbenchApp:
         deliverable_id: str = "",
         merge_mode: str = "merge_ff",
         target_executor_id: str = "",
+        allow_unpushed_reset: bool = False,
         reason: str = "",
         source_prefix: str = "owner-web",
         key: str = "",
@@ -599,116 +826,29 @@ class WorkbenchApp:
         clean_did = deliverable_id.strip()
 
         if wt_action == "accept_and_merge":
-            mode = merge_mode if merge_mode in ("merge_ff", "merge_squash") else "merge_ff"
-            with closing(connect(self.db)) as conn:
-                if clean_did:
-                    drow = conn.execute(
-                        """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
-                           FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
-                           WHERE d.workspace_id=? AND d.id=?""",
-                        (ws, clean_did),
-                    ).fetchone()
-                elif clean_tid:
-                    drow = conn.execute(
-                        """SELECT d.id, d.task_id, d.status, d.keep_open, t.version, t.state
-                           FROM deliverables d JOIN tasks t ON t.workspace_id=d.workspace_id AND t.id=d.task_id
-                           WHERE d.workspace_id=? AND d.task_id=? AND d.status NOT IN ('ACCEPTED','REJECTED')
-                           ORDER BY d.updated_at DESC LIMIT 1""",
-                        (ws, clean_tid),
-                    ).fetchone()
-                else:
-                    drow = None
-            if drow is not None:
-                clean_tid = clean_tid or str(drow["task_id"])
-                clean_did = str(drow["id"])
-                ops: list[dict[str, Any]] = []
-                base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
-                if drow["status"] != "ACCEPTED":
-                    ops.append({
-                        "op": "update_deliverable",
-                        "deliverable_id": clean_did,
-                        "task_id": clean_tid,
-                        "expected_version": int(drow["version"]),
-                        "status": "ACCEPTED",
-                        "reason": reason or "主人确认签收并授权合并工作树",
-                        **base,
-                    })
-                if int(drow["keep_open"] or 0) == 0 and drow["state"] not in ("DONE", "CANCELLED"):
-                    ops.append({
-                        "op": "transition",
-                        "task_id": clean_tid,
-                        "to": "DONE",
-                        "reason": reason or "主人确认签收并合并结案",
-                        **base,
-                    })
-                if ops:
-                    self.tasks.apply(actor=self.owner_actor, idempotency_key=f"{source_prefix}:am:{eff_key}", operations=ops)
-                    self.sync_deliverable_decision_memory(
-                        self.owner_actor,
-                        deliverable_id=clean_did,
-                        task_id=clean_tid,
-                        decision="approved",
-                        reason=reason or "签收并授权合并工作树",
-                        idempotency_key=f"{source_prefix}:am-mem:{clean_did}:{eff_key}",
-                    )
-            if not clean_tid:
-                raise InvalidOperation("task_id or deliverable_id is required", field="task_id")
-            wt = worktrees.request_worktree_action(
-                self.db,
-                ws,
-                task_id=clean_tid,
-                action=mode,
+            return self._owner_wt_accept_and_merge(
+                clean_tid=clean_tid,
+                clean_did=clean_did,
                 host_id=host_id,
-                requested_by=req_by,
-                reason=reason or "主人点击签收并合并",
+                merge_mode=merge_mode,
+                reason=reason,
+                source_prefix=source_prefix,
+                eff_key=eff_key,
+                req_by=req_by,
                 now=now,
             )
-            return f"已签收并下发合并指令（{wt['branch_name']} -> {wt['host_id']}）", {
-                "worktree": wt,
-                "deliverable_id": clean_did or None,
-                "task_id": clean_tid,
-            }
 
-        if wt_action == "switch_host":
-            if not clean_tid:
-                raise InvalidOperation("task_id is required", field="task_id")
-            target = target_executor_id.strip()
-            with closing(connect(self.db)) as conn:
-                enrolled = dict(executors.roster(conn, ws))
-                trow = conn.execute(
-                    "SELECT state, version FROM tasks WHERE workspace_id=? AND id=?", (ws, clean_tid)
-                ).fetchone()
-            if trow is None:
-                raise NotFound("task not found")
-            if not target or target not in enrolled:
-                raise InvalidOperation("请选择目标在线执行 Agent", field="target_executor_id")
-            base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
-            ops = []
-            if trow["state"] in ("WAITING", "BLOCKED", "INBOX"):
-                ops.append({
-                    "op": "transition",
-                    "task_id": clean_tid,
-                    "expected_version": int(trow["version"]),
-                    "to": "READY",
-                    "reason": reason or f"主人切换执行设备至 {enrolled[target]}",
-                    **base,
-                })
-            ops.append({
-                "op": "assign_responsibility",
-                "task_id": clean_tid,
-                "expected_version": int(trow["version"]),
-                "executor_id": target,
-                "work_class": executors.REPORT_WORK_CLASS,
-                "autonomy_level": "agent_bounded",
-                "allowed_actions": [],
-                "reason": reason or f"主人从工作树面板切换设备重派至 {enrolled[target]}",
-                **base,
-            })
-            self.tasks.apply(actor=self.owner_actor, idempotency_key=f"{source_prefix}:sw:{eff_key}", operations=ops)
-            return f"已将任务切换并派单至 {enrolled[target]}，将按远端分支无缝续跑", {
-                "task_id": clean_tid,
-                "target_executor_id": target,
-            }
+        if wt_action in ("switch_host", "resume"):
+            return self._owner_wt_reassign(
+                clean_tid=clean_tid,
+                wt_action=wt_action,
+                target_executor_id=target_executor_id,
+                allow_unpushed_reset=allow_unpushed_reset,
+                reason=reason,
+                source_prefix=source_prefix,
+                eff_key=eff_key,
+                now=now,
+            )
 
         if wt_action in ("merge_ff", "merge_squash", "prune", "discard"):
             if not clean_tid:
@@ -872,6 +1012,7 @@ class WorkbenchApp:
                 deliverable_id=(form.get("deliverable_id") or "").strip(),
                 merge_mode=(form.get("merge_mode") or "merge_ff").strip().lower(),
                 target_executor_id=(form.get("target_executor_id") or "").strip(),
+                allow_unpushed_reset=(form.get("allow_unpushed_reset") == "yes"),
                 reason=(form.get("reason") or "").strip()[:300],
                 source_prefix="owner-web",
                 key=(form.get("nonce") or "").strip() or f"wt-{uuid.uuid4().hex[:12]}",
@@ -1626,6 +1767,7 @@ class WorkbenchApp:
                 deliverable_id=str(body.get("deliverable_id") or "").strip(),
                 merge_mode=str(body.get("merge_mode") or "merge_ff").strip().lower(),
                 target_executor_id=str(body.get("target_executor_id") or body.get("executor_id") or "").strip(),
+                allow_unpushed_reset=bool(body.get("allow_unpushed_reset")),
                 reason=reason,
                 source_prefix="owner-mobile",
                 key=key,
@@ -3329,7 +3471,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                     return self._send(401 if not who_live else 403, {"ok": False, "code": "UNAUTHORIZED"})
                 try:
                     snap = executors.fleet_snapshot(app.db, app.owner_actor.workspace_id, now=app.clock())
-                    return self._send(200, {"ok": True, **snap})
+                    payload = {"ok": True, **snap}
+                    if "fragments=1" in query:
+                        from .device_ui import render_live_fragments
+                        payload["fragments"] = render_live_fragments(
+                            app.db, app.owner_actor.workspace_id, snap, csrf_value(app.owner_token)
+                        )
+                    return self._send(200, payload)
                 except WorkbenchError as exc:
                     return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
             if route not in ("/", "/dashboard", *pages) and not route.startswith("/task/"):
@@ -3738,6 +3886,9 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = executors.record_heartbeat(app.db, executor, body, now=app.clock())
                     elif action == "worktree_sync":
                         result = worktrees.sync_worktree(app.db, executor, body, now=app.clock())
+                        wt_row = result.get("worktree") if isinstance(result, dict) else None
+                        if isinstance(wt_row, dict) and wt_row.get("state") == "merged":
+                            app._auto_close_task_after_worktree_merge(wt_row)
                     elif action == "worktree_ops":
                         result = worktrees.list_pending_ops(
                             app.db, executor, host_id=str(body.get("host_id") or ""), now=app.clock()

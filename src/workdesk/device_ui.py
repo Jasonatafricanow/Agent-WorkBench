@@ -150,29 +150,38 @@ def _hb_badge(hb: dict | None, now: str, tz) -> str:
     return f"<span class='dot off'></span><span class=meta>离线 · 上次 {e(seen)}</span>"
 
 
-def _render_fleet_strip(fleet: dict) -> str:
+def _render_fleet_cards_inner(fleet: dict) -> str:
     hosts = fleet.get("hosts") or []
-    if not hosts:
-        return ""
     cards = []
     for h in hosts:
         fr = h.get("freshness") or "offline"
         dot_cls, fr_lbl = _FRESHNESS_LABELS.get(fr, ("off", "离线"))
-        age_str = f"{_fmt_seconds_brief(h.get('heartbeat_age_seconds'))}前" if h.get("heartbeat_age_seconds") is not None else "未上报"
-        wake_chip = "<span class='wd-chip ok'>⚡ 自动唤醒</span>" if h.get("wake_enabled") else "<span class=wd-chip>手动</span>"
+        hb_age = h.get("heartbeat_age_seconds")
+        age_str = f"{_fmt_seconds_brief(hb_age)}前" if hb_age is not None else "未上报"
+        wake_chip = (
+            "<span class='wd-chip ok'>⚡ 自动唤醒</span>"
+            if h.get("wake_enabled")
+            else "<span class=wd-chip>手动</span>"
+        )
         agent_chips = []
         for ag in (h.get("agents") or []):
             ag_fr = ag.get("freshness") or "offline"
-            ag_cls = "do" if ag.get("runner_status") == "busy" else ("ok" if ag_fr == "fresh" else ("warn" if ag_fr == "delayed" else ""))
+            ag_cls = (
+                "do" if ag.get("runner_status") == "busy"
+                else ("ok" if ag_fr == "fresh" else ("warn" if ag_fr == "delayed" else ""))
+            )
             ag_lbl = f"{ag.get('client') or ag.get('executor_id')}"
             if ag.get("active_run_count"):
                 ag_lbl += f" · {ag['active_run_count']}跑"
             agent_chips.append(f"<span class='wd-chip {ag_cls}'>{e(ag_lbl)}</span>")
-        repo_names = [r["name"] for r in (h.get("repos") or [])[:5] if r.get("name")]
-        repo_txt = ("仓库：" + "、".join(repo_names) + (f" +{len(h['repos']) - 5}" if len(h.get("repos") or []) > 5 else "")) if repo_names else "未上报本地仓库"
+        repos = h.get("repos") or []
+        repo_names = [r["name"] for r in repos[:5] if r.get("name")]
+        more_r = f" +{len(repos) - 5}" if len(repos) > 5 else ""
+        repo_txt = ("仓库：" + "、".join(repo_names) + more_r) if repo_names else "未上报本地仓库"
         cards.append(
             f"<div class='fleet-host {e(fr)}'>"
-            f"<div class=fleet-host-top><span><span class='dot {dot_cls}'></span>{e(h['label'])}</span>{wake_chip}</div>"
+            f"<div class=fleet-host-top><span><span class='dot {dot_cls}'></span>"
+            f"{e(h['label'])}</span>{wake_chip}</div>"
             f"<div class=fleet-host-meta><span>{e(fr_lbl)} ({e(age_str)})</span>"
             f"<span>槽位 {int(h.get('active_slots') or 0)}/{int(h.get('max_slots') or 1)}</span>"
             f"<span>活跃 Run {int(h.get('active_runs') or 0)}</span></div>"
@@ -180,7 +189,13 @@ def _render_fleet_strip(fleet: dict) -> str:
             f"<div class=meta style='font-size:11.5px'>{e(repo_txt)}</div>"
             f"</div>"
         )
-    return f"<div id=wb-live-fleet class=fleet-strip>{''.join(cards)}</div>"
+    return "".join(cards)
+
+
+def _render_fleet_strip(fleet: dict) -> str:
+    if not (fleet.get("hosts") or []):
+        return ""
+    return f"<div id=wb-live-fleet class=fleet-strip>{_render_fleet_cards_inner(fleet)}</div>"
 
 
 def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
@@ -275,23 +290,26 @@ def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -
     )
 
 
-def _render_live_runs_section(fleet: dict, csrf: str, exec_name_map: dict[str, str], tz) -> str:
+def _render_live_runs_inner(fleet: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
     runs = fleet.get("active_runs") or []
+    if not runs:
+        return "<p class=empty style='margin:0'>当前没有正在执行的活跃 Run，各机空闲待命中。</p>"
+    return "".join(_render_live_run_card(r, csrf, exec_name_map) for r in runs)
+
+
+def _render_live_runs_section(fleet: dict, csrf: str, exec_name_map: dict[str, str], tz) -> str:
     gen_local = _local(fleet.get("generated_at"), tz, "%H:%M:%S")
-    cards_html = (
-        "".join(_render_live_run_card(r, csrf, exec_name_map) for r in runs)
-        if runs else "<p class=empty style='margin:0'>当前没有正在执行的活跃 Run，各机空闲待命中。</p>"
-    )
+    cards_html = _render_live_runs_inner(fleet, csrf, exec_name_map)
     return (
-        f"<section class='viz-card ag-sec'>"
-        f"<div class=viz-head>"
-        f"<h2>实时进程与活跃 Run 看板</h2>"
-        f"<div class=live-toolbar>"
+        "<section class='viz-card ag-sec'>"
+        "<div class=viz-head>"
+        "<h2>实时进程与活跃 Run 看板</h2>"
+        "<div class=live-toolbar>"
         f"<span id=wb-live-ts>刷新于 {e(gen_local)}</span>"
-        f"<button type=button id=wb-live-toggle>实时刷新: 开</button>"
-        f"</div></div>"
+        "<button type=button id=wb-live-toggle>实时刷新: 开</button>"
+        "</div></div>"
         f"<div id=wb-live-runs class=live-board>{cards_html}</div>"
-        f"</section>"
+        "</section>"
     )
 
 
@@ -307,89 +325,143 @@ _WORKTREE_STATE_META = {
 }
 
 
-def _render_worktrees_section(fleet: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
+def _render_worktrees_inner(fleet: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
     wts = fleet.get("worktrees") or []
     if not wts:
-        body_html = "<p class=empty style='margin:0'>当前没有活跃或待合并的任务 Worktree。</p>"
-    else:
-        exec_opts = "".join(
-            f"<option value='{e(pid)}'>{e(lbl)}</option>"
-            for pid, lbl in sorted(exec_name_map.items(), key=lambda kv: kv[1])
+        return "<p class=empty style='margin:0'>当前没有活跃或待合并的任务 Worktree。</p>"
+    exec_opts = "".join(
+        f"<option value='{e(pid)}'>{e(lbl)}</option>"
+        for pid, lbl in sorted(exec_name_map.items(), key=lambda kv: kv[1])
+    )
+    cards: list[str] = []
+    for wt in wts:
+        st = wt.get("state") or "active"
+        cls, lbl = _WORKTREE_STATE_META.get(st, ("", st))
+        tid = wt["task_id"]
+        hid = wt["host_id"]
+        tlink = (
+            f"<a class=run-title href='{e(url_for('/task/' + tid))}'>"
+            f"{e(wt.get('task_title') or tid)}</a>"
         )
-        cards: list[str] = []
-        for wt in wts:
-            st = wt.get("state") or "active"
-            cls, lbl = _WORKTREE_STATE_META.get(st, ("", st))
-            tid = wt["task_id"]
-            hid = wt["host_id"]
-            tlink = f"<a class=run-title href='{e(url_for('/task/' + tid))}'>{e(wt.get('task_title') or tid)}</a>"
-            pushed_chip = "<span class='wd-chip ok'>已推远端</span>" if wt.get("remote_pushed_sha") else "<span class=wd-chip>仅本地分支</span>"
-            dirty_n = int(wt.get("dirty_count") or 0)
-            dirty_chip = f"<span class='wd-chip warn'>{dirty_n} 处未提交</span>" if dirty_n else "<span class='wd-chip ok'>工作树干净</span>"
-            diff_sum = wt.get("diff_summary") or ""
-            diff_chip = f"<span class=wd-chip>{e(diff_sum)}</span>" if diff_sum else ""
+        pushed_chip = (
+            "<span class='wd-chip ok'>已推远端</span>"
+            if wt.get("remote_pushed_sha")
+            else "<span class=wd-chip>仅本地分支</span>"
+        )
+        dirty_n = int(wt.get("dirty_count") or 0)
+        dirty_chip = (
+            f"<span class='wd-chip warn'>{dirty_n} 处未提交</span>"
+            if dirty_n
+            else "<span class='wd-chip ok'>工作树干净</span>"
+        )
+        diff_sum = wt.get("diff_summary") or ""
+        diff_chip = f"<span class=wd-chip>{e(diff_sum)}</span>" if diff_sum else ""
 
-            actions: list[str] = []
-            if st in ("awaiting_review", "active"):
-                actions.append(
-                    _post(csrf, "/devices", "<button type=submit class=primary>签收并合并</button>",
-                          action="worktree_action", task_id=tid, host_id=hid, wt_action="accept_and_merge", merge_mode="merge_ff")
+        actions: list[str] = []
+        if st in ("awaiting_review", "active"):
+            actions.append(
+                _post(
+                    csrf, "/devices", "<button type=submit class=primary>签收并合并</button>",
+                    action="worktree_action", task_id=tid, host_id=hid,
+                    wt_action="accept_and_merge", merge_mode="merge_ff",
                 )
-                actions.append(
-                    _post(csrf, "/devices", "<button type=submit>Squash 合并</button>",
-                          action="worktree_action", task_id=tid, host_id=hid, wt_action="merge_squash")
+            )
+            actions.append(
+                _post(
+                    csrf, "/devices", "<button type=submit>Squash 合并</button>",
+                    action="worktree_action", task_id=tid, host_id=hid,
+                    wt_action="merge_squash",
                 )
-            elif st == "merged":
-                actions.append(
-                    _post(csrf, "/devices", "<button type=submit>立即清理</button>",
-                          action="worktree_action", task_id=tid, host_id=hid, wt_action="prune")
+            )
+        elif st == "merged":
+            actions.append(
+                _post(
+                    csrf, "/devices", "<button type=submit>立即清理</button>",
+                    action="worktree_action", task_id=tid, host_id=hid, wt_action="prune",
                 )
-            elif st in ("orphan_unknown", "conflict") and exec_opts:
-                actions.append(
-                    "<details class=inline-confirm><summary>切换设备续跑</summary>"
-                    + _post(
-                        csrf, "/devices",
-                        f"<select name=target_executor_id>{exec_opts}</select><button type=submit class=primary>重派</button>",
-                        action="worktree_action", task_id=tid, host_id=hid, wt_action="switch_host",
-                    )
-                    + "</details>"
+            )
+        elif st in ("orphan_unknown", "conflict") and exec_opts:
+            unpushed_chk = (
+                ""
+                if wt.get("remote_pushed_sha")
+                else "<label><input type=checkbox name=allow_unpushed_reset value=yes> 放弃未推改动</label>"
+            )
+            actions.append(
+                "<details class=inline-confirm><summary>切换设备续跑</summary>"
+                + _post(
+                    csrf, "/devices",
+                    f"<select name=target_executor_id>{exec_opts}</select>{unpushed_chk}"
+                    "<button type=submit class=primary>重派</button>",
+                    action="worktree_action", task_id=tid, host_id=hid, wt_action="switch_host",
                 )
-            if st not in ("prune_requested", "pruned"):
-                actions.append(
-                    "<details class=inline-confirm><summary>丢弃工作树</summary>"
-                    + _post(csrf, "/devices", "<button type=submit class=danger>确认丢弃</button>",
-                            action="worktree_action", task_id=tid, host_id=hid, wt_action="discard")
-                    + "</details>"
+                + "</details>"
+            )
+        if st not in ("prune_requested", "pruned"):
+            actions.append(
+                "<details class=inline-confirm><summary>丢弃工作树</summary>"
+                + _post(
+                    csrf, "/devices", "<button type=submit class=danger>确认丢弃</button>",
+                    action="worktree_action", task_id=tid, host_id=hid, wt_action="discard",
                 )
-            act_html = f"<div class=run-actions>{''.join(actions)}</div>" if actions else ""
+                + "</details>"
+            )
+        act_html = f"<div class=run-actions>{''.join(actions)}</div>" if actions else ""
 
-            err_html = f"<div class=run-focus><span class='wd-chip bad'>{e(wt['last_error'])}</span></div>" if wt.get("last_error") else ""
-            dstat = wt.get("diff_stat") if isinstance(wt.get("diff_stat"), dict) else {}
-            stat_txt = str(dstat.get("stat_text") or "").strip()
-            files_list = dstat.get("files") if isinstance(dstat.get("files"), list) else []
-            drawer_body = stat_txt or ("\n".join(str(f) for f in files_list))
-            drawer_html = (
-                f"<details class='ag-fold wb-tail-fold'><summary>Diff 摘要抽屉{(' · ' + e(diff_sum)) if diff_sum else ''}</summary>"
-                f"<pre class=run-tail>{e(drawer_body)}</pre></details>"
-                if drawer_body else ""
-            )
-            card_cls = "state-stalled" if st in ("orphan_unknown", "conflict") else ("state-subproc" if st in ("awaiting_review", "merged") else "state-working")
-            cards.append(
-                f"<div class='run-card {card_cls}'>"
-                f"<div class=run-head>"
-                f"<span class='wd-chip {cls}'>{e(lbl)}</span>{tlink}"
-                f"<span class=wd-chip>{e(hid)}</span><span class=wd-chip>{e(wt['repo_key'])}</span>"
-                f"<span class=wd-chip>⎇ {e(wt['branch_name'])}</span>{pushed_chip}{dirty_chip}{diff_chip}{act_html}"
-                f"</div>{err_html}{drawer_html}</div>"
-            )
-        body_html = "".join(cards)
+        err_html = (
+            f"<div class=run-focus><span class='wd-chip bad'>{e(wt['last_error'])}</span></div>"
+            if wt.get("last_error")
+            else ""
+        )
+        dstat = wt.get("diff_stat") if isinstance(wt.get("diff_stat"), dict) else {}
+        stat_txt = str(dstat.get("stat_text") or "").strip()
+        files_list = dstat.get("files") if isinstance(dstat.get("files"), list) else []
+        drawer_body = stat_txt or ("\n".join(str(f) for f in files_list))
+        diff_tail = f" · {e(diff_sum)}" if diff_sum else ""
+        drawer_html = (
+            f"<details class='ag-fold wb-tail-fold'><summary>Diff 摘要抽屉{diff_tail}</summary>"
+            f"<pre class=run-tail>{e(drawer_body)}</pre></details>"
+            if drawer_body
+            else ""
+        )
+        card_cls = (
+            "state-stalled" if st in ("orphan_unknown", "conflict")
+            else ("state-subproc" if st in ("awaiting_review", "merged") else "state-working")
+        )
+        cards.append(
+            f"<div class='run-card {card_cls}'>"
+            f"<div class=run-head>"
+            f"<span class='wd-chip {cls}'>{e(lbl)}</span>{tlink}"
+            f"<span class=wd-chip>{e(hid)}</span><span class=wd-chip>{e(wt['repo_key'])}</span>"
+            f"<span class=wd-chip>⎇ {e(wt['branch_name'])}</span>"
+            f"{pushed_chip}{dirty_chip}{diff_chip}{act_html}"
+            f"</div>{err_html}{drawer_html}</div>"
+        )
+    return "".join(cards)
+
+
+def _render_worktrees_section(fleet: dict, csrf: str, exec_name_map: dict[str, str]) -> str:
+    wts = fleet.get("worktrees") or []
+    body_html = _render_worktrees_inner(fleet, csrf, exec_name_map)
     return (
         "<section class='viz-card ag-sec'>"
         "<div class=viz-head><h2>任务 Worktree 隔离与合并看板</h2>"
-        f"<span class=viz-sub>共 {len(wts)} 个隔离工作树</span></div>"
+        f"<span id=wb-live-wt-count class=viz-sub>共 {len(wts)} 个隔离工作树</span></div>"
         f"<div id=wb-live-worktrees class=live-board>{body_html}</div>"
         "</section>"
     )
+
+
+def render_live_fragments(db, workspace_id: str, fleet: dict, csrf: str) -> dict[str, str]:
+    """Render SSR inner HTML fragments for `/api/owner/live-fleet?fragments=1` (SSOT with `/devices`)."""
+    with closing(connect(db)) as conn:
+        exec_name_map = {pid: _clean_display_name(nm) for pid, nm in roster(conn, workspace_id)}
+    wts = fleet.get("worktrees") or []
+    return {
+        "fleet": _render_fleet_cards_inner(fleet),
+        "runs": _render_live_runs_inner(fleet, csrf, exec_name_map),
+        "worktrees": _render_worktrees_inner(fleet, csrf, exec_name_map),
+        "worktree_count": f"共 {len(wts)} 个隔离工作树",
+    }
 
 
 def _wake_badge(hb: dict | None) -> str:
@@ -996,10 +1068,9 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
     )
 
     live_endpoint = url_for("/api/owner/live-fleet")
-    ops_endpoint = url_for("/owner/ops")
-    task_prefix = url_for("/task/")
     body.append(f"""<script>
-    const field=document.getElementById('device-request'), clients=document.getElementById('device-clients'),
+    const field=document.getElementById('device-request'),
+          clients=document.getElementById('device-clients'),
           choose=document.getElementById('device-choose');
     field.addEventListener('input', () => {{
       clients.replaceChildren(); choose.value='';
@@ -1014,13 +1085,11 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
       }} catch {{ /* Keep the user's input editable while they paste. */ }}
     }});
     (() => {{
-      const liveUrl={json.dumps(live_endpoint)};
-      const opsUrl={json.dumps(ops_endpoint)};
-      const taskPrefix={json.dumps(task_prefix)};
-      const csrfVal={json.dumps(csrf)};
+      const liveUrl={json.dumps(live_endpoint)}+'?fragments=1';
       const runsEl=document.getElementById('wb-live-runs');
       const fleetEl=document.getElementById('wb-live-fleet');
       const wtEl=document.getElementById('wb-live-worktrees');
+      const wtCountEl=document.getElementById('wb-live-wt-count');
       const tsEl=document.getElementById('wb-live-ts');
       const toggleBtn=document.getElementById('wb-live-toggle');
       if (!runsEl || !toggleBtn) return;
@@ -1030,78 +1099,26 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
         toggleBtn.textContent=enabled ? '实时刷新: 开' : '实时刷新: 暂停';
         if (enabled) pollOnce();
       }});
-      const esc=(s)=>String(s||'').replace(/[&<>\"']/g,(c)=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[c]));
-      const fmtSec=(n)=>{{
-        if (n===null||n===undefined) return '—';
-        const s=Math.max(0,parseInt(n,10)||0);
-        if (s<60) return s+'s';
-        if (s<3600) return Math.floor(s/60)+'m'+String(s%60).padStart(2,'0')+'s';
-        return Math.floor(s/3600)+'h'+String(Math.floor((s%3600)/60)).padStart(2,'0')+'m';
-      }};
-      const stateMeta={{
-        working:['do','执行中'],subproc:['ok','子命令运行中'],
-        waiting_human:['warn','待主人确认'],wrap_up:['warn','优雅收尾中'],stalled:['bad','异常/卡滞']
-      }};
-      const frMeta={{fresh:['fresh','实时在线'],delayed:['delayed','心跳延迟'],offline:['off','离线']}};
-      const ctrlForm=(aid,act,label,cls)=>
-        `<form method=post action="${{esc(opsUrl)}}"><input type=hidden name=csrf value="${{esc(csrfVal)}}">`+
-        `<input type=hidden name=nonce value="live-${{Date.now()}}"><input type=hidden name=back value="/devices">`+
-        `<input type=hidden name=action value="run_control"><input type=hidden name=assignment_id value="${{esc(aid)}}">`+
-        `<input type=hidden name=control_action value="${{esc(act)}}"><button type=submit class="${{cls||''}}">${{esc(label)}}</button></form>`;
       async function pollOnce() {{
         if (!enabled || document.hidden) return;
-        if (runsEl.querySelector('details[open]') || (wtEl && wtEl.querySelector('details[open]'))) return;
+        const openRun=runsEl.querySelector('details[open]');
+        const openWt=wtEl && wtEl.querySelector('details[open]');
+        if (openRun || openWt) return;
         try {{
-          const r=await fetch(liveUrl, {{credentials:'same-origin', headers:{{'Accept':'application/json'}}}});
+          const opts={{credentials:'same-origin', headers:{{'Accept':'application/json'}}}};
+          const r=await fetch(liveUrl, opts);
           if (!r.ok) return;
           const d=await r.json();
-          if (!d || !d.ok) return;
-          if (fleetEl && Array.isArray(d.hosts)) {{
-            fleetEl.innerHTML=d.hosts.map(h=>{{
-              const [dc,fl]=frMeta[h.freshness]||['off','离线'];
-              const age=h.heartbeat_age_seconds!=null ? fmtSec(h.heartbeat_age_seconds)+'前' : '未上报';
-              const wk=h.wake_enabled ? '<span class="wd-chip ok">⚡ 自动唤醒</span>' : '<span class=wd-chip>手动</span>';
-              const ags=(h.agents||[]).map(a=>{{
-                const c=a.runner_status==='busy'?'do':(a.freshness==='fresh'?'ok':(a.freshness==='delayed'?'warn':''));
-                return `<span class="wd-chip ${{c}}">${{esc(a.client||a.executor_id)}}${{a.active_run_count?(' · '+a.active_run_count+'跑'):''}}</span>`;
-              }}).join('');
-              const rps=(h.repos||[]).slice(0,5).map(x=>x.name).filter(Boolean);
-              const rtxt=rps.length?('仓库：'+rps.join('、')+(h.repos.length>5?' +'+(h.repos.length-5):'')):'未上报本地仓库';
-              return `<div class="fleet-host ${{esc(h.freshness||'offline')}}">`+
-                `<div class=fleet-host-top><span><span class="dot ${{dc}}"></span>${{esc(h.label)}}</span>${{wk}}</div>`+
-                `<div class=fleet-host-meta><span>${{esc(fl)}} (${{esc(age)}})</span><span>槽位 ${{h.active_slots||0}}/${{h.max_slots||1}}</span><span>活跃 Run ${{h.active_runs||0}}</span></div>`+
-                `<div class=fleet-host-agents>${{ags}}</div><div class=meta style="font-size:11.5px">${{esc(rtxt)}}</div></div>`;
-            }}).join('');
+          if (!d || !d.ok || !d.fragments) return;
+          if (fleetEl && typeof d.fragments.fleet==='string') fleetEl.innerHTML=d.fragments.fleet;
+          if (typeof d.fragments.runs==='string') runsEl.innerHTML=d.fragments.runs;
+          if (wtEl && typeof d.fragments.worktrees==='string') wtEl.innerHTML=d.fragments.worktrees;
+          if (wtCountEl && typeof d.fragments.worktree_count==='string') {{
+            wtCountEl.textContent=d.fragments.worktree_count;
           }}
-          const runs=Array.isArray(d.active_runs)?d.active_runs:[];
-          if (!runs.length) {{
-            runsEl.innerHTML='<p class=empty style="margin:0">当前没有正在执行的活跃 Run，各机空闲待命中。</p>';
-          }} else {{
-            runsEl.innerHTML=runs.map(run=>{{
-              const ls=run.live_state||'working';
-              const [sc,sl]=stateMeta[ls]||['do',ls];
-              const tel=run.run_telemetry||{{}};
-              const tlink=run.task_id?`<a class=run-title href="${{esc(taskPrefix+run.task_id)}}">${{esc(run.task_title||run.task_id)}}</a>`:`<span class=run-title>${{esc(run.task_title||run.assignment_id)}}</span>`;
-              const hostChip=run.host_id?`<span class=wd-chip>${{esc(run.host_id)}}</span>`:'';
-              const pidChip=run.worker_pid?`<span class="wd-chip ${{run.pid_alive!==false?'ok':'bad'}}">PID ${{run.worker_pid}}${{run.pid_alive!==false?' · 存活':' · 失联'}}</span>`:(run.pid_alive===false?'<span class="wd-chip bad">PID 失联</span>':'');
-              const subChip=run.subproc_active?(run.child_cmdline?`<span class="wd-chip ok">⚙ ${{esc(run.child_cmdline.slice(0,48))}}</span>`:'<span class="wd-chip ok">⚙ 子命令执行中</span>'):'';
-              const btxt=[run.branch_name,run.diff_summary||(run.dirty_count?(run.dirty_count+' dirty'):'')].filter(Boolean).join(' · ');
-              const bChip=btxt?`<span class=wd-chip>⎇ ${{esc(btxt)}}</span>`:'';
-              const ctx=typeof tel.context_percent==='number'?`<span class=run-ctx>ctx ${{Math.round(tel.context_percent)}}%<span class="run-ctx-bar ${{tel.context_percent>=90?'bad':(tel.context_percent>=75?'warn':'')}}"><i style="width:${{Math.min(100,Math.max(0,Math.round(tel.context_percent)))}}%"></i></span></span>`:'';
-              const ctrl=run.pending_control?`<div class=run-actions><span class="wd-chip warn">已下发 ${{esc(run.pending_control.action||'')}}，等待生效</span></div>`:
-                `<div class=run-actions>${{ctrlForm(run.assignment_id,'wrap_up','优雅收尾','')}}<details class=inline-confirm><summary>强杀</summary>${{ctrlForm(run.assignment_id,'kill','确认强杀','danger')}}</details></div>`;
-              const fparts=[];
-              if (tel.focus) fparts.push('焦点：'+esc(tel.focus));
-              if (tel.last_action) fparts.push('最近动作：<code>'+esc(String(tel.last_action).slice(0,120))+'</code>');
-              if (tel.recent_steps) fparts.push('<span class=meta>轨迹：'+esc(String(tel.recent_steps).slice(0,180))+'</span>');
-              if (Array.isArray(run.signals)&&run.signals.length) fparts.push('<span class="wd-chip bad">信号：'+esc(run.signals.join(', '))+'</span>');
-              const fhtml=fparts.length?`<div class=run-focus>${{fparts.join(' · ')}}</div>`:'';
-              const thtml=run.live_tail?`<details class="ag-fold wb-tail-fold"><summary>查看实时输出片段（已脱敏）</summary><pre class=run-tail>${{esc(run.live_tail)}}</pre></details>`:'';
-              return `<div class="run-card state-${{esc(ls)}}"><div class=run-head><span class="wd-chip ${{sc}}">${{esc(sl)}}</span>${{tlink}}${{hostChip}}<span class=wd-chip>${{esc(run.display_name||run.executor_id)}}</span>${{pidChip}}${{subChip}}${{bChip}}${{ctrl}}</div>`+
-                `<div class=run-meta><span>耗时 ${{fmtSec(tel.elapsed_seconds)}}</span><span>静默 ${{fmtSec(tel.idle_seconds)}}</span><span>步数 ${{tel.step_count||0}}</span><span>心跳 ${{fmtSec(run.heartbeat_age_seconds)}}前 (${{esc(run.freshness||'offline')}})</span>${{ctx}}</div>${{fhtml}}${{thtml}}</div>`;
-            }}).join('');
+          if (tsEl) {{
+            tsEl.textContent='刷新于 '+new Date().toLocaleTimeString('zh-CN',{{hour12:false}});
           }}
-          if (tsEl) tsEl.textContent='刷新于 '+new Date().toLocaleTimeString('zh-CN',{{hour12:false}});
         }} catch {{ /* Ignore transient poll errors */ }}
       }}
       setInterval(pollOnce, 5000);

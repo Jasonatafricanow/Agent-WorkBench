@@ -137,7 +137,7 @@ def default_worktree_path(
             return repo.parent / WORKTREE_DIR_NAME / repo.name / f"t-{slug}"
         if any(_norm(repo) == _norm(r) for r in resolved_roots):
             _ensure_local_git_exclude(repo, f"{WORKTREE_DIR_NAME}/")
-            return repo / WORKTREE_DIR_NAME / f"t-{slug}"
+            return repo / WORKTREE_DIR_NAME / repo.name / f"t-{slug}"
     return repo.parent / WORKTREE_DIR_NAME / repo.name / f"t-{slug}"
 
 
@@ -506,6 +506,7 @@ def merge_worktree(
     mode: str = "merge_ff",
     worktree_path: str | Path = "",
     commit_message: str = "",
+    push_remote: bool = False,
 ) -> dict:
     """Owner-authorized merge of `wb/t-<task_id>` into the repository's main/target branch."""
     repo = Path(repo_dir).resolve()
@@ -534,9 +535,14 @@ def merge_worktree(
     cur_br = (cur_br_res.stdout or "").strip() if cur_br_res.returncode == 0 else ""
     eff_target = (target_branch or cur_br or "main").strip()
     if cur_br != eff_target:
-        co = _git_run(repo, ["checkout", eff_target], timeout=15)
-        if co.returncode != 0:
-            return {"ok": False, "state": "conflict", "error": f"checkout {eff_target} failed: {co.stderr.strip()}"}
+        return {
+            "ok": False,
+            "state": "conflict",
+            "error": (
+                f"main repository checkout is on {cur_br!r} (expected {eff_target!r}); "
+                "refusing to switch developer working branch automatically"
+            ),
+        }
 
     if mode == "merge_ff":
         m = _git_run(repo, ["merge", "--ff-only", branch], timeout=30)
@@ -569,6 +575,22 @@ def merge_worktree(
 
     hd = _git_run(repo, ["rev-parse", "HEAD"], timeout=10)
     merged_sha = (hd.stdout or "").strip() if hd.returncode == 0 else ""
+    if push_remote and _has_remote(repo, "origin"):
+        pr = _git_run(repo, ["push", "origin", eff_target], timeout=_PUSH_TIMEOUT_S)
+        if pr.returncode != 0:
+            err = sanitize_text(
+                pr.stderr.strip() or pr.stdout.strip() or "git push failed", 240
+            )
+            return {
+                "ok": False,
+                "state": "conflict",
+                "target_branch": eff_target,
+                "head_sha": merged_sha,
+                "error": (
+                    f"merged locally at {merged_sha[:12]} but "
+                    f"push origin/{eff_target} failed: {err}"
+                ),
+            }
     return {
         "ok": True,
         "state": "merged",
@@ -664,13 +686,18 @@ def execute_worktree_ops(config: dict, agent: str, *, call=None, host_id: str = 
             res = {"ok": False, "state": "conflict", "error": f"local repo not found: {repo_key}"}
         elif state == "merge_requested":
             mode = req_action if req_action in ("merge_ff", "merge_squash") else "merge_ff"
+            push_merged = bool((config.get("wake_runner") or {}).get("worktree_push_merged", False))
             res = merge_worktree(
                 repo_dir,
                 branch_name,
                 target_branch=str(op.get("base_ref") or ""),
                 mode=mode,
                 worktree_path=wt_path,
-                commit_message=f"Merge {branch_name}: {sanitize_text(str(op.get('task_title') or task_id), 80)}",
+                commit_message=(
+                    f"Merge {branch_name}: "
+                    f"{sanitize_text(str(op.get('task_title') or task_id), 80)}"
+                ),
+                push_remote=push_merged,
             )
         elif state == "prune_requested":
             is_discard = req_action == "discard"
