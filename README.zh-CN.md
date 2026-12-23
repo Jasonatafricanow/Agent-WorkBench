@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-463%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-532%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -49,12 +49,12 @@ WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
   python -m workdesk --db demo.sqlite serve     # 浏览器打开 http://127.0.0.1:8790（用户名任意，密码 view）
 ```
 
-运行全量离线测试套件（覆盖 Python 核心、本地唤醒执行器与 Node Host，共 `463` 项离线测试）：
+运行全量离线测试套件（覆盖 Python 核心、本地唤醒执行器与 Node Host，共 `532` 项离线测试）：
 
 ```bash
-python -m unittest discover -s tests -v                                                      # 413 个核心 Python 离线单测
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 35 个本地唤醒执行器单测
-node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 15 个 Node Host 单测
+python -m unittest discover -s tests -v                                                      # 463 个核心 Python 离线单测
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 53 个本地唤醒执行器单测
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 16 个 Node Host 单测
 ```
 
 > **七仓 Docker Compose 整栈启动**（`MR-Mem`、`Mind-Runtime`、`facetide-mcp`、`Atlas`、`Statebar-mcp`、`Nutrition-Tracker-MCP`）与完整容器环境变量速查见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。

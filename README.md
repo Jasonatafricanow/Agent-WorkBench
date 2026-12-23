@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-463%20offline-2e7d4f)
+![Tests](https://img.shields.io/badge/tests-532%20offline-2e7d4f)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -49,12 +49,12 @@ WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
   python -m workdesk --db demo.sqlite serve     # http://127.0.0.1:8790 (any user, password "view")
 ```
 
-Run the full offline test suite (`463` tests across Python core, local wake-runner, and Node host suites):
+Run the full offline test suite (`532` tests across Python core, local wake-runner, and Node host suites):
 
 ```bash
-python -m unittest discover -s tests -v                                                      # 413 core Python tests
-python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 35 wake-runner tests
-node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 15 Node host tests
+python -m unittest discover -s tests -v                                                      # 463 core Python tests
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 53 wake-runner tests
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 16 Node host tests
 ```
 
 > **Full 7-repo Docker Compose stack** (`MR-Mem`, `Mind-Runtime`, `facetide-mcp`, `Atlas`, `Statebar-mcp`, `Nutrition-Tracker-MCP`) and complete container/env-var reference: see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).

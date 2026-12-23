@@ -69,6 +69,6 @@
   <text x="528" y="299" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Partial unique lease index + receipts; verified on PostgreSQL 16.</text>
 
   <rect x="514" y="318" width="392" height="46" rx="8" fill="#092420" stroke="#059669" stroke-width="1"/>
-  <text x="528" y="337" fill="#6EE7B7" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✓ Zero-dep stdlib core · 463 offline tests</text>
+  <text x="528" y="337" fill="#6EE7B7" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✓ Zero-dep stdlib core · 532 offline tests</text>
   <text x="528" y="354" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">5-view dashboard, MR-Mem timeline bridge &amp; 7-repo Compose hub.</text>
 </svg>
