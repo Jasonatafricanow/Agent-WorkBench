@@ -1,0 +1,80 @@
+# Agent-WorkBench
+
+> Transactional SQLite WAL multi-agent task, delegation, approval, and deliverable control plane: AI agents advance work asynchronously while humans are offline, escalating only bounded decisions.
+
+Layer **L3 · Multi-Agent Control Plane** in the `Jasonatafricanow` 5-layer local-first personal AI stack. Strictly separates **Mode A (standalone single-repo run)** — zero sibling repos, zero cloud API keys (`workdesk serve` or `deploy/compose.example.yaml`, boots in ~30s) — from **Mode B (optional 7-repo NAS host suite)** via `deploy/compose.stack.yaml` (composing sibling checkouts `MR-Mem`, `Mind-Runtime`, `facetide-mcp`, `Atlas`, `Statebar-mcp`, and `Nutrition-Tracker-MCP`).
+
+**Explicit Non-Goals:** Never calls an LLM or runs an agent loop itself, never sends outbound chat messages inside SQL transactions, never performs local filesystem/git operations on remote developer hosts (delegated to `host/` runners), and does not claim high-concurrency distributed throughput benchmarks.
+
+## Core Invariants & Surfaces
+
+- **SQL Schema SSOT (`src/workdesk/_resources/db/`)**: `schema.sql` plus incremental migrations (`migrations/0002..0033`, currently **Schema v33**, `v0.3.1`) is the sole schema source. Never recreate a duplicate root `db/` directory.
+- **Single Write Path (`src/workdesk/task_service.py`)**: All agent/user task mutations flow through `SqliteTaskService.apply` in one `BEGIN IMMEDIATE` transaction with `idempotency_key`, optimistic `expected_version`, and evidence-gated closures/deadline shifts. Direct internal writers (`scheduler.py`, `imports.py`, `identity.py`, `promotion.py`) must bump `version`.
+- **DB-Enforced Concurrency Invariants (`ADR-0004`)**: One background lease per workspace (`uq_wake_one_background_lease`, excluding `executor:%` and `review:%`), `SAVEPOINT lease`, receipt-first `ON CONFLICT DO NOTHING`, and conditional `status='pending'` outbox updates are enforced in SQL rather than relying on SQLite's process lock (reproduced on PostgreSQL 16).
+- **5-Level Progressive Delegation & Auto-Review (`ADR-0003`, `ADR-0006`, `reviews.py`)**: Per-work-class autonomy ceilings can only be raised by the human owner with immediate pause/revoke; risk-tiered Auto-Reviewer (`light`/`deep`) gates rework and routes owner triage into `p0_pinned` vs `batch_bucket`.
+- **`git worktree` Physical Isolation & Live Observability (`ADR-0008`)**: Enforces `1 Task = 1 Branch (wb/t-<task_id>) = 1 Worktree`; SQL (`worktrees.py`, `task_worktrees`, `executor_active_runs`) holds intent states and telemetry while `host/coding-progress/` (`wake_runner.py`, `worktree.py`, `bridge.py`) runs OS PID/subproc/git probes and physical worktree actions.
+- **Zero Model/Network Calls in Transactions**: Webhooks, timers, and sub-agent write-backs only enqueue deduplicated `wake_events`. Expired leases settle to `unknown` (never blind retries). Caller identity derives strictly from server-side membership, never tool arguments.
+- **Host HTTP API Groups (`src/workdesk/http_api.py`)**: Bearer-authenticated (`WORKBENCH_HOST_TOKEN`, >= 16 chars) JSON routes across Agent tools (`/v1/tools/*`), Wake lane (`/v1/wake/*`), Approvals (`/v1/approvals/*`), Delivery (`/v1/delivery/*`), Pipeline & Triage (`/v1/pipeline/*`, `/v1/triage/*`), Statebar push (`/v1/statebar/push`), Mobile & Executor (`/api/mobile/*`, `/v1/executor/*`), Memory (`/v1/memory/*`), and Intake (`/v1/intake/*`), plus the 5-view read-only HTTP Basic dashboard.
+- **MCP Adapter Surface & Fail-Closed Credential Scoping**: `host/coding-progress/agent_mcp.py` (`32` stdio MCP tools: `10` shared + `2` reviewer-only + `20` executor tools with `3` interactive-only tools hidden when `WORKBENCH_HEADLESS`/`WORKBENCH_ASSIGNMENT_ID` is set) + `host/pi-executor/index.ts` (`3` Pi extension tools) = `35` total tools (`5` gated by role/mode). Requires `pip install ".[mcp]"` + paired `settings.json` and local DPAPI/`0600` `.key` executor credential (intentionally fails closed in unauthenticated MCP sandboxes); reads only its single executor token — never cloud LLM keys, Telegram tokens, or SQLite directly.
+- **Zero-Carve-Out Privacy Hygiene**: `tests/test_deploy_packaging_hygiene.py` scans `src/`, `deploy/`, `host/`, `docs/`, `dev/`, `scripts/`, and `Dockerfile*` with zero exemptions for private IPs, NAS volume paths, or personal identifiers.
+
+## Reading Guide (Start Here by Question)
+
+- **Want the real `src/workdesk/` module graph, Host HTTP API groups, and past audit pitfalls?** → Read [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/ARCHITECTURE.md)
+- **Want the 5-level progressive delegation and human escalation model?** → Read [docs/ADR-0003-PROGRESSIVE-DELEGATION.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0003-PROGRESSIVE-DELEGATION.md)
+- **Want DB-enforced concurrency guarantees and PostgreSQL write-skew fixes?** → Read [docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md)
+- **Want `git worktree` isolation and multi-device process observability (Schema v32–v33)?** → Read [docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md)
+- **Want 7-repo Docker Compose setup, env-var matrix, and full `v0.3.1` inventory?** → Read [docs/DEPLOYMENT.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/DEPLOYMENT.md)
+- **Want cross-repo ownership (`WorkBench` vs `Mind-Runtime` vs `MR-Mem` vs Agent Host)?** → Read [docs/CROSS_REPO_INTERFACE_MATRIX.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/CROSS_REPO_INTERFACE_MATRIX.md)
+
+**Authority Order:** current source code (`src/workdesk/`) → executable tests & `pyproject.toml` → [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/ARCHITECTURE.md) & `docs/ADR-*.md` → historical notes.
+
+**Do-Not-Confuse / Trap Warnings:**
+- Root `ARCHITECTURE.md` maps real files under `src/workdesk/` (note its header snapshot mentions Schema v31 while `migrations/0032`–`0033` and `ADR-0008` advanced the schema to `v33`). The older `docs/ARCHITECTURE.md` uses planning-era names (`identity`, `domain`, `agent-tools`) — do not treat it as the current module map.
+- `host/` (`coding-progress/`, `pi-workbot/`, `mind-runtime-companion/`, `pi-executor/`) lives outside the installed `workdesk` Python wheel; `src/workdesk/` never performs remote host filesystem or git operations.
+- Never commit private IPs, local paths, or personal tokens anywhere scanned by `tests/test_deploy_packaging_hygiene.py`.
+
+## Quickstart & Verification
+
+```bash
+python -m pip install -e .
+python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
+  --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
+WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
+WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
+  python -m workdesk --db demo.sqlite serve     # http://127.0.0.1:8790
+```
+
+Offline test & ratchet verification (`532` tests in CI):
+
+```bash
+python -m unittest discover -s tests -v                                                      # 463 core tests (incl. packaging hygiene)
+python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 53 wake-runner tests
+node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 16 Node host tests
+python scripts/check_ruff_baseline.py                                                        # Ruff monotonic baseline
+```
+
+## Documentation
+
+- [AGENTS.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/AGENTS.md): Contributor and coding-agent invariants, hygiene law, and static ratchets.
+- [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/ARCHITECTURE.md): One-page module dependency map, Host HTTP API table, and known pitfalls.
+- [README.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/README.md): English product overview, quickstart, and trade-offs.
+- [README.zh-CN.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/README.zh-CN.md): Chinese mirror of the README.
+- [docs/DEPLOYMENT.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/DEPLOYMENT.md): 7-repository Docker Compose setup, env-var matrix, and `v0.3.1` capability inventory.
+- [docs/ADR-0003-PROGRESSIVE-DELEGATION.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0003-PROGRESSIVE-DELEGATION.md): 5-level progressive delegation and human escalation contract.
+- [docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md): Database-enforced concurrency guarantees and PostgreSQL 16 verification.
+- [docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md): `git worktree` physical isolation and three-layer live process observability.
+- [docs/CROSS_REPO_INTERFACE_MATRIX.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/CROSS_REPO_INTERFACE_MATRIX.md): Multi-repo protocol and interface contract matrix.
+- [docs/SYSTEM_COMPONENT_BOUNDARIES.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/SYSTEM_COMPONENT_BOUNDARIES.md): Ownership boundaries across WorkBench, Host, Mind-Runtime, and MR-Mem.
+
+## Optional
+
+- [deploy/compose.stack.yaml](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/deploy/compose.stack.yaml): Canonical 7-repository Docker Compose stack definition.
+- [docs/ADR-0002-ALWAYS-ON-OWNERSHIP.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0002-ALWAYS-ON-OWNERSHIP.md): Always-on ownership split between SQL control plane and Agent Host.
+- [docs/ADR-0006-SOLO-GOVERNANCE-AND-AUTO-REVIEWER.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0006-SOLO-GOVERNANCE-AND-AUTO-REVIEWER.md): Risk-tiered Auto-Reviewer and solo governance queues.
+- [docs/ADR-0007-SELF-LOOP-POOL-ROUTING-AND-CRED-PROXY.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/ADR-0007-SELF-LOOP-POOL-ROUTING-AND-CRED-PROXY.md): Self-loop continuation, capability pools, and credential proxy.
+- [docs/PROJECT_BLUEPRINT.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/PROJECT_BLUEPRINT.md): Full system blueprint, state machine, and failure handling (Chinese).
+- [docs/SQL_MIGRATION_POLICY.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/SQL_MIGRATION_POLICY.md): Schema migration rules and backward-compatibility discipline.
+- [docs/FRAMEWORK_STATUS.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/FRAMEWORK_STATUS.md): Itemized implementation status ledger.
+- [docs/DEV_LOG.md](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/DEV_LOG.md): Historical audit rounds and development log.
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt): Cross-repo reading map for all 20 repositories in the stack.

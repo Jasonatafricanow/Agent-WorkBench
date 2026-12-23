@@ -1,12 +1,29 @@
 # Agent WorkBench — Deployment, Full-Stack Compose & Release Inventory
 
-> Detailed 7-repository Docker Compose deployment instructions, environment variable reference, and the complete v0.3.1 (Schema v31) capability inventory moved out of [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md).
+> Standalone single-repo vs. 7-repository Docker Compose deployment instructions, environment variable reference, MCP adapter credential scoping, and the complete v0.3.1 (Schema v33) capability inventory moved out of [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md).
 
 ---
 
-## 1. Full-Stack Quickstart (7-Repository Docker Compose)
+## 1. Deployment Modes: Standalone (Mode A) vs. Full 7-Repo Suite (Mode B)
+
+### Mode A — Standalone Single-Repo Run (Zero Sibling Repos, Zero API Keys)
+
+Run `Agent-WorkBench` on its own without cloning any companion repository:
+
+- **Local Python CLI**: `python -m workdesk --db demo.sqlite bootstrap ...` then `python -m workdesk --db demo.sqlite serve` (see [README.md](../README.md)).
+- **Single-Repo Docker Compose** (`deploy/compose.example.yaml` — builds only `workbench` + `workbench-outbox` from this repo):
+
+```bash
+cp deploy/workbench.env.example deploy/workbench.env
+# Set random WORKBENCH_HOST_TOKEN and WORKBENCH_DASHBOARD_TOKEN in deploy/workbench.env
+docker compose -f deploy/compose.example.yaml up -d --build
+```
+
+### Mode B — Full-Stack Quickstart (7-Repository Docker Compose)
 
 To run the full 7-repository companion & workbench suite together, place all repositories side by side in a shared parent directory (`deploy/compose.stack.yaml` resolves sibling build contexts relative to `deploy/` as `../../MR-Mem`, `../../Mind-Runtime`, `../../facetide-mcp`, `../../Atlas`, `../../Nutrition-Tracker-MCP`, and `../../Statebar-mcp`):
+
+> **Why sibling source builds instead of GHCR defaults?** Four companion repos (`MR-Mem`, `facetide-mcp`, `Statebar-mcp`, `Nutrition-Tracker-MCP`) already publish GHCR images, whereas `Agent-WorkBench`, `Mind-Runtime`, and `Atlas` currently build locally from source. `deploy/compose.stack.yaml` therefore keeps deterministic `${*_BUILD_CONTEXT:-../../<Repo>}` source builds across all 7 repos (enforced by `tests/test_deploy_packaging_hygiene.py`).
 
 ```text
 workspace/
@@ -68,7 +85,7 @@ WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, 
 
 ---
 
-## 4. Production Packaging Inventory (`v0.3.1` / Schema `v31`)
+## 4. Production Packaging Inventory (`v0.3.1` / Schema `v33`)
 
 - **Core SQLite WAL workbench & HTTP API (Schema v33)**: task state machine, progressive delegation, timers and recurring schedules, dispatch with outcome reconciliation, approvals bound to one exact tool call, identity and inbound intake, `git worktree` physical isolation & live process observability (`ADR-0008`), executor run telemetry/control (`wrap_up` / `kill`) with periodic patrol, and the five-view dashboard (`work`, `calendar`, `timeline`, `projects`, `life`).
 - **Mobile Hub & 50 MB file delivery**: `/api/mobile/hub` structured boss briefs (4-sentence `boss_why`/`boss_what`/`boss_blocker`/`boss_verify`), batch triage, bulk accept, merge/supersede, and `/api/mobile/architecture`; disk-backed 50 MB binary streaming via `send_file_to_owner` (Telegram delivery) and `send_file_to_agent` / `list_inbox_files` / `download_inbox_file` (SHA-256 verified peer transfer).
@@ -79,7 +96,22 @@ WorkBench SQL is the single source of truth for tasks, deadlines, dependencies, 
 
 ---
 
-## 5. Full Offline Verification Commands (`532` Tests)
+## 5. MCP Adapter Surface & Credential Scoping
+
+Static security/registry scanners (e.g., M8ven) inspect the entire repository across `src/` and `host/`. To interpret those findings accurately:
+
+1. **Tool surface (`35` tools · `5` gated by role/mode)**:
+   - `host/coding-progress/agent_mcp.py` (`32` stdio MCP tools): `10` shared base tools (`my_assignments`, `accept_assignment`, `find_active_tasks`, `task_query`, `work_memory_search`, `pipeline_trace`, `pipeline_explain`, `pipeline_export_timeline`, `full_triage_packet`, `submit_full_triage`), `2` read-only reviewer-only tools gated behind `agent == "reviewer"` (`submit_review`, `submit_triage`), and `20` executor tools gated behind `agent != "reviewer"` — of which `3` interactive-only tools (`resume_my_task`, `promote_session_task`, `record_interactive_completion`) are hidden when `WORKBENCH_HEADLESS` or `WORKBENCH_ASSIGNMENT_ID` is set (`2 + 3 = 5` config-gated).
+   - `host/pi-executor/index.ts` (`3` Pi coding-agent extension tools): `workbench_my_inbox`, `workbench_accept`, `workbench_report`.
+2. **Why zero-config MCP sandbox boot fails closed**:
+   - `workdesk` is primarily a standalone SQLite HTTP control plane (`workdesk serve`). Its stdio MCP adapter (`python host/coding-progress/agent_mcp.py <agent>`) requires optional `pip install ".[mcp]"` plus a pre-provisioned `settings.json` and per-executor local credential (Windows DPAPI `.dpapi` or POSIX `0600` `.key` in `WORKBENCH_PROGRESS_DIR` / `state_dir()`) paired to a running WorkBench instance. Without a paired host server and executor identity, startup fails closed intentionally.
+3. **Per-component credential isolation**:
+   - Repo-wide scans count credential environment variables across **separate opt-in processes**: core HTTP server (`WORKBENCH_HOST_TOKEN`, `WORKBENCH_DASHBOARD_TOKEN`, `WORKBENCH_OWNER_TOKEN`, `WORKBENCH_COMPANION_TOKEN`, `WORKBENCH_REQUESTER_TOKENS`, `WORKBENCH_STATUS_TOKEN`), optional sibling service bridges (`MRMEM_TOKEN`, `MR_HTTP_TOKEN`, `WORKBENCH_STATEBAR_TOKEN`, `WORKBENCH_BUS_TOKEN`, `FACETIDE_SUMMARY_TOKEN`), optional Telegram outbox worker (`TG_BOT_TOKEN` / `TELEGRAM_BOT_TOKEN` / `WORKBOT_TELEGRAM_TOKEN` / `COMPANION_BOT_TOKEN`), and optional companion daemon (`MR_COMPANION_LLM_API_KEY`).
+   - The **stdio MCP client process itself** never reads cloud LLM API keys, Telegram bot tokens, or the WorkBench SQLite file — it reads only its single local executor token (`device_store.credential(agent)`), enforces loopback HTTP or HTTPS/SSH transport, derives actor identity exclusively on the server, and blocks sensitive credential/SSH paths in `validate_upload_path` / `validate_download_dir` (`host/coding-progress/bridge.py`).
+
+---
+
+## 6. Full Offline Verification Commands (`532` Tests)
 
 ```bash
 python -m pip install -e .

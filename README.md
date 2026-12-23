@@ -6,7 +6,7 @@
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
 ![Tests](https://img.shields.io/badge/tests-532%20offline-2e7d4f)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
 **A transactional SQL control plane where AI agents keep tasks moving while you are offline, and escalate only the exact decisions that need a human.**
 
@@ -31,15 +31,18 @@ Most multi-agent setups break the moment you close the chat window: tasks live i
 | **Agents hallucinate "done" or move deadlines** | **Evidence-gated state transitions.** Closing, cancelling, or shifting an official due requires an explicit user message or verified tool receipt + `source_ref`. | `src/workdesk/task_service.py` |
 | **Retries & concurrent runs corrupt state** | **Single-transaction batches** with `idempotency_key`, optimistic `expected_version`, and DB-enforced concurrency invariants reproduced on PostgreSQL. | [ADR-0004](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md) |
 | **Multi-device / multi-agent sprawl** | **Cross-device dispatch, Auto-Reviewer, & 50 MB SHA-256 file transfer**, plus Mobile Hub 4-sentence boss briefs and default-collapsed Telegram alerts. | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
-| **Fragmented postmortems** | **Dual-stream Logic Pipeline Query** (`pipeline_trace` / `pipeline_export_timeline`) merges SQL task skeletons with `MR-Mem` work memory into auditable timelines. | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#4-production-packaging-inventory-v031--schema-v31) |
+| **Fragmented postmortems** | **Dual-stream Logic Pipeline Query** (`pipeline_trace` / `pipeline_export_timeline`) merges SQL task skeletons with `MR-Mem` work memory into auditable timelines. | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#4-production-packaging-inventory-v031--schema-v33) |
 
 ---
 
-## 30-Second Quickstart
+## Quickstart: Standalone (Mode A) vs. 7-Repo Suite (Mode B)
 
-Bootstrap a local SQLite workspace and open the 5-view dashboard immediately (zero cloud accounts, zero API keys):
+### Mode A — Standalone Single-Repo Run (Zero Sibling Repos, Zero API Keys, ~30s)
+
+Run `Agent-WorkBench` completely on its own via Python CLI **or** single-repo Docker Compose — no `MR-Mem`, no `Mind-Runtime`, no cloud accounts required:
 
 ```bash
+# Option A1: Local Python CLI + 5-view dashboard
 python -m pip install -e .
 python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
   --owner owner --owner-name "Owner" --agent agent --agent-name "Work Agent"
@@ -47,17 +50,23 @@ python -m workdesk --db demo.sqlite bootstrap --workspace demo --title "Demo" \
 WORKBENCH_HOST_TOKEN=change-me-0123456789 WORKBENCH_DASHBOARD_TOKEN=view \
 WORKBENCH_DASHBOARD_WORKSPACE=demo WORKBENCH_DASHBOARD_PRINCIPAL=owner \
   python -m workdesk --db demo.sqlite serve     # http://127.0.0.1:8790 (any user, password "view")
+
+# Option A2: Single-repo Docker Compose (workbench + workbench-outbox only)
+cp deploy/workbench.env.example deploy/workbench.env
+docker compose -f deploy/compose.example.yaml up -d --build
 ```
 
-Run the full offline test suite (`532` tests across Python core, local wake-runner, and Node host suites):
+### Mode B — Optional Full 7-Repo NAS Host Suite (`deploy/compose.stack.yaml`)
+
+When deploying the full local-first personal AI host, `deploy/compose.stack.yaml` composes 6 optional sibling checkouts alongside `Agent-WorkBench`: core `MR-Mem` + `Mind-Runtime`, optional `--profile insights` (`facetide-mcp`, `Atlas`), and optional `--profile health` (`Statebar-mcp`, `Nutrition-Tracker-MCP`). Full layout, env-var matrix, and container inventory: see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+### Offline Test Suite (`532` Tests)
 
 ```bash
 python -m unittest discover -s tests -v                                                      # 463 core Python tests
 python -m unittest discover -s host/coding-progress -p "test_*.py" -v                        # 53 wake-runner tests
 node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/host_companion_daemon.test.mjs  # 16 Node host tests
 ```
-
-> **Full 7-repo Docker Compose stack** (`MR-Mem`, `Mind-Runtime`, `facetide-mcp`, `Atlas`, `Statebar-mcp`, `Nutrition-Tracker-MCP`) and complete container/env-var reference: see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ---
 
@@ -67,6 +76,14 @@ node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/h
 - **Human-in-the-Loop Suspend & Auto-Resume**: Agents pause cleanly on `ask_human` or `request_approval` (bound to one exact operation batch) and wake automatically once you reply or approve from the dashboard or Telegram.
 - **Anti-Fragmentation & Risk-Tiered Auto-Review**: `find_active_tasks`, `promote_session_task`, and `merge_my_tasks` coalesce duplicate work with revisioned deliverable slots, while independent review (`light`/`deep`) filters noise before your `p0_pinned` / `batch_bucket` inbox.
 - **Bidirectional Statebar DND Awareness**: Outbound Telegram notifications defer politely during `sleeping`/`meeting`/`driving` while letting `P0` alerts break through.
+
+---
+
+## MCP Adapter Surface & Credential Scoping
+
+- **Role-Scoped Tools (`35` total across 2 host adapters · `5` gated by role/mode)**: `host/coding-progress/agent_mcp.py` exposes `32` stdio MCP tools (`10` shared base tools + `2` read-only reviewer-only tools when `agent == "reviewer"` + `20` executor tools, of which `3` interactive-only tools are hidden when `WORKBENCH_HEADLESS` or `WORKBENCH_ASSIGNMENT_ID` is set). `host/pi-executor/index.ts` adds `3` lightweight Pi coding-agent tools (`workbench_my_inbox`, `workbench_accept`, `workbench_report`).
+- **Fail-Closed Without a Paired Server**: `Agent-WorkBench` is a standalone SQLite HTTP control plane (`workdesk serve`); its stdio MCP adapter (`python host/coding-progress/agent_mcp.py <agent>`) is an **authenticated per-executor client** requiring optional `pip install ".[mcp]"` plus a registered `settings.json` and local device credential (`Windows DPAPI` `.dpapi` or POSIX `0600` `.key`). Unauthenticated zero-config MCP sandboxes therefore cannot auto-boot it — by design.
+- **Per-Component Credential Isolation**: Repo-wide static scans (such as M8ven) aggregate optional env vars across every separate component in this repo (HTTP server tokens, optional `MR-Mem`/`Mind-Runtime`/`Statebar`/`Facetide` bridge tokens, optional Telegram outbox tokens, and optional companion LLM keys). The stdio MCP adapter itself reads **only its single local executor token** — zero cloud LLM keys, zero Telegram tokens, and zero direct SQLite access — with server-enforced principal identity and sensitive-path file-transfer blocklists (`host/coding-progress/bridge.py`). See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#5-mcp-adapter-surface--credential-scoping).
 
 ---
 
