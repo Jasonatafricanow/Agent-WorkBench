@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="Chat-only agent workflows versus Agent-WorkBench SQL control plane with progressive delegation and independent review">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111A2E"/>
+    </linearGradient>
+    <linearGradient id="goodBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="410" rx="16" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="408.5" rx="15.25" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+  <text x="36" y="42" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">Why Multi-Agent Work Drops Tasks — and How Agent-WorkBench Governs Execution</text>
+  <text x="36" y="65" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">Decouple durable business tasks, leases, and human approvals from transient agent chat sessions.</text>
+
+  <!-- Left panel -->
+  <rect x="36" y="88" width="428" height="292" rx="12" fill="#171923" stroke="#7F1D1D" stroke-width="1.5"/>
+  <rect x="52" y="104" width="188" height="24" rx="12" fill="#450A0A"/>
+  <text x="146" y="120" text-anchor="middle" fill="#FCA5A5" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5" font-weight="700">SESSION-BOUND AGENTS</text>
+
+  <rect x="54" y="142" width="166" height="50" rx="8" fill="#1E293B"/>
+  <text x="137" y="163" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, Consolas, monospace" font-size="11">Chat / Cron / CLI</text>
+  <text x="137" y="180" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, Consolas, monospace" font-size="10.5">state dies with session</text>
+
+  <line x1="220" y1="167" x2="254" y2="167" stroke="#EF4444" stroke-width="2"/>
+  <polygon points="254,162 264,167 254,172" fill="#EF4444"/>
+
+  <rect x="266" y="142" width="180" height="50" rx="8" fill="#2A1215" stroke="#991B1B" stroke-width="1"/>
+  <text x="356" y="163" text-anchor="middle" fill="#FECACA" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700">Fragmented Runs</text>
+  <text x="356" y="180" text-anchor="middle" fill="#FCA5A5" font-family="ui-monospace, Consolas, monospace" font-size="10.5">races · duplicate sends</text>
+
+  <rect x="54" y="208" width="392" height="46" rx="8" fill="#1F1216" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="68" y="227" fill="#FCA5A5" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✗ Work vanishes when sessions close</text>
+  <text x="68" y="244" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Waiting approvals, follow-ups &amp; handoffs slip through cracks.</text>
+
+  <rect x="54" y="263" width="392" height="46" rx="8" fill="#1F1216" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="68" y="282" fill="#FCA5A5" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✗ Binary autonomy (all-or-nothing)</text>
+  <text x="68" y="299" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Either micromanage every step or risk silent high-impact writes.</text>
+
+  <rect x="54" y="318" width="392" height="46" rx="8" fill="#1F1216" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="68" y="337" fill="#FCA5A5" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✗ Concurrent workers collide</text>
+  <text x="68" y="354" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Check-then-write races spawn double runs and duplicate alerts.</text>
+
+  <!-- Right panel -->
+  <rect x="496" y="88" width="428" height="292" rx="12" fill="#0F172A" stroke="url(#goodBorder)" stroke-width="1.5"/>
+  <rect x="512" y="104" width="278" height="24" rx="12" fill="#0C2A44"/>
+  <text x="651" y="120" text-anchor="middle" fill="#7DD3FC" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5" font-weight="700">AGENT-WORKBENCH (SQL CONTROL PLANE)</text>
+
+  <rect x="514" y="142" width="184" height="50" rx="8" fill="#0C2A44" stroke="#38BDF8" stroke-width="1"/>
+  <text x="606" y="163" text-anchor="middle" fill="#E0F2FE" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700">SQLite WAL Authority</text>
+  <text x="606" y="180" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, Consolas, monospace" font-size="10.5">DB-enforced leases &amp; ops</text>
+
+  <line x1="700" y1="167" x2="732" y2="167" stroke="#F59E0B" stroke-width="2"/>
+  <polygon points="730,162 740,167 730,172" fill="#F59E0B"/>
+
+  <rect x="742" y="142" width="164" height="50" rx="8" fill="#2A1F0E" stroke="#F59E0B" stroke-width="1"/>
+  <text x="824" y="163" text-anchor="middle" fill="#FEF3C7" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700">Peer Agents + Inbox</text>
+  <text x="824" y="180" text-anchor="middle" fill="#FDE68A" font-family="ui-monospace, Consolas, monospace" font-size="10.5">delegation · auto-review</text>
+
+  <rect x="514" y="208" width="392" height="46" rx="8" fill="#0D2238" stroke="#0284C7" stroke-width="1"/>
+  <text x="528" y="227" fill="#7DD3FC" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✓ 5-Level Progressive Delegation (ADR-0003)</text>
+  <text x="528" y="244" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Owner sets autonomy ceilings per work class; instant pause/revoke.</text>
+
+  <rect x="514" y="263" width="392" height="46" rx="8" fill="#211A0D" stroke="#D97706" stroke-width="1"/>
+  <text x="528" y="282" fill="#FCD34D" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✓ DB-enforced concurrency &amp; idempotency</text>
+  <text x="528" y="299" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">Partial unique lease index + receipts; verified on PostgreSQL 16.</text>
+
+  <rect x="514" y="318" width="392" height="46" rx="8" fill="#092420" stroke="#059669" stroke-width="1"/>
+  <text x="528" y="337" fill="#6EE7B7" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">✓ Zero-dep stdlib core · 463 offline tests</text>
+  <text x="528" y="354" fill="#CBD5E1" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="11.5">5-view dashboard, MR-Mem timeline bridge &amp; 7-repo Compose hub.</text>
+</svg>
