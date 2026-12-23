@@ -133,6 +133,12 @@ export function createIdleMemorySleepHook(
     env.MRMEM_TRUESPAN_URL || env.MRMEM_URL || (enabled ? 'http://127.0.0.1:8882' : ''),
   );
   const token = String(env.MRMEM_TOKEN || env.VECTOR_TOKEN || '').trim();
+  const sleepUserId = String(
+    env.MR_SLEEP_USER_ID || env.MR_USER_ID || env.WORKBENCH_MRMEM_USER_ID || 'work:work',
+  ).trim();
+  const discoverInspirations = ['1', 'true', 'yes', 'on'].includes(
+    String(env.MR_SLEEP_DISCOVER_INSPIRATIONS || '').trim().toLowerCase(),
+  );
   const idleThresholdMs = Math.max(
     0,
     Number.parseInt(env.MR_SLEEP_IDLE_MS || '900000', 10) || 900000,
@@ -170,13 +176,18 @@ export function createIdleMemorySleepHook(
       }
       const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
       if (token) headers.Authorization = `Bearer ${token}`;
+      const sleepBody = {
+        user_id: sleepUserId,
+        discover_tree_sops: true,
+        ...(discoverInspirations ? { discover_inspirations: true } : {}),
+      };
       try {
         const resp = await fetchFn(`${baseUrl}/v1/memory/sleep`, {
           method: 'POST',
           redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
           headers,
-          body: JSON.stringify({}),
+          body: JSON.stringify(sleepBody),
         });
         const body = await resp.json().catch(() => ({}));
         if (!resp.ok) {

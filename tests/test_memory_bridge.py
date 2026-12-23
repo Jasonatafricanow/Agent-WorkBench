@@ -688,6 +688,85 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertFalse(err_res["stored"])
         self.assertIn("simulated_400_rejection", err_res["error"])
 
+    def test_p1_search_preserves_abstained_tombstones_standing_and_background_sleep_and_protocol(
+        self,
+    ):
+        """P1: search preserves abstained/tombstones/standing/macro_overview; background sleep sends
+        explicit user_id + discover_tree_sops; sleep_prepare/commit forward to MR-Mem."""
+        from workdesk.contracts import ActorContext
+        from workdesk.memory_bridge import MemoryBridge
+
+        seen = []
+        bridge = MemoryBridge(
+            self.db,
+            mrmem_url="http://127.0.0.1:8882",
+            mrmem_token="tok",
+            api_mode="truespan_v41",
+            clock=lambda: "2026-12-23T01:00:00Z",
+        )
+
+        def fake_post(path, payload, **kwargs):
+            seen.append((path, payload))
+            if path == "/v1/memory/search":
+                return 200, {
+                    "engine_mode": "truespan_v41",
+                    "abstained": True,
+                    "summaries": [],
+                    "spans": [],
+                    "conflict_pairs": [],
+                    "standing_blocks": [{"global_id": "N1", "text": "常驻约束"}],
+                    "forget_tombstones": [{"global_id": "N9", "text": "[FORGET] 已遗忘旧口径"}],
+                    "macro_overview": {
+                        "rendered_text": "Project overview",
+                        "sops": [{"sop_id": "SOP_1"}],
+                    },
+                }
+            if path == "/v1/memory/sleep":
+                return 200, {
+                    "status": "ok",
+                    "healthy": True,
+                    "tree_sop_report": {"discovered_sops": 1},
+                }
+            if path == "/v1/memory/sleep/prepare":
+                return 200, {"ok": True, "stage": "tree_scar_sop", "job_id": "j1", "tasks": []}
+            if path == "/v1/memory/sleep/commit":
+                return 200, {"ok": True, "stage": "tree_scar_sop", "committed_sops": 1}
+            if path == "/v1/memory/add":
+                return 200, {"status": "committed", "touched_ids": ["N1"]}
+            return 404, {"error": "not_found"}
+
+        bridge._post = fake_post
+        actor = ActorContext("work", "agy", "editor", "test")
+
+        # 1. Search preserves abstained, standing_blocks, forget_tombstones, macro_overview
+        sr = bridge.search(actor, query="已遗忘旧口径")
+        self.assertTrue(sr["abstained"])
+        self.assertEqual(len(sr["standing_blocks"]), 1)
+        self.assertEqual(len(sr["forget_tombstones"]), 1)
+        self.assertEqual(sr["macro_overview"]["sops"][0]["sop_id"], "SOP_1")
+
+        # 2. maybe_idle_sleep skips when no writes occurred; fires with explicit user_id after write
+        self.assertTrue(bridge.maybe_idle_sleep()["skipped"])
+        bridge._writes_since_sleep = 1
+        sl = bridge.maybe_idle_sleep()
+        self.assertTrue(sl["ok"])
+        sleep_path, sleep_payload = seen[-1]
+        self.assertEqual(sleep_path, "/v1/memory/sleep")
+        self.assertEqual(sleep_payload["user_id"], "work:work")
+        self.assertTrue(sleep_payload["discover_tree_sops"])
+        self.assertEqual(bridge._writes_since_sleep, 0)
+
+        # 3. sleep_prepare & sleep_commit forward cleanly
+        prep = bridge.sleep_prepare(actor, max_tasks=2)
+        self.assertTrue(prep["ok"])
+        self.assertEqual(seen[-1][0], "/v1/memory/sleep/prepare")
+        self.assertEqual(seen[-1][1]["user_id"], "work:work")
+        comm = bridge.sleep_commit(
+            actor, job_id="j1", results=[{"task_id": "t1", "output": "USE_DRAFT"}]
+        )
+        self.assertTrue(comm["ok"])
+        self.assertEqual(seen[-1][0], "/v1/memory/sleep/commit")
+
 
 if __name__ == "__main__":
     unittest.main()

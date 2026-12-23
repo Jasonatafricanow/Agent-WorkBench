@@ -4353,6 +4353,7 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
     from .watchers import poll_watches
     backup_dir = os.environ.get("WORKBENCH_BACKUP_DIR")
     patrol_enabled = os.environ.get("WORKBENCH_PATROL_ENABLED", "1") != "0"
+    auto_sleep_enabled = os.environ.get("WORKBENCH_MRMEM_AUTO_SLEEP", "1") != "0"
 
     def timers():
         ticks = 0
@@ -4365,6 +4366,8 @@ def serve(app: WorkbenchApp, *, host: str = "127.0.0.1", port: int = 8790, timer
                 jobs.append(("watches", lambda: poll_watches(app.db, now=app.clock())))
                 if patrol_enabled:
                     jobs.append(("patrol", lambda: patrol_all_workspaces(app.db, now=app.clock())))
+                if auto_sleep_enabled:
+                    jobs.append(("memory sleep", lambda: app.memory_bridge.maybe_idle_sleep()))
             if ticks % max(1, 86400 // timer_seconds) == 1:     # once a day (and at start)
                 jobs.append(("delegation review", lambda: review_delegations(app.db, now=app.clock())))
                 if backup_dir:

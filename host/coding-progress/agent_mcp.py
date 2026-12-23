@@ -136,9 +136,16 @@ def server(agent):
         if session:
             with database(state_dir() / "outbox.sqlite") as db:
                 db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?)", (agent, session, assignment_id))
-        return {"task_id": job["task_id"], "assignment_id": assignment_id, "session_bound": bool(session),
-                "latest_checkpoint": job.get("latest_checkpoint"),
-                "memory_hints": claim_res.get("memory_hints") or []}
+        out = {
+            "task_id": job["task_id"],
+            "assignment_id": assignment_id,
+            "session_bound": bool(session),
+            "latest_checkpoint": job.get("latest_checkpoint"),
+            "memory_hints": claim_res.get("memory_hints") or [],
+        }
+        if claim_res.get("memory_tree"):
+            out["memory_tree"] = claim_res["memory_tree"]
+        return out
 
     @mcp.tool()
     def find_active_tasks(project_id: str = "", query: str = "", limit: int = 15) -> dict:
@@ -895,6 +902,38 @@ def server(agent):
         config = settings()
         out_dir = validate_download_dir(dest_dir.strip() or None, config)
         return download_agent_file(config, agent, file_id.strip(), dest_dir=str(out_dir))
+
+    @mcp.tool()
+    def work_memory_tree(
+        scope: str = "",
+        stable_key: str = "",
+        module_hints: list[str] | None = None,
+        query: str = "",
+        include_analogies: bool = True,
+        include_frontier: bool = True,
+        include_tentative_run_id: str = "",
+        as_of: str = "",
+    ) -> dict:
+        """Mount the prefix-cache-aligned 4-segment MR-Mem ProjectTree v2 view (contracts, repo/module SOPs,
+        cross-project analogies, scars, and active frontier) for the workspace `work:*` memory."""
+        payload: dict = {
+            "profile_mode": "work",
+            "include_analogies": bool(include_analogies),
+            "include_frontier": bool(include_frontier),
+        }
+        if (scope or "").strip():
+            payload["scope"] = scope.strip()
+        if (stable_key or "").strip():
+            payload["stable_key"] = stable_key.strip()
+        if module_hints:
+            payload["module_hints"] = [str(m).strip() for m in module_hints if str(m).strip()]
+        if (query or "").strip():
+            payload["query"] = query.strip()
+        if (include_tentative_run_id or "").strip():
+            payload["include_tentative_run_id"] = include_tentative_run_id.strip()
+        if (as_of or "").strip():
+            payload["as_of"] = as_of.strip()
+        return http_call(settings(), agent, "memory_tree", payload)
 
     @mcp.tool()
     def work_memory_write(summary: str, task_id: str = "", assignment_id: str = "",

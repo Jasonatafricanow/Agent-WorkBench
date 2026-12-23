@@ -270,6 +270,9 @@ test('createIdleMemorySleepHook respects mode/idle threshold/pending writes and 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'http://127.0.0.1:8882/v1/memory/sleep');
   assert.equal(calls[0].opts.headers.Authorization, 'Bearer ts-tok');
+  const sentBody = JSON.parse(calls[0].opts.body);
+  assert.equal(sentBody.user_id, 'work:work');
+  assert.equal(sentBody.discover_tree_sops, true);
 
   // Subsequent idle tick without new writes does not re-fire
   const r3 = await hook.maybeRunIdleSleep(30_000);

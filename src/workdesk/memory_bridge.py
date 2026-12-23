@@ -577,10 +577,17 @@ def _shape_truespan_search_result(
             for sb in selected_summaries
         ]
 
-    meta = {
+    meta: dict[str, Any] = {
         "total_matched_summaries": len(non_standing),
         "total_matched_spans": len(raw_spans),
+        "abstained": bool(data.get("abstained", False)),
     }
+    if isinstance(data.get("standing_blocks"), list) and data["standing_blocks"]:
+        meta["standing_blocks"] = list(data["standing_blocks"])
+    if isinstance(data.get("forget_tombstones"), list) and data["forget_tombstones"]:
+        meta["forget_tombstones"] = list(data["forget_tombstones"])
+    if isinstance(data.get("macro_overview"), dict) and data["macro_overview"]:
+        meta["macro_overview"] = dict(data["macro_overview"])
     return items, out_summaries, trimmed_spans, chosen_conflicts, meta
 
 
@@ -1080,7 +1087,7 @@ class MemoryBridge:
                 shaped_items, shaped_summaries, shaped_spans, shaped_conflicts, shape_meta = (
                     _shape_truespan_search_result(data, limit=limit, include_spans=include_spans)
                 )
-                return {
+                res_ts: dict[str, Any] = {
                     "executor_id": actor.principal_id,
                     "memory_user_id": user_id,
                     "mode": data.get("mode", preset),
@@ -1091,7 +1098,12 @@ class MemoryBridge:
                     "conflict_pairs": shaped_conflicts,
                     "total_matched_summaries": shape_meta["total_matched_summaries"],
                     "total_matched_spans": shape_meta["total_matched_spans"],
+                    "abstained": bool(shape_meta.get("abstained", False)),
                 }
+                for opt_k in ("standing_blocks", "forget_tombstones", "macro_overview"):
+                    if opt_k in shape_meta:
+                        res_ts[opt_k] = shape_meta[opt_k]
+                return res_ts
             out: dict[str, Any] = {
                 "executor_id": actor.principal_id,
                 "memory_user_id": user_id,
@@ -1514,21 +1526,113 @@ class MemoryBridge:
         *,
         as_of: str | None = None,
         session_kind: str | None = None,
+        workspace_id: str | None = None,
+        discover_tree_sops: bool = True,
+        discover_inspirations: bool = False,
+        inspiration_mode: str = "dream",
     ) -> dict[str, Any]:
-        """Trigger zero-LLM `/v1/memory/sleep` consolidation when in `truespan_v41` mode."""
+        """Trigger `/v1/memory/sleep` consolidation & SOP induction when in `truespan_v41` mode."""
         if self._api_mode != "truespan_v41":
             return {"ok": True, "skipped": True, "reason": "mode_not_truespan_v41"}
-        payload: dict[str, Any] = {}
         if actor is not None:
             self._authorize(actor, "memory.write")
-            payload["user_id"] = _resolve_truespan_scope_user_id(
-                actor.workspace_id, session_kind=session_kind
+            uid = _resolve_truespan_scope_user_id(actor.workspace_id, session_kind=session_kind)
+        else:
+            uid = _resolve_truespan_scope_user_id(
+                (workspace_id or "work").strip() or "work",
+                session_kind=session_kind or "work",
             )
+        payload: dict[str, Any] = {
+            "user_id": uid,
+            "discover_tree_sops": bool(discover_tree_sops),
+        }
+        if discover_inspirations:
+            payload["discover_inspirations"] = True
+            payload["inspiration_mode"] = (inspiration_mode or "dream").strip().lower() or "dream"
         if as_of:
             payload["as_of"] = as_of
         status, data = self._post("/v1/memory/sleep", payload)
         if status == 200:
             self._writes_since_sleep = 0
+            return {"ok": True, **data}
+        return {
+            "ok": False,
+            "unavailable": True,
+            "status": status,
+            "error": data.get("error", status),
+        }
+
+    def maybe_idle_sleep(
+        self,
+        *,
+        workspace_id: str = "work",
+        session_kind: str = "work",
+    ) -> dict[str, Any]:
+        """Background timer hook: run `/v1/memory/sleep` only when new writes occurred."""
+        if self._api_mode != "truespan_v41" or self._writes_since_sleep <= 0:
+            return {"ok": True, "skipped": True}
+        return self.sleep(
+            None,
+            workspace_id=workspace_id,
+            session_kind=session_kind,
+            discover_tree_sops=True,
+        )
+
+    def sleep_prepare(
+        self,
+        actor: ActorContext,
+        *,
+        session_kind: str | None = "work",
+        as_of: str | None = None,
+        discover_inspirations: bool = True,
+        discover_tree_sops: bool = True,
+        max_tasks: int = 1,
+    ) -> dict[str, Any]:
+        """Pull next agent-curated sleep packet via `/v1/memory/sleep/prepare`."""
+        self._authorize(actor, "memory.write")
+        if self._api_mode != "truespan_v41":
+            return {"ok": True, "skipped": True, "stage": "done", "tasks": []}
+        payload: dict[str, Any] = {
+            "user_id": _resolve_truespan_scope_user_id(
+                actor.workspace_id, session_kind=session_kind
+            ),
+            "discover_inspirations": bool(discover_inspirations),
+            "discover_tree_sops": bool(discover_tree_sops),
+            "max_tasks": max(1, min(8, int(max_tasks))),
+        }
+        if as_of:
+            payload["as_of"] = as_of
+        status, data = self._post("/v1/memory/sleep/prepare", payload)
+        if status == 200:
+            return {"ok": True, **data}
+        return {
+            "ok": False,
+            "unavailable": True,
+            "status": status,
+            "error": data.get("error", status),
+        }
+
+    def sleep_commit(
+        self,
+        actor: ActorContext,
+        *,
+        job_id: str,
+        results: list[dict[str, Any]],
+        session_kind: str | None = "work",
+    ) -> dict[str, Any]:
+        """Commit agent-curated sleep packet decisions via `/v1/memory/sleep/commit`."""
+        self._authorize(actor, "memory.write")
+        if self._api_mode != "truespan_v41":
+            return {"ok": True, "skipped": True}
+        payload: dict[str, Any] = {
+            "user_id": _resolve_truespan_scope_user_id(
+                actor.workspace_id, session_kind=session_kind
+            ),
+            "job_id": job_id.strip(),
+            "results": list(results),
+        }
+        status, data = self._post("/v1/memory/sleep/commit", payload)
+        if status == 200:
             return {"ok": True, **data}
         return {
             "ok": False,
