@@ -14,6 +14,14 @@ from contextlib import closing
 from html import escape
 from zoneinfo import ZoneInfo
 
+from .dashboard_assets import (
+    _ctx,
+    _deliverable_attachments_map,
+    _human_attachments,
+    _local,
+    _page,
+    render_inline_attachments,
+)
 from .errors import InvalidOperation
 from .owner_ui import _local_input_to_utc
 from .panel_base import url_for
@@ -63,16 +71,8 @@ def _hidden(csrf: str, back: str, **extra) -> str:
     return "".join(f"<input type=hidden name={k} value='{e(v)}'>" for k, v in fields.items())
 
 
-def _local(ts: str | None, tz: ZoneInfo, fmt: str = "%m-%d %H:%M") -> str:
-    if not ts:
-        return ""
-    from datetime import datetime
-    return datetime.fromisoformat(ts[:-1] + "+00:00").astimezone(tz).strftime(fmt)
-
-
 def render_requester_dashboard(tasks, actor, database: str, now: str, *, selected: str | None = None,
                                csrf: str = "", notice: str = "") -> str:
-    from .dashboard import _ctx, _deliverable_attachments_map, _human_attachments, _page, render_inline_attachments
     tz, names = _ctx(actor, database)
     my_name = names.get(actor.principal_id, actor.principal_id)
     ov = tasks.overview(actor=actor, limit=100)
