@@ -45,8 +45,8 @@ def client_kit():
     root = Path(__file__).resolve().parents[2] / "host" / "coding-progress"
     files = (
         "device.py", "device_store.py", "bridge.py", "sources.py",
-        "worktree.py", "agent_mcp.py", "wake_runner.py", "install_clients.py",
-             "install_schedule.ps1", "check_clients.py", "README.md")
+        "worktree.py", "agent_mcp.py", "wake_probes.py", "wake_runner.py", "install_clients.py",
+        "install_schedule.ps1", "check_clients.py", "README.md")
     out = BytesIO()
     with ZipFile(out, "w", ZIP_DEFLATED) as archive:
         for name in files:

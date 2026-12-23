@@ -34,7 +34,7 @@ def install(clients):
     src = Path(__file__).resolve().parent
     for name in (
         "device_store.py", "sources.py", "worktree.py",
-        "bridge.py", "agent_mcp.py", "wake_runner.py",
+        "bridge.py", "agent_mcp.py", "wake_probes.py", "wake_runner.py",
     ):
         target = dest / name
         if src != dest and (not target.exists() or (src / name).read_bytes() != target.read_bytes()):
