@@ -251,9 +251,18 @@ class WakeRunnerTests(unittest.TestCase):
             node_exe.write_text("", encoding="utf-8")
             shim = shim_dir / "codex.cmd"
             shim.write_text('@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
-            with mock.patch.object(wake_runner.os, "name", "nt"), \
-                 mock.patch.object(wake_runner.sys, "platform", "linux"), \
-                 mock.patch.object(wake_runner, "Path", side_effect=NotImplementedError("WindowsPath on Linux")):
+            import wake_probes
+
+            with (
+                mock.patch.object(wake_runner.os, "name", "nt"),
+                mock.patch.object(wake_runner.sys, "platform", "linux"),
+                mock.patch.object(
+                    wake_runner, "Path", side_effect=NotImplementedError("WindowsPath on Linux")
+                ),
+                mock.patch.object(
+                    wake_probes, "Path", side_effect=NotImplementedError("WindowsPath on Linux")
+                ),
+            ):
                 # Existing shim on disk still resolves to sibling node.exe + script without touching Path()
                 resolved = wake_runner._wrap_windows_cmd([str(shim), "exec", "hi"])
                 self.assertEqual(resolved, [str(node_exe), str(js_file), "exec", "hi"])

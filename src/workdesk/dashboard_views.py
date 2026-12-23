@@ -66,6 +66,7 @@ def _parse_month(value: str | None, fallback: date) -> date:
     if (
         value
         and len(value) == 7
+        and value.isascii()
         and value[4] == "-"
         and value[:4].isdigit()
         and value[5:7].isdigit()

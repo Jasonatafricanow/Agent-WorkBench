@@ -261,6 +261,7 @@ class TaskWorktreesPhaseBTests(unittest.TestCase):
         ) as resp:
             names = ZipFile(io.BytesIO(resp.read())).namelist()
         self.assertIn("worktree.py", names)
+        self.assertIn("wake_probes.py", names)
 
     def test_submit_deliverable_dirty_gate_and_review_host_affinity(self) -> None:
         set_workspace_policy(

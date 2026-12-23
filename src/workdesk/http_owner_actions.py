@@ -901,7 +901,7 @@ def _owner_bulk_deliverables(app: Any, form: dict, ws: str) -> str:
 
 def _apply_one_triage_rec(
     app: Any, rec: dict, row: Any, *, rid: str, did: str, nonce: str, idx: int
-) -> bool:
+) -> None:
     act = rec.get("action") or "keep"
     why = rec.get("reason") or "按 AI 批量体检建议收口"
     src_ref = f"owner-web:triage-apply:{rid}"
@@ -922,7 +922,7 @@ def _apply_one_triage_rec(
                 }
             ],
         )
-        return True
+        return
     if act == "supersede":
         app.tasks.apply(
             actor=app.owner_actor,
@@ -938,7 +938,7 @@ def _apply_one_triage_rec(
                 }
             ],
         )
-        return True
+        return
     if act == "accept":
         ikey = f"owner:trg-acc:{rid}:{did}:{nonce}:{idx}"
         app.tasks.apply(
@@ -973,8 +973,6 @@ def _apply_one_triage_rec(
             reason=why,
             idempotency_key=ikey,
         )
-        return True
-    return True
 
 
 def _owner_apply_triage_batch(app: Any, form: dict, ws: str) -> str:
