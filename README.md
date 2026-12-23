@@ -15,7 +15,7 @@
 </p>
 <p align="center"><sub>Live capture of the 5-view read-only dashboard (<code>workdesk serve</code>) running on freshly seeded fictional demo tasks — NOW focus, pending human approval, deliverable sign-off, calendar, timeline, and project pool.</sub></p>
 
-Most multi-agent setups break the moment you close the chat window: tasks live in fragile Markdown/chat logs, agents claim work is "done" without receipts, concurrent wake-ups race on files, and delegation is all-or-nothing. **Agent WorkBench** (`v0.3.1`, Schema `v31`) puts tasks, deadlines, deliverables, approvals, and delegation ceilings under one SQL authority.
+Most multi-agent setups break the moment you close the chat window: tasks live in fragile Markdown/chat logs, agents claim work is "done" without receipts, concurrent wake-ups race on files, and delegation is all-or-nothing. **Agent WorkBench** (`v0.3.1`, Schema `v33`, including [ADR-0008](docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md) `git worktree` isolation & live observability) puts tasks, deadlines, deliverables, approvals, and delegation ceilings under one SQL authority.
 
 ---
 
@@ -84,7 +84,8 @@ node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/h
 Start with **[ADR-0003: Progressive Delegation](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)**, then explore:
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — One-page map of module dependencies, interface contracts, and known pitfalls
-- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 7-repository Docker Compose setup, env-var matrix, and full `v0.3.1` / Schema `v31` capability inventory
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 7-repository Docker Compose setup, env-var matrix, and full `v0.3.1` / Schema `v33` capability inventory
+- [docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md](docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md) — `git worktree` physical isolation & three-layer live process observability (Phase A–C)
 - [docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md) — Database-enforced concurrency guarantees
 - [docs/PROJECT_BLUEPRINT.md](docs/PROJECT_BLUEPRINT.md) (Chinese) — Full blueprint, state machine, and failure handling
 - [docs/CROSS_REPO_INTERFACE_MATRIX.md](docs/CROSS_REPO_INTERFACE_MATRIX.md) & [docs/SYSTEM_COMPONENT_BOUNDARIES.md](docs/SYSTEM_COMPONENT_BOUNDARIES.md) (Chinese) — Multi-repo protocol & ownership boundaries

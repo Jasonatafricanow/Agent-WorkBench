@@ -15,7 +15,7 @@
 </p>
 <p align="center"><sub>本地五视图只读看板（<code>workdesk serve</code>）实机录屏，运行在虚构演示库上：NOW 聚焦、待审批、待验收交付物、日历、时间线与项目池（零真实个人数据）。</sub></p>
 
-绝大多数多 Agent 方案一旦关掉聊天框就会失控：任务散落在聊天记录和 Markdown 里、Agent 没证据就声称“已完成”、并发唤醒互相覆盖状态、权限要么全放开要么步步卡死。**Agent WorkBench**（`v0.3.1`，Schema `v31`）用单一 SQL 权威层统一托管任务、截止日、交付物、审批与分级授权上限。
+绝大多数多 Agent 方案一旦关掉聊天框就会失控：任务散落在聊天记录和 Markdown 里、Agent 没证据就声称“已完成”、并发唤醒互相覆盖状态、权限要么全放开要么步步卡死。**Agent WorkBench**（`v0.3.1`，Schema `v33`，含 [ADR-0008](docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md) `git worktree` 物理隔离与三层实时可观测性）用单一 SQL 权威层统一托管任务、截止日、交付物、审批与分级授权上限。
 
 ---
 
@@ -84,7 +84,8 @@ node --test tests/host_workbot.test.mjs tests/host_mind_runtime.test.mjs tests/h
 **首先阅读：[责任转移与人类参与核心设计 ADR-0003](docs/ADR-0003-PROGRESSIVE-DELEGATION.md)**，然后按需查阅：
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 一页版架构地图（模块依赖、接口约定、已踩坑点）
-- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 七仓 Docker Compose 编排、容器环境变量矩阵与 `v0.3.1`（Schema `v31`）完整能力清单
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 七仓 Docker Compose 编排、容器环境变量矩阵与 `v0.3.1`（Schema `v33`）完整能力清单
+- [docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md](docs/ADR-0008-WORKTREE-ISOLATION-AND-LIVE-OBSERVABILITY.md) — `git worktree` 物理隔离与三层真实进程可观测性（Phase A–C）
 - [docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md](docs/ADR-0004-DB-ENFORCED-CONCURRENCY-INVARIANTS.md) — 数据库约束级并发不变量
 - [docs/PROJECT_BLUEPRINT.md](docs/PROJECT_BLUEPRINT.md) — 总体蓝图、状态机与故障处理
 - [docs/CROSS_REPO_INTERFACE_MATRIX.md](docs/CROSS_REPO_INTERFACE_MATRIX.md) & [docs/SYSTEM_COMPONENT_BOUNDARIES.md](docs/SYSTEM_COMPONENT_BOUNDARIES.md) — 跨仓协作协议矩阵与系统组件边界
