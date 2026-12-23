@@ -3329,6 +3329,20 @@ class _Batch:
         )
         return {"deliverable_id": did, "task_id": row["task_id"], "event_id": ev_id}
 
+    def _worktree_notice_extra(self, task_id: str) -> tuple[dict[str, Any], str]:
+        from . import worktrees as _wt_mod
+        wt = _wt_mod.latest_task_worktree(self.c, self.ws, task_id)
+        if not wt or wt["state"] not in ("active", "awaiting_review", "conflict"):
+            return {}, ""
+        extra = {
+            "worktree_branch": wt["branch_name"],
+            "worktree_host": wt["host_id"],
+            "worktree_diff": wt["diff_summary"],
+        }
+        diff_tail = f" · {extra['worktree_diff']}" if extra["worktree_diff"] else ""
+        line = f"\n分支：{extra['worktree_branch']} ({extra['worktree_host']}){diff_tail}"
+        return extra, line
+
     def op_executor_submit_deliverable(self, op: dict, evidence: str) -> dict:
         """Register or revise a task deliverable directly as SUBMITTED and auto-dispatch review when configured."""
         from .executors import assignment
@@ -3536,23 +3550,16 @@ class _Batch:
                     )
         # When Auto-Reviewer is actively reviewing and quiet_rework is on, hold owner notification
         # until compliance verdict (passed / conditional / escalated) so the owner is only paged once.
-        wt_latest = worktrees.latest_task_worktree(self.c, self.ws, task["id"])
-        wt_extra = (
-            {
-                "worktree_branch": wt_latest["branch_name"],
-                "worktree_host": wt_latest["host_id"],
-                "worktree_diff": wt_latest["diff_summary"],
-            }
-            if wt_latest and wt_latest["state"] in ("active", "awaiting_review", "conflict")
-            else {}
-        )
+        wt_extra, wt_line = self._worktree_notice_extra(task["id"])
         if not (review_dispatch and rp.quiet_rework):
-            who_row = self.c.execute("SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)).fetchone()
+            who_row = self.c.execute(
+                "SELECT display_name FROM principals WHERE id=?", (self.actor.principal_id,)
+            ).fetchone()
             who_name = who_row["display_name"] if who_row else self.actor.principal_id
-            msg = f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n提交：{who_name}\n产物：{artifact_ref}"
-            if wt_extra:
-                diff_tail = f" · {wt_extra['worktree_diff']}" if wt_extra["worktree_diff"] else ""
-                msg += f"\n分支：{wt_extra['worktree_branch']} ({wt_extra['worktree_host']}){diff_tail}"
+            msg = (
+                f"📦 交付物待验收：{title} (v{revision})\n任务：{task['title']}\n"
+                f"提交：{who_name}\n产物：{artifact_ref}{wt_line}"
+            )
             if review_dispatch:
                 msg += f"\n审核：已自动派给 {review_dispatch['reviewer_id']}（{review_tier} · 推荐模型 {review_dispatch['recommended_model']}）"
             elif review_degraded:
@@ -3807,27 +3814,14 @@ class _Batch:
                     """SELECT * FROM deliverable_reviews WHERE workspace_id=? AND deliverable_id=?
                        ORDER BY deliverable_revision DESC, created_at DESC LIMIT 5""",
                     (self.ws, did))]
-                from . import worktrees as _wt_mod
-                wt_cur = _wt_mod.latest_task_worktree(self.c, self.ws, task["id"])
-                wt_rev_extra = (
-                    {
-                        "worktree_branch": wt_cur["branch_name"],
-                        "worktree_host": wt_cur["host_id"],
-                        "worktree_diff": wt_cur["diff_summary"],
-                    }
-                    if wt_cur and wt_cur["state"] in ("active", "awaiting_review", "conflict")
-                    else {}
-                )
+                wt_rev_extra, wt_rev_line = self._worktree_notice_extra(task["id"])
                 esc_msg = format_review_notice(
                     task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
                     deliverable_id=did, deliverable_summary=dlv_summary,
                     artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                     escalated=True, rework_count=current_rework, max_rework_rounds=rp.max_rework_rounds,
                     previous_reviews=prev_revs,
-                )
-                if wt_rev_extra:
-                    diff_tail = f" · {wt_rev_extra['worktree_diff']}" if wt_rev_extra["worktree_diff"] else ""
-                    esc_msg += f"\n分支：{wt_rev_extra['worktree_branch']} ({wt_rev_extra['worktree_host']}){diff_tail}"
+                ) + wt_rev_line
                 self._enqueue_owner_notice(
                     task["id"],
                     esc_msg,
@@ -3893,26 +3887,13 @@ class _Batch:
                     and rp.batch_low_risk_passed
                 )
                 if not suppress_per_item:
-                    from . import worktrees as _wt_mod
-                    wt_cur = _wt_mod.latest_task_worktree(self.c, self.ws, task["id"])
-                    wt_rev_extra = (
-                        {
-                            "worktree_branch": wt_cur["branch_name"],
-                            "worktree_host": wt_cur["host_id"],
-                            "worktree_diff": wt_cur["diff_summary"],
-                        }
-                        if wt_cur and wt_cur["state"] in ("active", "awaiting_review", "conflict")
-                        else {}
-                    )
+                    wt_rev_extra, wt_rev_line = self._worktree_notice_extra(task["id"])
                     rev_msg = format_review_notice(
                         task["title"], job["deliverable_title"], job["revision"], who_name, review_obj,
                         deliverable_id=did, deliverable_summary=dlv_summary,
                         artifact_ref=job["artifact_ref"] or "", submitter_name=sub_name,
                         one_click_hint=one_click,
-                    )
-                    if wt_rev_extra:
-                        diff_tail = f" · {wt_rev_extra['worktree_diff']}" if wt_rev_extra["worktree_diff"] else ""
-                        rev_msg += f"\n分支：{wt_rev_extra['worktree_branch']} ({wt_rev_extra['worktree_host']}){diff_tail}"
+                    ) + wt_rev_line
                     self._enqueue_owner_notice(
                         task["id"],
                         rev_msg,

@@ -70,7 +70,17 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
             pass
     age, host = host_state(host_seen_at, time.time() if now is None else now)
     wt_alerts = fleet_counts["conflict_worktrees"] + fleet_counts["orphan_worktrees"]
-    attention = 1 if (counts["overdue"] or counts["unknown"] or counts["approvals"] or fleet_counts["stalled_runs"] or wt_alerts) else 0
+    attention = (
+        1
+        if (
+            counts["overdue"]
+            or counts["unknown"]
+            or counts["approvals"]
+            or fleet_counts["stalled_runs"]
+            or wt_alerts
+        )
+        else 0
+    )
     title = (now_task or {}).get("title") or ""
     parts = [_short(title, 14) if title else "无焦点"]
     if counts["approvals"]:
@@ -88,7 +98,12 @@ def build_status(tasks, actor, *, generated_at: str, host_seen_at: float | None,
         parts.append("Host离线")
     elif host == 1:
         parts.append("Host迟")
-    return {"contract": CONTRACT, "generated_at": generated_at, "now": title, **counts, **fleet_counts,
+    return {
+        "contract": CONTRACT,
+        "generated_at": generated_at,
+        "now": title,
+        **counts,
+        **fleet_counts,
             "host_age_seconds": age, "host_state": host, "level": max(host, attention),
             "line": " · ".join(parts), "brief": brief, "attention": attention,
             # Titles only: what is being worked on and what comes next for the owner.

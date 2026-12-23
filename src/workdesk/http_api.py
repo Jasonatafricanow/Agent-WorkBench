@@ -596,7 +596,7 @@ class WorkbenchApp:
             )
         }
 
-    def _auto_close_task_after_worktree_merge(self, wt_row: dict[str, Any]) -> None:
+    def auto_close_task_after_worktree_merge(self, wt_row: dict[str, Any]) -> None:
         if wt_row.get("state") != "merged":
             return
         ws = self.owner_actor.workspace_id
@@ -715,7 +715,11 @@ class WorkbenchApp:
             reason=reason or "主人点击签收并合并",
             now=now,
         )
-        return f"已签收并下发合并指令（{wt['branch_name']} -> {wt['host_id']}，待合并后自动结案）", {
+        msg = (
+            f"已签收并下发合并指令（{wt['branch_name']} -> "
+            f"{wt['host_id']}，待合并后自动结案）"
+        )
+        return msg, {
             "worktree": wt,
             "deliverable_id": clean_did or None,
             "task_id": clean_tid,
@@ -749,8 +753,9 @@ class WorkbenchApp:
                 if wt and wt.get("executor_id") and wt["executor_id"] in enrolled:
                     target = str(wt["executor_id"])
                 elif wt and wt.get("host_id"):
+                    wt_host = str(wt["host_id"]).lower()
                     for eid in enrolled:
-                        if worktrees.resolve_executor_host_id(conn, ws, eid).lower() == str(wt["host_id"]).lower():
+                        if worktrees.resolve_executor_host_id(conn, ws, eid).lower() == wt_host:
                             target = eid
                             break
             if not target or target not in enrolled:
@@ -763,8 +768,9 @@ class WorkbenchApp:
             )
             if is_cross_host and not wt.get("remote_pushed_sha") and not allow_unpushed_reset:
                 raise InvalidOperation(
-                    f"工作树 {wt['branch_name']} 在 {wt['host_id']} 尚未推送至远端（无 remote_pushed_sha），"
-                    f"跨设备切换至 {target_host} 会丢失未推送提交；请在原设备重派续跑或勾选放弃未推改动",
+                    f"工作树 {wt['branch_name']} 在 {wt['host_id']} 尚未推送至远端"
+                    f"（无 remote_pushed_sha），跨设备切换至 {target_host} 会丢失未推送提交；"
+                    "请在原设备重派续跑或勾选放弃未推改动",
                     field="target_executor_id",
                 )
         base = {"evidence_type": "explicit_user", "source_ref": f"{source_prefix}:{eff_key}"}
@@ -794,7 +800,11 @@ class WorkbenchApp:
             idempotency_key=f"{source_prefix}:{wt_action}:{eff_key}",
             operations=ops,
         )
-        if wt is not None and not is_cross_host and wt.get("state") in ("orphan_unknown", "conflict"):
+        if (
+            wt is not None
+            and not is_cross_host
+            and wt.get("state") in ("orphan_unknown", "conflict")
+        ):
             with write_transaction(self.db) as conn:
                 worktrees.mark_resumed_conn(conn, ws, clean_tid, wt["host_id"], stamp=now)
         msg = (
@@ -875,7 +885,8 @@ class WorkbenchApp:
             }
 
         raise InvalidOperation(
-            "wt_action must be accept_and_merge, merge_ff, merge_squash, prune, discard, or switch_host",
+            "wt_action must be accept_and_merge, merge_ff, merge_squash, "
+            "prune, discard, resume, or switch_host",
             field="wt_action",
         )
 
@@ -992,13 +1003,20 @@ class WorkbenchApp:
             if not aid:
                 raise InvalidOperation("assignment_id is required", field="assignment_id")
             if ctrl_action not in ("wrap_up", "kill"):
-                raise InvalidOperation("control_action must be wrap_up or kill", field="control_action")
+                raise InvalidOperation(
+                    "control_action must be wrap_up or kill", field="control_action"
+                )
+            default_r = (
+                "主人在 Agent 指挥中心请求优雅收尾"
+                if ctrl_action == "wrap_up"
+                else "主人在 Agent 指挥中心强杀进程"
+            )
             ctrl = executors.issue_run_control(
                 self.db,
                 ws,
                 assignment_id=aid,
                 action=ctrl_action,
-                reason=reason or ("主人在 Agent 指挥中心请求优雅收尾" if ctrl_action == "wrap_up" else "主人在 Agent 指挥中心强杀进程"),
+                reason=reason or default_r,
                 requested_by=f"owner-web:{self.owner_actor.principal_id}",
                 now=self.clock(),
             )
@@ -1628,7 +1646,9 @@ class WorkbenchApp:
         compact_runs = []
         for r in fleet["active_runs"]:
             tel = r.get("run_telemetry") if isinstance(r.get("run_telemetry"), dict) else {}
-            tail_lines = [ln for ln in str(r.get("live_tail") or "").splitlines() if ln.strip()][-6:]
+            tail_lines = [
+                ln for ln in str(r.get("live_tail") or "").splitlines() if ln.strip()
+            ][-6:]
             compact_runs.append({
                 "assignment_id": r["assignment_id"],
                 "task_id": r["task_id"],
@@ -1742,37 +1762,53 @@ class WorkbenchApp:
             return {"ok": True, "action": action, "today": self.mobile_today()}
         if action == "control_run":
             aid = str(body.get("assignment_id") or "").strip()
-            ctrl_action = str(body.get("control_action") or body.get("command") or "").strip().lower()
+            ctrl_action = (
+                str(body.get("control_action") or body.get("command") or "").strip().lower()
+            )
             if not aid:
                 raise InvalidOperation("assignment_id is required", field="assignment_id")
             if ctrl_action not in ("wrap_up", "kill"):
-                raise InvalidOperation("control_action must be wrap_up or kill", field="control_action")
+                raise InvalidOperation(
+                    "control_action must be wrap_up or kill", field="control_action"
+                )
+            mob_r = "手机端请求优雅收尾" if ctrl_action == "wrap_up" else "手机端请求强杀进程"
             ctrl = executors.issue_run_control(
                 self.db,
                 ws,
                 assignment_id=aid,
                 action=ctrl_action,
-                reason=reason or ("手机端请求优雅收尾" if ctrl_action == "wrap_up" else "手机端请求强杀进程"),
+                reason=reason or mob_r,
                 requested_by=f"owner-mobile:{self.owner_actor.principal_id}",
                 now=self.clock(),
             )
             verb = "优雅收尾" if ctrl["action"] == "wrap_up" else "强杀中止"
-            return {"ok": True, "action": action, "message": f"已下发「{verb}」指令", "control": ctrl,
-                    "today": self.mobile_today()}
+            return {
+                "ok": True,
+                "action": action,
+                "message": f"已下发「{verb}」指令",
+                "control": ctrl,
+                "today": self.mobile_today(),
+            }
         if action == "worktree_action":
+            tgt_exec = str(
+                body.get("target_executor_id") or body.get("executor_id") or ""
+            ).strip()
             msg, detail = self._execute_owner_worktree_action(
                 task_id=tid,
                 wt_action=str(body.get("wt_action") or body.get("command") or "").strip().lower(),
                 host_id=str(body.get("host_id") or "").strip(),
                 deliverable_id=str(body.get("deliverable_id") or "").strip(),
                 merge_mode=str(body.get("merge_mode") or "merge_ff").strip().lower(),
-                target_executor_id=str(body.get("target_executor_id") or body.get("executor_id") or "").strip(),
+                target_executor_id=tgt_exec,
                 allow_unpushed_reset=bool(body.get("allow_unpushed_reset")),
                 reason=reason,
                 source_prefix="owner-mobile",
                 key=key,
             )
-            return {"ok": True, "action": action, "message": msg, **detail, "today": self.mobile_today()}
+            return {
+                "ok": True, "action": action, "message": msg,
+                **detail, "today": self.mobile_today(),
+            }
         if action == "decide_approval":
             aid = str(body.get("approval_id") or body.get("request_id") or "").strip()
             if not aid:
@@ -3466,16 +3502,19 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                 except WorkbenchError as exc:
                     return self._send(400, {"ok": False, "code": exc.code, "message": str(exc)})
             if route == "/api/owner/live-fleet":
-                who_live = app.check_dashboard(self.headers.get("Authorization"))
-                if who_live != "owner" and not app.check_owner_api(self.headers.get("Authorization")):
-                    return self._send(401 if not who_live else 403, {"ok": False, "code": "UNAUTHORIZED"})
+                auth_hdr = self.headers.get("Authorization")
+                who_live = app.check_dashboard(auth_hdr)
+                if who_live != "owner" and not app.check_owner_api(auth_hdr):
+                    code = 401 if not who_live else 403
+                    return self._send(code, {"ok": False, "code": "UNAUTHORIZED"})
                 try:
-                    snap = executors.fleet_snapshot(app.db, app.owner_actor.workspace_id, now=app.clock())
+                    ws_id = app.owner_actor.workspace_id
+                    snap = executors.fleet_snapshot(app.db, ws_id, now=app.clock())
                     payload = {"ok": True, **snap}
                     if "fragments=1" in query:
                         from .device_ui import render_live_fragments
                         payload["fragments"] = render_live_fragments(
-                            app.db, app.owner_actor.workspace_id, snap, csrf_value(app.owner_token)
+                            app.db, ws_id, snap, csrf_value(app.owner_token)
                         )
                     return self._send(200, payload)
                 except WorkbenchError as exc:
@@ -3888,10 +3927,13 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                         result = worktrees.sync_worktree(app.db, executor, body, now=app.clock())
                         wt_row = result.get("worktree") if isinstance(result, dict) else None
                         if isinstance(wt_row, dict) and wt_row.get("state") == "merged":
-                            app._auto_close_task_after_worktree_merge(wt_row)
+                            app.auto_close_task_after_worktree_merge(wt_row)
                     elif action == "worktree_ops":
                         result = worktrees.list_pending_ops(
-                            app.db, executor, host_id=str(body.get("host_id") or ""), now=app.clock()
+                            app.db,
+                            executor,
+                            host_id=str(body.get("host_id") or ""),
+                            now=app.clock(),
                         )
                     elif action == "memory_search":
                         result = app.memory_bridge.search(
@@ -4058,7 +4100,8 @@ def make_handler(app: WorkbenchApp, *, host_api: bool = True):
                                                           "boss_why", "boss_what", "boss_blocker", "boss_verify",
                                                           "deliverable_id", "artifact_slot", "risk_tier",
                                                           "keep_open", "milestone", "next_action", "next_step",
-                                                          "kind", "executor_model", "worktree_evidence") if k in body}}
+                                                          "kind", "executor_model",
+                                                          "worktree_evidence") if k in body}}
                             if "attachments" in body:
                                 op["attachments"] = _sanitize_executor_attachments(body.get("attachments"))
                         elif action == "submit_review":

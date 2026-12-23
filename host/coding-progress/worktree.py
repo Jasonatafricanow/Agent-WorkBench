@@ -4,6 +4,7 @@ Binding granularity: 1 Task = 1 Branch (`wb/t-<task_id>`) = 1 Worktree.
 All operations are idempotent and fail-closed on HEAD mismatch, dirty trees, or sensitive paths.
 Never copies or links `.env` or secret files into worktrees.
 """
+
 from __future__ import annotations
 
 import os
@@ -18,11 +19,28 @@ WORKTREE_DIR_NAME = ".wb-worktrees"
 BRANCH_PREFIX = "wb/t-"
 _GIT_TIMEOUT_S = 30
 _PUSH_TIMEOUT_S = 60
-_FORBIDDEN_LINK_NAMES = frozenset({
-    ".env", ".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets", "credentials",
-    ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-})
-_FORBIDDEN_LINK_SUFFIXES = frozenset({".env", ".key", ".pem", ".p12", ".pfx", ".dpapi", ".jks", ".kdbx"})
+_FORBIDDEN_LINK_NAMES = frozenset(
+    {
+        ".env",
+        ".git",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        "secrets",
+        "credentials",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+)
+_FORBIDDEN_LINK_SUFFIXES = frozenset(
+    {".env", ".key", ".pem", ".p12", ".pfx", ".dpapi", ".jks", ".kdbx"}
+)
 
 
 class WorktreeError(RuntimeError):
@@ -60,7 +78,9 @@ def branch_name_for_task(task_id: str) -> str:
     return f"{BRANCH_PREFIX}{safe_task_slug(task_id)}"
 
 
-def _git_run(cwd: str | Path, args: list[str], *, timeout: int = _GIT_TIMEOUT_S) -> subprocess.CompletedProcess:
+def _git_run(
+    cwd: str | Path, args: list[str], *, timeout: int = _GIT_TIMEOUT_S
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
@@ -85,7 +105,7 @@ def _is_within(path: str | Path, base: str | Path) -> bool:
 
 
 def is_real_git_repo(repo_dir: str | Path | None) -> bool:
-    """Return True only when `repo_dir` is a genuine git repository (and subprocess.run is not mocked)."""
+    """Return True only when `repo_dir` is a real git repo (and subprocess.run isn't mocked)."""
     if not repo_dir or getattr(subprocess.run, "__module__", "") != "subprocess":
         return False
     p = Path(repo_dir)
@@ -109,7 +129,11 @@ def _ensure_local_git_exclude(repo_dir: Path, entry: str) -> None:
             gdir = (repo_dir / gdir).resolve()
         exclude = gdir / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
-        existing = exclude.read_text(encoding="utf-8", errors="ignore").splitlines() if exclude.is_file() else []
+        existing = (
+            exclude.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if exclude.is_file()
+            else []
+        )
         if entry not in existing:
             with open(exclude, "a", encoding="utf-8") as fh:
                 if existing and existing[-1].strip():
@@ -126,7 +150,7 @@ def default_worktree_path(
     worktree_root: str | Path | None = None,
     roots: list[str] | tuple[str, ...] | None = None,
 ) -> Path:
-    """Resolve worktree directory path, preferring `<authorized_root>/.wb-worktrees/<repo>/t-<slug>`."""
+    """Resolve worktree directory, preferring `<authorized_root>/.wb-worktrees/<repo>/t-<slug>`."""
     repo = Path(repo_dir).resolve()
     slug = safe_task_slug(task_id)
     if worktree_root:
@@ -159,7 +183,7 @@ def list_worktrees(repo_dir: str | Path) -> list[dict]:
             if cur is not None:
                 items.append(cur)
             cur = {
-                "path": Path(line[len("worktree "):].strip()).resolve(),
+                "path": Path(line[len("worktree ") :].strip()).resolve(),
                 "head": "",
                 "branch": "",
                 "bare": False,
@@ -171,7 +195,7 @@ def list_worktrees(repo_dir: str | Path) -> list[dict]:
                 cur["head"] = line[5:].strip()
             elif line.startswith("branch "):
                 ref = line[7:].strip()
-                cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+                cur["branch"] = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
             elif line == "bare":
                 cur["bare"] = True
             elif line == "detached":
@@ -209,8 +233,10 @@ def _is_safe_link_rel(rel: str) -> bool:
     return True
 
 
-def _apply_safe_link_hooks(repo_dir: Path, wt_path: Path, link_hooks: list[str] | tuple[str, ...] | None) -> list[str]:
-    """Optional read-only/shared dependency directory links (e.g. `node_modules`). Strictly blocks `.env`/secrets."""
+def _apply_safe_link_hooks(
+    repo_dir: Path, wt_path: Path, link_hooks: list[str] | tuple[str, ...] | None
+) -> list[str]:
+    """Optional shared dependency links (e.g. `node_modules`). Strictly blocks `.env`/secrets."""
     linked: list[str] = []
     for raw in link_hooks or ():
         rel = str(raw or "").strip()
@@ -224,6 +250,7 @@ def _apply_safe_link_hooks(repo_dir: Path, wt_path: Path, link_hooks: list[str] 
         try:
             if os.name == "nt" and src.is_dir():
                 import _winapi
+
                 _winapi.CreateJunction(str(src), str(dst))
                 linked.append(rel)
             else:
@@ -296,7 +323,8 @@ def ensure_worktree(
         else:
             if existing["branch"] != branch:
                 raise WorktreeConflictError(
-                    f"worktree path {wt_path} is checked out on branch {existing['branch']!r}, expected {branch!r}",
+                    f"worktree path {wt_path} is checked out on branch {existing['branch']!r}, "
+                    f"expected {branch!r}",
                     worktree_path=str(wt_path),
                     branch_name=branch,
                     expected_head_sha=expected_head_sha,
@@ -306,7 +334,8 @@ def ensure_worktree(
             actual_head = (hd.stdout or "").strip() if hd.returncode == 0 else existing["head"]
             if expected_head_sha and not _sha_matches(actual_head, expected_head_sha):
                 raise WorktreeConflictError(
-                    f"worktree HEAD mismatch on {branch}: expected {expected_head_sha[:12]}, found {actual_head[:12]}",
+                    f"worktree HEAD mismatch on {branch}: expected {expected_head_sha[:12]}, "
+                    f"found {actual_head[:12]}",
                     worktree_path=str(wt_path),
                     branch_name=branch,
                     expected_head_sha=expected_head_sha,
@@ -346,7 +375,9 @@ def ensure_worktree(
     if _branch_exists(repo, local_ref):
         add_res = _git_run(repo, ["worktree", "add", str(target_path), branch])
     elif remote_pushed_sha and _branch_exists(repo, remote_ref):
-        add_res = _git_run(repo, ["worktree", "add", "-b", branch, str(target_path), f"origin/{branch}"])
+        add_res = _git_run(
+            repo, ["worktree", "add", "-b", branch, str(target_path), f"origin/{branch}"]
+        )
     else:
         add_res = _git_run(repo, ["worktree", "add", "-b", branch, str(target_path), base_sha])
 
@@ -357,7 +388,8 @@ def ensure_worktree(
     actual_head = (hd.stdout or "").strip() if hd.returncode == 0 else base_sha
     if expected_head_sha and not _sha_matches(actual_head, expected_head_sha):
         raise WorktreeConflictError(
-            f"attached worktree HEAD mismatch on {branch}: expected {expected_head_sha[:12]}, found {actual_head[:12]}",
+            f"attached worktree HEAD mismatch on {branch}: expected {expected_head_sha[:12]}, "
+            f"found {actual_head[:12]}",
             worktree_path=str(target_path),
             branch_name=branch,
             expected_head_sha=expected_head_sha,
@@ -378,6 +410,37 @@ def ensure_worktree(
         "linked": linked,
         "state": "active",
     }
+
+
+def _collect_worktree_diff(wt: Path, base_sha: str) -> tuple[int, int, int, int, list[str], str]:
+    files_changed = insertions = deletions = commits_ahead = 0
+    changed_files: list[str] = []
+    stat_text = ""
+    valid_base = bool(base_sha and _branch_exists(wt, base_sha))
+    diff_range = f"{base_sha}..HEAD" if valid_base else None
+    if diff_range:
+        cnt = _git_run(wt, ["rev-list", "--count", diff_range], timeout=10)
+        if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+            commits_ahead = int(cnt.stdout.strip())
+        ns_args = ["diff", "--numstat", diff_range]
+        ds = _git_run(wt, ["diff", "--stat", diff_range], timeout=15)
+        if ds.returncode == 0:
+            stat_text = (ds.stdout or "").strip()[:1500]
+    else:
+        ns_args = ["diff", "--numstat"]
+    ns = _git_run(wt, ns_args, timeout=15)
+    if ns.returncode == 0:
+        for ln in (ns.stdout or "").splitlines():
+            parts = ln.split("\t", 2)
+            if len(parts) == 3:
+                files_changed += 1
+                if parts[0].isdigit():
+                    insertions += int(parts[0])
+                if parts[1].isdigit():
+                    deletions += int(parts[1])
+                if len(changed_files) < 40:
+                    changed_files.append(sanitize_text(parts[2].strip(), 180))
+    return files_changed, insertions, deletions, commits_ahead, changed_files, stat_text
 
 
 def snapshot_evidence(
@@ -401,55 +464,21 @@ def snapshot_evidence(
 
     st = _git_run(wt, ["status", "--porcelain"], timeout=10)
     dirty_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip()]
-    dirty_files = [sanitize_text(ln[3:].strip() if len(ln) > 3 else ln.strip(), 180) for ln in dirty_lines[:30]]
+    dirty_files = [
+        sanitize_text(ln[3:].strip() if len(ln) > 3 else ln.strip(), 180) for ln in dirty_lines[:30]
+    ]
     dirty_count = len(dirty_lines)
     clean = dirty_count == 0
 
-    files_changed = 0
-    insertions = 0
-    deletions = 0
-    changed_files: list[str] = []
-    stat_text = ""
-    commits_ahead = 0
+    files_changed, insertions, deletions, commits_ahead, changed_files, stat_text = (
+        _collect_worktree_diff(wt, base_sha)
+    )
 
-    valid_base = bool(base_sha and _branch_exists(wt, base_sha))
-    diff_range = f"{base_sha}..HEAD" if valid_base else None
-
-    if diff_range:
-        cnt = _git_run(wt, ["rev-list", "--count", diff_range], timeout=10)
-        if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
-            commits_ahead = int(cnt.stdout.strip())
-        ns = _git_run(wt, ["diff", "--numstat", diff_range], timeout=15)
-        if ns.returncode == 0:
-            for ln in (ns.stdout or "").splitlines():
-                parts = ln.split("\t", 2)
-                if len(parts) == 3:
-                    ins_s, del_s, fname = parts
-                    files_changed += 1
-                    if ins_s.isdigit():
-                        insertions += int(ins_s)
-                    if del_s.isdigit():
-                        deletions += int(del_s)
-                    if len(changed_files) < 40:
-                        changed_files.append(sanitize_text(fname.strip(), 180))
-        ds = _git_run(wt, ["diff", "--stat", diff_range], timeout=15)
-        if ds.returncode == 0:
-            stat_text = (ds.stdout or "").strip()[:1500]
-    else:
-        ns = _git_run(wt, ["diff", "--numstat"], timeout=10)
-        if ns.returncode == 0:
-            for ln in (ns.stdout or "").splitlines():
-                parts = ln.split("\t", 2)
-                if len(parts) == 3:
-                    files_changed += 1
-                    if parts[0].isdigit():
-                        insertions += int(parts[0])
-                    if parts[1].isdigit():
-                        deletions += int(parts[1])
-                    if len(changed_files) < 40:
-                        changed_files.append(sanitize_text(parts[2].strip(), 180))
-
-    diff_summary = f"+{insertions}/-{deletions} · {files_changed} files" if (files_changed or insertions or deletions) else ""
+    diff_summary = (
+        f"+{insertions}/-{deletions} · {files_changed} files"
+        if (files_changed or insertions or deletions)
+        else ""
+    )
     diff_stat = {
         "files_changed": files_changed,
         "insertions": insertions,
@@ -463,14 +492,21 @@ def snapshot_evidence(
 
     remote_pushed_sha = ""
     push_error = ""
-    if push_remote and clean and branch_name.startswith(BRANCH_PREFIX) and _has_remote(wt, remote_name):
+    if (
+        push_remote
+        and clean
+        and branch_name.startswith(BRANCH_PREFIX)
+        and _has_remote(wt, remote_name)
+    ):
         pr = _git_run(wt, ["push", "-u", remote_name, branch_name], timeout=_PUSH_TIMEOUT_S)
         if pr.returncode == 0:
             remote_pushed_sha = head_sha
         else:
             push_error = sanitize_text(pr.stderr.strip() or pr.stdout.strip(), 240)
 
-    eff_repo_key = repo_key or (wt.parent.name if wt.parent.parent.name == WORKTREE_DIR_NAME else wt.name)
+    eff_repo_key = repo_key or (
+        wt.parent.name if wt.parent.parent.name == WORKTREE_DIR_NAME else wt.name
+    )
     out = {
         "repo_key": eff_repo_key,
         "branch_name": branch_name,
@@ -498,6 +534,33 @@ def check_clean_for_handin(worktree_path: str | Path, *, base_sha: str = "") -> 
     return bool(snap["clean"]), snap
 
 
+def _apply_merge_mode(repo: Path, branch: str, mode: str, commit_message: str) -> dict | None:
+    if mode == "merge_ff":
+        m = _git_run(repo, ["merge", "--ff-only", branch], timeout=30)
+        if m.returncode != 0:
+            err = sanitize_text(
+                m.stderr.strip() or m.stdout.strip() or "fast-forward merge failed", 300
+            )
+            return {"ok": False, "state": "conflict", "error": err}
+        return None
+    m = _git_run(repo, ["merge", "--squash", branch], timeout=30)
+    if m.returncode != 0:
+        _git_run(repo, ["reset", "--merge"], timeout=15)
+        err = sanitize_text(m.stderr.strip() or m.stdout.strip() or "squash merge conflict", 300)
+        return {"ok": False, "state": "conflict", "error": err}
+    staged = _git_run(repo, ["diff", "--cached", "--quiet"], timeout=10)
+    if staged.returncode != 0:
+        msg = (commit_message or f"Merge {branch} (squash)").strip()
+        cm = _git_run(repo, ["commit", "-m", msg], timeout=30)
+        if cm.returncode != 0:
+            _git_run(repo, ["reset", "--merge"], timeout=15)
+            err = sanitize_text(
+                cm.stderr.strip() or cm.stdout.strip() or "squash commit failed", 300
+            )
+            return {"ok": False, "state": "conflict", "error": err}
+    return None
+
+
 def merge_worktree(
     repo_dir: str | Path,
     branch_name: str,
@@ -512,7 +575,11 @@ def merge_worktree(
     repo = Path(repo_dir).resolve()
     branch = str(branch_name or "").strip()
     if not branch.startswith(BRANCH_PREFIX):
-        return {"ok": False, "state": "conflict", "error": f"refusing to merge non-task branch {branch!r}"}
+        return {
+            "ok": False,
+            "state": "conflict",
+            "error": f"refusing to merge non-task branch {branch!r}",
+        }
     if mode not in ("merge_ff", "merge_squash"):
         return {"ok": False, "state": "conflict", "error": f"unsupported merge mode {mode!r}"}
     if not is_real_git_repo(repo):
@@ -524,12 +591,20 @@ def merge_worktree(
     if worktree_path and Path(worktree_path).is_dir():
         wt_st = _git_run(worktree_path, ["status", "--porcelain"], timeout=10)
         if wt_st.returncode == 0 and (wt_st.stdout or "").strip():
-            return {"ok": False, "state": "conflict", "error": "worktree has uncommitted changes; commit or discard first"}
+            return {
+                "ok": False,
+                "state": "conflict",
+                "error": "worktree has uncommitted changes; commit or discard first",
+            }
 
     # Fail closed if main checkout has uncommitted edits
     main_st = _git_run(repo, ["status", "--porcelain"], timeout=10)
     if main_st.returncode != 0 or (main_st.stdout or "").strip():
-        return {"ok": False, "state": "conflict", "error": "main repository working tree is dirty; refusing to merge"}
+        return {
+            "ok": False,
+            "state": "conflict",
+            "error": "main repository working tree is dirty; refusing to merge",
+        }
 
     cur_br_res = _git_run(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
     cur_br = (cur_br_res.stdout or "").strip() if cur_br_res.returncode == 0 else ""
@@ -544,43 +619,16 @@ def merge_worktree(
             ),
         }
 
-    if mode == "merge_ff":
-        m = _git_run(repo, ["merge", "--ff-only", branch], timeout=30)
-        if m.returncode != 0:
-            return {
-                "ok": False,
-                "state": "conflict",
-                "error": sanitize_text(m.stderr.strip() or m.stdout.strip() or "fast-forward merge failed", 300),
-            }
-    else:
-        m = _git_run(repo, ["merge", "--squash", branch], timeout=30)
-        if m.returncode != 0:
-            _git_run(repo, ["reset", "--merge"], timeout=15)
-            return {
-                "ok": False,
-                "state": "conflict",
-                "error": sanitize_text(m.stderr.strip() or m.stdout.strip() or "squash merge conflict", 300),
-            }
-        staged = _git_run(repo, ["diff", "--cached", "--quiet"], timeout=10)
-        if staged.returncode != 0:
-            msg = (commit_message or f"Merge {branch} (squash)").strip()
-            cm = _git_run(repo, ["commit", "-m", msg], timeout=30)
-            if cm.returncode != 0:
-                _git_run(repo, ["reset", "--merge"], timeout=15)
-                return {
-                    "ok": False,
-                    "state": "conflict",
-                    "error": sanitize_text(cm.stderr.strip() or cm.stdout.strip() or "squash commit failed", 300),
-                }
+    merge_err = _apply_merge_mode(repo, branch, mode, commit_message)
+    if merge_err is not None:
+        return merge_err
 
     hd = _git_run(repo, ["rev-parse", "HEAD"], timeout=10)
     merged_sha = (hd.stdout or "").strip() if hd.returncode == 0 else ""
     if push_remote and _has_remote(repo, "origin"):
         pr = _git_run(repo, ["push", "origin", eff_target], timeout=_PUSH_TIMEOUT_S)
         if pr.returncode != 0:
-            err = sanitize_text(
-                pr.stderr.strip() or pr.stdout.strip() or "git push failed", 240
-            )
+            err = sanitize_text(pr.stderr.strip() or pr.stdout.strip() or "git push failed", 240)
             return {
                 "ok": False,
                 "state": "conflict",
@@ -619,7 +667,11 @@ def prune_worktree(
         return {"ok": False, "state": "conflict", "error": f"repository not found: {repo}"}
     wt = Path(worktree_path).resolve() if worktree_path else None
     if wt is not None and _norm(wt) == _norm(repo):
-        return {"ok": False, "state": "conflict", "error": "refusing to prune primary repository checkout"}
+        return {
+            "ok": False,
+            "state": "conflict",
+            "error": "refusing to prune primary repository checkout",
+        }
 
     if wt is not None and wt.is_dir():
         if not force:
@@ -639,14 +691,20 @@ def prune_worktree(
             return {
                 "ok": False,
                 "state": "conflict",
-                "error": sanitize_text(rm.stderr.strip() or rm.stdout.strip() or "git worktree remove failed", 300),
+                "error": sanitize_text(
+                    rm.stderr.strip() or rm.stdout.strip() or "git worktree remove failed", 300
+                ),
             }
 
     _git_run(repo, ["worktree", "prune"], timeout=15)
 
     branch_deleted = False
     clean_br = str(branch_name or "").strip()
-    if delete_branch and clean_br.startswith(BRANCH_PREFIX) and _branch_exists(repo, f"refs/heads/{clean_br}"):
+    if (
+        delete_branch
+        and clean_br.startswith(BRANCH_PREFIX)
+        and _branch_exists(repo, f"refs/heads/{clean_br}")
+    ):
         flag = "-D" if (force or force_branch_delete) else "-d"
         bd = _git_run(repo, ["branch", flag, clean_br], timeout=15)
         branch_deleted = bd.returncode == 0
@@ -659,8 +717,8 @@ def prune_worktree(
 
 
 def execute_worktree_ops(config: dict, agent: str, *, call=None, host_id: str = "") -> list[dict]:
-    """Pull owner-requested worktree intents (`merge_requested`, `prune_requested`) and run them locally."""
-    from bridge import http_call, TransportError
+    """Pull owner worktree intents (`merge_requested`, `prune_requested`) and run them locally."""
+    from bridge import TransportError, http_call
 
     rpc = call or http_call
     eff_host = (host_id or config.get("label") or socket.gethostname()).strip()

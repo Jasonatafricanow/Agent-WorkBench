@@ -1,4 +1,5 @@
 """Offline real-git-repo unit & integration tests for ADR-0008 Phase B (`worktree.py` + hooks)."""
+
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ import worktree
 def _load_agent_mcp():
     try:
         import agent_mcp as mod
+
         return mod
     except ModuleNotFoundError as exc:
         if exc.name and not exc.name.startswith("mcp"):
@@ -37,6 +39,7 @@ def _load_agent_mcp():
                 def _reg(fn):
                     self._tool_manager._tools[fn.__name__] = _StubTool(fn)
                     return fn
+
                 return _reg
 
         mcp_pkg = types.ModuleType("mcp")
@@ -48,6 +51,7 @@ def _load_agent_mcp():
             {"mcp": mcp_pkg, "mcp.server": srv_pkg, "mcp.server.fastmcp": fast_mod},
         ):
             import importlib
+
             return importlib.import_module("agent_mcp")
 
 
@@ -112,7 +116,9 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertNotEqual(new_head, base_sha)
 
             with self.assertRaises(worktree.WorktreeConflictError) as ctx:
-                worktree.ensure_worktree(repo, "task-101", expected_head_sha=base_sha, roots=[str(root)])
+                worktree.ensure_worktree(
+                    repo, "task-101", expected_head_sha=base_sha, roots=[str(root)]
+                )
             self.assertEqual(ctx.exception.actual_head_sha, new_head)
             self.assertEqual(ctx.exception.expected_head_sha, base_sha)
 
@@ -146,7 +152,7 @@ class WorktreePhaseBTests(unittest.TestCase):
             discovered = sources.discover_repos([str(root)])
             self.assertEqual([r["name"] for r in discovered], ["service-core"])
 
-            # Transcript project_file() must unwrap worktree path back to real repo name while still blocking .env
+            # Transcript project_file() unwraps worktree path back to repo while blocking .env
             self.assertEqual(
                 sources.project_file(str(pa / "app.py"), str(pa), [root]),
                 ("service-core", "app.py"),
@@ -209,7 +215,7 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertEqual(snap["test_exit_code"], 0)
             self.assertIn("2 files", snap["diff_summary"])
 
-            # Cross-device handoff on Host B: fetches wb/t-task-202 from origin and builds worktree at pushed SHA
+            # Cross-device handoff on Host B: fetches wb/t-task-202 at pushed SHA
             wt_b = worktree.ensure_worktree(
                 repo_b,
                 "task-202",
@@ -246,7 +252,10 @@ class WorktreePhaseBTests(unittest.TestCase):
             self.assertFalse((wt_path / ".env.local").exists())
             self.assertFalse((wt_path / "tls.key").exists())
             self.assertIn("vendor_cache", wt["linked"])
-            self.assertEqual((wt_path / "vendor_cache" / "marker.txt").read_text(encoding="utf-8"), "shared-cache")
+            self.assertEqual(
+                (wt_path / "vendor_cache" / "marker.txt").read_text(encoding="utf-8"),
+                "shared-cache",
+            )
 
     def test_merge_ff_squash_conflict_and_prune_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,7 +272,9 @@ class WorktreePhaseBTests(unittest.TestCase):
 
             # Dirty main checkout MUST block merge
             (repo / "dirty_main.txt").write_text("unsaved", encoding="utf-8")
-            blocked = worktree.merge_worktree(repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1)
+            blocked = worktree.merge_worktree(
+                repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1
+            )
             self.assertFalse(blocked["ok"])
             self.assertEqual(blocked["state"], "conflict")
             (repo / "dirty_main.txt").unlink()
@@ -279,7 +290,9 @@ class WorktreePhaseBTests(unittest.TestCase):
             _git(repo, "checkout", "main")
             _git(repo, "branch", "-d", "dev-wip")
 
-            merged = worktree.merge_worktree(repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1)
+            merged = worktree.merge_worktree(
+                repo, wt1["branch_name"], mode="merge_ff", worktree_path=p1
+            )
             self.assertTrue(merged["ok"])
             self.assertEqual(merged["state"], "merged")
             self.assertTrue((repo / "ff.py").is_file())
@@ -315,15 +328,23 @@ class WorktreePhaseBTests(unittest.TestCase):
             _git(repo, "add", "other.py")
             _git(repo, "commit", "-m", "advance main")
 
-            ff_fail = worktree.merge_worktree(repo, wt2["branch_name"], mode="merge_ff", worktree_path=p2)
+            ff_fail = worktree.merge_worktree(
+                repo, wt2["branch_name"], mode="merge_ff", worktree_path=p2
+            )
             self.assertFalse(ff_fail["ok"])
 
             sq_ok = worktree.merge_worktree(
-                repo, wt2["branch_name"], mode="merge_squash", worktree_path=p2, commit_message="Squash task-sq"
+                repo,
+                wt2["branch_name"],
+                mode="merge_squash",
+                worktree_path=p2,
+                commit_message="Squash task-sq",
             )
             self.assertTrue(sq_ok["ok"])
             self.assertEqual((repo / "sq.py").read_text(encoding="utf-8"), "SQ = 2\n")
-            pr2 = worktree.prune_worktree(repo, p2, wt2["branch_name"], force=False, force_branch_delete=True)
+            pr2 = worktree.prune_worktree(
+                repo, p2, wt2["branch_name"], force=False, force_branch_delete=True
+            )
             self.assertTrue(pr2["ok"])
             self.assertTrue(pr2["branch_deleted"])
 
@@ -337,7 +358,9 @@ class WorktreePhaseBTests(unittest.TestCase):
             _git(repo, "add", "app.py")
             _git(repo, "commit", "-m", "main edit")
 
-            conf = worktree.merge_worktree(repo, wt3["branch_name"], mode="merge_squash", worktree_path=p3)
+            conf = worktree.merge_worktree(
+                repo, wt3["branch_name"], mode="merge_squash", worktree_path=p3
+            )
             self.assertFalse(conf["ok"])
             self.assertEqual(conf["state"], "conflict")
             self.assertEqual(_git(repo, "status", "--porcelain"), "")
@@ -373,7 +396,8 @@ class WorktreePhaseBTests(unittest.TestCase):
                 "  'wt_base': os.environ.get('WORKBENCH_WORKTREE_BASE_SHA', ''),\n"
                 "  'has_paid_key': 'OPENAI_API_KEY' in os.environ,\n"
                 "}\n"
-                "(pathlib.Path(os.environ['CAPTURE_FILE'])).write_text(json.dumps(meta), encoding='utf-8')\n",
+                "(pathlib.Path(os.environ['CAPTURE_FILE'])).write_text("
+                "json.dumps(meta), encoding='utf-8')\n",
                 encoding="utf-8",
             )
             capture_file = base / "capture.json"
@@ -419,18 +443,36 @@ class WorktreePhaseBTests(unittest.TestCase):
                 if action == "worktree_sync":
                     return {"executor_id": "dev-agy", "worktree": data}
                 if action == "submit_deliverable":
-                    return {"deliverable_id": "dlv-1", "worktree_evidence": data.get("worktree_evidence")}
+                    return {
+                        "deliverable_id": "dlv-1",
+                        "worktree_evidence": data.get("worktree_evidence"),
+                    }
                 return {}
 
-            def fake_build_cmd(agent, exe, prompt, config, j, agent_cfg, *, timeout_override=None, cwd_override=None):
+            def fake_build_cmd(
+                agent,
+                exe,
+                prompt,
+                config,
+                j,
+                agent_cfg,
+                *,
+                timeout_override=None,
+                cwd_override=None,
+            ):
                 inbox_open[0] = False  # simulate agent finalizing cleanly during run
                 return [sys.executable, str(worker_script)], (cwd_override or str(repo)), 60
 
-            with mock.patch.object(wake_runner, "state_dir", return_value=state), \
-                 mock.patch.object(bridge, "state_dir", return_value=state), \
-                 mock.patch.object(wake_runner, "settings", return_value=cfg), \
-                 mock.patch.object(wake_runner, "build_command", side_effect=fake_build_cmd), \
-                 mock.patch.dict(os.environ, {"CAPTURE_FILE": str(capture_file), "OPENAI_API_KEY": "sk-secret-123456"}):
+            with (
+                mock.patch.object(wake_runner, "state_dir", return_value=state),
+                mock.patch.object(bridge, "state_dir", return_value=state),
+                mock.patch.object(wake_runner, "settings", return_value=cfg),
+                mock.patch.object(wake_runner, "build_command", side_effect=fake_build_cmd),
+                mock.patch.dict(
+                    os.environ,
+                    {"CAPTURE_FILE": str(capture_file), "OPENAI_API_KEY": "sk-secret-123456"},
+                ),
+            ):
                 res = wake_runner.execute_assignment("agy", "wake-wt-1", call=fake_call)
 
             self.assertEqual(res["status"], "completed")
@@ -451,20 +493,27 @@ class WorktreePhaseBTests(unittest.TestCase):
             agent_mcp_mod = _load_agent_mcp()
             wt_dir = Path(captured["wt_path"])
             (wt_dir / "dirty_leftover.py").write_text("DIRTY = 1\n", encoding="utf-8")
-            with mock.patch.object(agent_mcp_mod, "settings", return_value=cfg), \
-                 mock.patch.object(agent_mcp_mod, "state_dir", return_value=state), \
-                 mock.patch.object(agent_mcp_mod, "http_call", side_effect=fake_call), \
-                 mock.patch.dict(os.environ, {
-                     "WORKBENCH_WORKTREE_PATH": str(wt_dir),
-                     "WORKBENCH_WORKTREE_BASE_SHA": base_sha,
-                     "WORKBENCH_REPO_KEY": "alpha-proj",
-                 }):
+            with (
+                mock.patch.object(agent_mcp_mod, "settings", return_value=cfg),
+                mock.patch.object(agent_mcp_mod, "state_dir", return_value=state),
+                mock.patch.object(agent_mcp_mod, "http_call", side_effect=fake_call),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "WORKBENCH_WORKTREE_PATH": str(wt_dir),
+                        "WORKBENCH_WORKTREE_BASE_SHA": base_sha,
+                        "WORKBENCH_REPO_KEY": "alpha-proj",
+                    },
+                ),
+            ):
                 mcp_srv = agent_mcp_mod.server("agy")
                 # Locate registered tools via FastMCP / MCPServer tool manager
                 tool_fn_dlv = mcp_srv._tool_manager._tools["submit_deliverable"].fn
                 tool_fn_rp = mcp_srv._tool_manager._tools["report_progress"].fn
                 with self.assertRaises(ValueError) as dlv_err:
-                    tool_fn_dlv(assignment_id="wake-wt-1", title="Demo", artifact_ref="wb/t-task-wt-1")
+                    tool_fn_dlv(
+                        assignment_id="wake-wt-1", title="Demo", artifact_ref="wb/t-task-wt-1"
+                    )
                 self.assertIn("dirty_leftover.py", str(dlv_err.exception))
 
                 with self.assertRaises(ValueError) as rp_err:
@@ -477,9 +526,11 @@ class WorktreePhaseBTests(unittest.TestCase):
                     )
                 self.assertIn("dirty_leftover.py", str(rp_err.exception))
 
-                # Clean the dirty file -> submit_deliverable passes and attaches verified worktree_evidence
+                # Clean dirty file -> submit_deliverable passes with verified worktree_evidence
                 (wt_dir / "dirty_leftover.py").unlink()
-                dlv_res = tool_fn_dlv(assignment_id="wake-wt-1", title="Demo", artifact_ref="wb/t-task-wt-1")
+                dlv_res = tool_fn_dlv(
+                    assignment_id="wake-wt-1", title="Demo", artifact_ref="wb/t-task-wt-1"
+                )
                 self.assertEqual(dlv_res["worktree_evidence"]["branch_name"], "wb/t-task-wt-1")
                 self.assertEqual(dlv_res["worktree_evidence"]["dirty_count"], 0)
                 self.assertEqual(dlv_res["worktree_evidence"]["base_sha"], base_sha)
@@ -498,12 +549,14 @@ class WorktreePhaseBTests(unittest.TestCase):
                     "base_sha": base_sha,
                 },
             }
-            rev_wt = wake_runner._prepare_task_worktree(cfg, "reviewer", rev_job, {}, fake_call, is_review_run=True)
+            rev_wt = wake_runner._prepare_task_worktree(
+                cfg, "reviewer", rev_job, {}, fake_call, is_review_run=True
+            )
             self.assertIsNotNone(rev_wt)
             self.assertTrue(rev_wt["is_review_wt"])
             self.assertEqual(Path(rev_wt["worktree_path"]).resolve(), wt_dir.resolve())
 
-            # Verify execute_worktree_ops executes merge_requested + prune_requested and reports back
+            # Verify execute_worktree_ops runs merge_requested + prune_requested and syncs back
             op_syncs = []
 
             def ops_call(c, a, action, data):

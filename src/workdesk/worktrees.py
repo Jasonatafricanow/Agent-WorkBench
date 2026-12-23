@@ -6,29 +6,32 @@ worktree lifecycles and report verified git evidence back through `/v1/executor/
 Owner/coordinator actions write SQL intent states (`merge_requested` / `prune_requested`) which
 the owning host pulls via `/v1/executor/worktree_ops` and executes idempotently.
 """
+
 from __future__ import annotations
 
 import json
 import re
 import sqlite3
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .contracts import ActorContext
 from .errors import Forbidden, InvalidOperation, NotFound
 from .storage import read_snapshot, utc_now, write_transaction
 
-WORKTREE_STATES = frozenset({
-    "active",
-    "awaiting_review",
-    "merge_requested",
-    "merged",
-    "prune_requested",
-    "pruned",
-    "orphan_unknown",
-    "conflict",
-})
+WORKTREE_STATES = frozenset(
+    {
+        "active",
+        "awaiting_review",
+        "merge_requested",
+        "merged",
+        "prune_requested",
+        "pruned",
+        "orphan_unknown",
+        "conflict",
+    }
+)
 WORKTREE_ACTIONS = frozenset({"merge_ff", "merge_squash", "prune", "discard"})
 _PENDING_INTENT_STATES = frozenset({"merge_requested", "prune_requested"})
 _TERMINAL_OR_ACK_STATES = frozenset({"merged", "pruned", "conflict", "orphan_unknown"})
@@ -255,7 +258,11 @@ def sync_worktree(
         eff_req_at = None
         if existing is not None:
             prev_state = str(existing["state"] or "")
-            if prev_state in _PENDING_INTENT_STATES and not clear_request and req_state not in _TERMINAL_OR_ACK_STATES:
+            if (
+                prev_state in _PENDING_INTENT_STATES
+                and not clear_request
+                and req_state not in _TERMINAL_OR_ACK_STATES
+            ):
                 # Never clobber a pending owner merge/prune intent with a routine active sync.
                 eff_state = prev_state
                 eff_req_action = str(existing["requested_action"] or "")
@@ -285,7 +292,8 @@ def sync_worktree(
                                ELSE task_worktrees.base_sha END,
                  head_sha=CASE WHEN excluded.head_sha!='' THEN excluded.head_sha
                                ELSE task_worktrees.head_sha END,
-                 remote_pushed_sha=CASE WHEN excluded.remote_pushed_sha!='' THEN excluded.remote_pushed_sha
+                 remote_pushed_sha=CASE WHEN excluded.remote_pushed_sha!=''
+                   THEN excluded.remote_pushed_sha
                                         ELSE task_worktrees.remote_pushed_sha END,
                  dirty_count=excluded.dirty_count,
                  diff_summary=CASE WHEN excluded.diff_summary!='' THEN excluded.diff_summary
@@ -356,7 +364,7 @@ def list_pending_ops(
     host_id: str = "",
     now: str | None = None,
 ) -> dict[str, Any]:
-    """Return pending owner-issued worktree operations (`merge_requested`, `prune_requested`) for this host."""
+    """Return pending owner worktree ops (`merge_requested`, `prune_requested`) for this host."""
     if actor.source != "executor":
         raise Forbidden("use the registered executor channel")
     with read_snapshot(database) as conn:
@@ -401,7 +409,9 @@ def request_worktree_action(
         raise InvalidOperation(
             f"action must be one of {', '.join(sorted(WORKTREE_ACTIONS))}", field="action"
         )
-    target_state = "merge_requested" if clean_action in ("merge_ff", "merge_squash") else "prune_requested"
+    target_state = (
+        "merge_requested" if clean_action in ("merge_ff", "merge_squash") else "prune_requested"
+    )
     clean_host = _clean_str(host_id, 120)
     clean_req = _clean_str(requested_by, 120) or "owner"
     clean_reason = _clean_str(reason, 300)
@@ -434,7 +444,16 @@ def request_worktree_action(
                SET state=?, requested_action=?, requested_by=?, requested_at=?,
                    last_error='', updated_at=?
                WHERE workspace_id=? AND task_id=? AND host_id=?""",
-            (target_state, clean_action, clean_req, stamp, stamp, workspace_id, clean_tid, eff_host),
+            (
+                target_state,
+                clean_action,
+                clean_req,
+                stamp,
+                stamp,
+                workspace_id,
+                clean_tid,
+                eff_host,
+            ),
         )
         _append_worktree_event(
             conn,
@@ -529,11 +548,13 @@ def mark_awaiting_review_conn(
     evidence: dict[str, Any] | None = None,
     now: str,
 ) -> None:
-    """Advance existing (or evidenced) task worktree to `awaiting_review` inside a SQL transaction."""
+    """Advance task worktree to `awaiting_review` inside a SQL transaction."""
     if not has_task_worktrees_table(conn):
         return
     ev = evidence if isinstance(evidence, dict) else {}
-    host_id = resolve_executor_host_id(conn, workspace_id, executor_id, str(ev.get("host_id") or ""))
+    host_id = resolve_executor_host_id(
+        conn, workspace_id, executor_id, str(ev.get("host_id") or "")
+    )
     existing = conn.execute(
         "SELECT * FROM task_worktrees WHERE workspace_id=? AND task_id=? AND host_id=?",
         (workspace_id, task_id, host_id),
@@ -582,13 +603,27 @@ def mark_awaiting_review_conn(
         if diff_stat
         else str(existing["diff_stat_json"] or "{}")
     )
-    dirty = max(0, int(ev.get("dirty_count") or 0)) if "dirty_count" in ev else int(existing["dirty_count"] or 0)
+    dirty = (
+        max(0, int(ev.get("dirty_count") or 0))
+        if "dirty_count" in ev
+        else int(existing["dirty_count"] or 0)
+    )
     conn.execute(
         """UPDATE task_worktrees
            SET head_sha=?, remote_pushed_sha=?, dirty_count=?, diff_summary=?,
                diff_stat_json=?, state='awaiting_review', last_error='', updated_at=?
            WHERE workspace_id=? AND task_id=? AND host_id=?""",
-        (head_sha, remote_sha, dirty, diff_summary, diff_stat_json, now, workspace_id, task_id, host_id),
+        (
+            head_sha,
+            remote_sha,
+            dirty,
+            diff_summary,
+            diff_stat_json,
+            now,
+            workspace_id,
+            task_id,
+            host_id,
+        ),
     )
 
 
@@ -638,7 +673,9 @@ def _enqueue_worktree_owner_notice(
             task_id,
             ws["owner_id"],
             "telegram",
-            json.dumps({"kind": kind, "task_id": task_id, "text": text, **extra}, ensure_ascii=False),
+            json.dumps(
+                {"kind": kind, "task_id": task_id, "text": text, **extra}, ensure_ascii=False
+            ),
             dedupe_key[:180],
             stamp,
             stamp,
@@ -656,16 +693,18 @@ def reconcile_worktrees_for_patrol(
 ) -> dict[str, list[dict[str, Any]]]:
     """Periodic SQL-only worktree governance (ADR-0008 Phase C).
 
-    1. Auto-schedule `prune_requested` for `merged` or `CANCELLED` worktrees past `prune_grace_hours`.
-    2. NEVER auto-delete expired `unknown` leases: mark them `orphan_unknown` and push an owner decision card.
+    1. Schedule `prune_requested` for `merged` or `CANCELLED` worktrees past `prune_grace_hours`.
+    2. NEVER auto-delete expired `unknown` leases: mark `orphan_unknown` and push decision card.
     3. Surface `conflict` worktrees with a deduped owner decision card.
     """
     stamp = now or utc_now()
     ref_dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     if ref_dt.tzinfo is None:
-        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
-    cutoff = (ref_dt - timedelta(hours=max(1, int(prune_grace_hours)))).astimezone(timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
+        ref_dt = ref_dt.replace(tzinfo=UTC)
+    cutoff = (
+        (ref_dt - timedelta(hours=max(1, int(prune_grace_hours))))
+        .astimezone(UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
     )
     prune_scheduled: list[dict[str, Any]] = []
     orphans_flagged: list[dict[str, Any]] = []
@@ -679,7 +718,7 @@ def reconcile_worktrees_for_patrol(
                 "conflicts_notified": conflicts_notified,
             }
 
-        # 1. Expired `unknown` leases -> `orphan_unknown` (checked FIRST so unknown is never pruned!)
+        # 1. Expired `unknown` leases -> `orphan_unknown` (checked first so never pruned!)
         unk_rows = conn.execute(
             """SELECT w.*, t.title AS task_title, we.id AS unknown_wake_id
                FROM task_worktrees w
@@ -726,7 +765,11 @@ def reconcile_worktrees_for_patrol(
                 stamp=stamp,
             )
             diff_bit = f" · {r['diff_summary']}" if r["diff_summary"] else ""
-            dirty_bit = f"（含 {int(r['dirty_count'] or 0)} 处未提交改动）" if int(r["dirty_count"] or 0) > 0 else ""
+            dirty_bit = (
+                f"（含 {int(r['dirty_count'] or 0)} 处未提交改动）"
+                if int(r["dirty_count"] or 0) > 0
+                else ""
+            )
             msg = (
                 f"工作树孤儿现场待裁决（严禁自动删目录）\n"
                 f"任务：{r['task_title']}\n"
@@ -749,12 +792,14 @@ def reconcile_worktrees_for_patrol(
                 },
                 stamp=stamp,
             )
-            orphans_flagged.append({
-                "task_id": r["task_id"],
-                "host_id": r["host_id"],
-                "branch_name": r["branch_name"],
-                "unknown_wake_id": r["unknown_wake_id"],
-            })
+            orphans_flagged.append(
+                {
+                    "task_id": r["task_id"],
+                    "host_id": r["host_id"],
+                    "branch_name": r["branch_name"],
+                    "unknown_wake_id": r["unknown_wake_id"],
+                }
+            )
 
         # 2. Overdue `merged` or `CANCELLED` worktrees past grace period -> `prune_requested`
         prune_rows = conn.execute(
@@ -769,13 +814,15 @@ def reconcile_worktrees_for_patrol(
                  )
                  AND NOT EXISTS (
                    SELECT 1 FROM wake_events we
-                   WHERE we.workspace_id=w.workspace_id AND we.task_id=w.task_id AND we.status='unknown'
+                   WHERE we.workspace_id=w.workspace_id
+                     AND we.task_id=w.task_id AND we.status='unknown'
                  )""",
             (workspace_id, cutoff, cutoff, cutoff),
         ).fetchall()
         for r in prune_rows:
             prune_reason = (
-                f"patrol 自动清理：{r['state']}/{r['task_state']} 已超过 {prune_grace_hours}h 宽限期"
+                f"patrol 自动清理：{r['state']}/{r['task_state']} "
+                f"已超过 {prune_grace_hours}h 宽限期"
             )
             conn.execute(
                 """UPDATE task_worktrees
@@ -801,12 +848,14 @@ def reconcile_worktrees_for_patrol(
                 source_ref=f"worktree:{r['host_id']}:{r['branch_name']}",
                 stamp=stamp,
             )
-            prune_scheduled.append({
-                "task_id": r["task_id"],
-                "host_id": r["host_id"],
-                "branch_name": r["branch_name"],
-                "previous_state": r["state"],
-            })
+            prune_scheduled.append(
+                {
+                    "task_id": r["task_id"],
+                    "host_id": r["host_id"],
+                    "branch_name": r["branch_name"],
+                    "previous_state": r["state"],
+                }
+            )
 
         # 3. Conflict worktrees -> deduped owner decision card (even if task is DONE)
         conf_rows = conn.execute(
@@ -840,11 +889,13 @@ def reconcile_worktrees_for_patrol(
                 stamp=stamp,
             )
             if sent:
-                conflicts_notified.append({
-                    "task_id": r["task_id"],
-                    "host_id": r["host_id"],
-                    "branch_name": r["branch_name"],
-                })
+                conflicts_notified.append(
+                    {
+                        "task_id": r["task_id"],
+                        "host_id": r["host_id"],
+                        "branch_name": r["branch_name"],
+                    }
+                )
 
     return {
         "prune_scheduled": prune_scheduled,

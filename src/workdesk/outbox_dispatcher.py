@@ -93,6 +93,29 @@ def _tg_opener(proxy: str = "") -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
+def _build_worktree_decision_markup(tid: str, fold_btn: dict) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "重派续跑", "callback_data": f"wb:wt:rs:{tid}"},
+                {"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"},
+            ],
+            [
+                {"text": "详情", "callback_data": f"wb:t:{tid}"},
+                fold_btn,
+            ],
+        ]
+    }
+
+
+def _append_worktree_merge_row(rows: list, payload: dict, did: str, tid: str, tid_ok: bool) -> None:
+    if payload.get("worktree_branch") and len(f"wb:wt:am:{did}") <= 64:
+        wt_row = [{"text": "签收并合并", "callback_data": f"wb:wt:am:{did}"}]
+        if tid_ok and len(f"wb:wt:dc:{tid}") <= 64:
+            wt_row.append({"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"})
+        rows.append(wt_row)
+
+
 def build_telegram_reply_markup(
     payload: dict,
     *,
@@ -123,18 +146,7 @@ def build_telegram_reply_markup(
     else:
         fold_btn = {"text": "折叠", "callback_data": "wb:fold"}
     if payload.get("kind") in ("worktree_orphan", "worktree_conflict") and tid_ok:
-        return {
-            "inline_keyboard": [
-                [
-                    {"text": "重派续跑", "callback_data": f"wb:wt:rs:{tid}"},
-                    {"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"},
-                ],
-                [
-                    {"text": "详情", "callback_data": f"wb:t:{tid}"},
-                    fold_btn,
-                ],
-            ]
-        }
+        return _build_worktree_decision_markup(tid, fold_btn)
     if did and len(did) <= 55 and owner_decision:
         keep_open = bool(payload.get("keep_open"))
         if payload.get("one_click_accept") or verdict == "passed":
@@ -147,11 +159,7 @@ def build_telegram_reply_markup(
         if tid_ok:
             row1.append({"text": "打回返工", "callback_data": f"wb:tr:{tid}"})
         rows = [row1]
-        if payload.get("worktree_branch") and len(f"wb:wt:am:{did}") <= 64:
-            wt_row = [{"text": "签收并合并", "callback_data": f"wb:wt:am:{did}"}]
-            if tid_ok and len(f"wb:wt:dc:{tid}") <= 64:
-                wt_row.append({"text": "丢弃工作树", "callback_data": f"wb:wt:dc:{tid}"})
-            rows.append(wt_row)
+        _append_worktree_merge_row(rows, payload, did, tid, tid_ok)
         if tid_ok:
             rows.append([
                 {"text": "写批示", "callback_data": f"wb:tn:{tid}"},

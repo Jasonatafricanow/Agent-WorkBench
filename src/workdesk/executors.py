@@ -25,7 +25,8 @@ _TAIL_SECRET_RE = re.compile(
     r"(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+|https?://[^/\s:@]+:[^/\s@]+@\S+)"
 )
 _VALID_LIVE_STATES = frozenset({
-    "starting", "working", "subproc", "waiting_human", "wrap_up", "stalled", "exited", "dead_unexpected",
+    "starting", "working", "subproc", "waiting_human",
+    "wrap_up", "stalled", "exited", "dead_unexpected",
 })
 
 
@@ -294,7 +295,9 @@ def derive_live_state(
         return "stalled"
     if health_signal in ("stalled", "looping"):
         return "stalled"
-    if freshness == "offline" or (heartbeat_age_seconds is not None and heartbeat_age_seconds > STALE_BUSY_SECONDS):
+    if freshness == "offline" or (
+        heartbeat_age_seconds is not None and heartbeat_age_seconds > STALE_BUSY_SECONDS
+    ):
         return "stalled"
     if has_pending_human:
         return "waiting_human"
@@ -326,12 +329,13 @@ def _upsert_active_run(
         ).fetchone()
         tid = str(wrow["task_id"] or "") if wrow else ""
     existing = conn.execute(
-        "SELECT started_at, telemetry_json FROM executor_active_runs WHERE workspace_id=? AND assignment_id=?",
+        "SELECT started_at, telemetry_json FROM executor_active_runs "
+        "WHERE workspace_id=? AND assignment_id=?",
         (workspace_id, assignment_id),
     ).fetchone()
     tel = _sanitize_run_telemetry(telemetry) if isinstance(telemetry, dict) and telemetry else {}
     if not tel and existing is not None:
-        # Preserve rich telemetry across bare control-ack heartbeats; only refresh heartbeat timestamp.
+        # Preserve rich telemetry across bare control-ack heartbeats; refresh timestamp only.
         conn.execute(
             """UPDATE executor_active_runs
                SET host_id=CASE WHEN ?!='' THEN ? ELSE host_id END,
@@ -372,9 +376,11 @@ def _upsert_active_run(
              telemetry_json, started_at, last_heartbeat_at, last_activity_at, updated_at
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(workspace_id, assignment_id) DO UPDATE SET
-             task_id=CASE WHEN excluded.task_id!='' THEN excluded.task_id ELSE executor_active_runs.task_id END,
+             task_id=CASE WHEN excluded.task_id!=''
+               THEN excluded.task_id ELSE executor_active_runs.task_id END,
              executor_id=excluded.executor_id,
-             host_id=CASE WHEN excluded.host_id!='' THEN excluded.host_id ELSE executor_active_runs.host_id END,
+             host_id=CASE WHEN excluded.host_id!=''
+               THEN excluded.host_id ELSE executor_active_runs.host_id END,
              worker_pid=COALESCE(excluded.worker_pid, executor_active_runs.worker_pid),
              child_pid=excluded.child_pid,
              child_cmdline=excluded.child_cmdline,
@@ -391,24 +397,32 @@ def _upsert_active_run(
              repeat_count=excluded.repeat_count,
              context_tokens=COALESCE(excluded.context_tokens, executor_active_runs.context_tokens),
              context_window=COALESCE(excluded.context_window, executor_active_runs.context_window),
-             context_percent=COALESCE(excluded.context_percent, executor_active_runs.context_percent),
+             context_percent=COALESCE(
+               excluded.context_percent, executor_active_runs.context_percent),
              focus=excluded.focus,
              last_action=excluded.last_action,
              recent_steps=excluded.recent_steps,
-             live_tail=CASE WHEN excluded.live_tail!='' THEN excluded.live_tail ELSE executor_active_runs.live_tail END,
-             branch_name=CASE WHEN excluded.branch_name!='' THEN excluded.branch_name ELSE executor_active_runs.branch_name END,
-             head_sha=CASE WHEN excluded.head_sha!='' THEN excluded.head_sha ELSE executor_active_runs.head_sha END,
+             live_tail=CASE WHEN excluded.live_tail!=''
+               THEN excluded.live_tail ELSE executor_active_runs.live_tail END,
+             branch_name=CASE WHEN excluded.branch_name!=''
+               THEN excluded.branch_name ELSE executor_active_runs.branch_name END,
+             head_sha=CASE WHEN excluded.head_sha!=''
+               THEN excluded.head_sha ELSE executor_active_runs.head_sha END,
              dirty_count=excluded.dirty_count,
-             diff_summary=CASE WHEN excluded.diff_summary!='' THEN excluded.diff_summary ELSE executor_active_runs.diff_summary END,
+             diff_summary=CASE WHEN excluded.diff_summary!=''
+               THEN excluded.diff_summary ELSE executor_active_runs.diff_summary END,
              telemetry_json=excluded.telemetry_json,
              last_heartbeat_at=excluded.last_heartbeat_at,
-             last_activity_at=COALESCE(excluded.last_activity_at, executor_active_runs.last_activity_at),
+             last_activity_at=COALESCE(
+               excluded.last_activity_at, executor_active_runs.last_activity_at),
              updated_at=excluded.updated_at""",
         (
             workspace_id, assignment_id, tid, executor_id, host_id,
             tel.get("worker_pid"), tel.get("child_pid"), str(tel.get("child_cmdline") or ""),
             phase, live_state, health, json.dumps(signals, ensure_ascii=False),
-            pid_alive_i, 1 if tel.get("subproc_active") else 0, 1 if tel.get("has_real_activity") else 0,
+            pid_alive_i,
+            1 if tel.get("subproc_active") else 0,
+            1 if tel.get("has_real_activity") else 0,
             int(tel.get("elapsed_seconds") or 0), int(tel.get("idle_seconds") or 0),
             int(tel.get("step_count") or 0), int(tel.get("repeat_count") or 0),
             tel.get("context_tokens"), tel.get("context_window"), tel.get("context_percent"),
@@ -579,7 +593,8 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
                 if not a_id or a_id == active_assignment:
                     continue
                 t_id = str(item.get("task_id") or "").strip()[:120] or None
-                item_tel = item.get("run_telemetry") if isinstance(item.get("run_telemetry"), dict) else item
+                raw_rt = item.get("run_telemetry")
+                item_tel = raw_rt if isinstance(raw_rt, dict) else item
                 _upsert_active_run(
                     conn,
                     workspace_id=actor.workspace_id,
@@ -590,7 +605,12 @@ def record_heartbeat(database, actor: ActorContext, data: dict, *, now: str | No
                     telemetry=item_tel,
                     stamp=stamp,
                 )
-            if status == "idle" and not active_assignment and not active_runs_batch and int(caps.get("active_slots") or 0) == 0:
+            if (
+                status == "idle"
+                and not active_assignment
+                and not active_runs_batch
+                and int(caps.get("active_slots") or 0) == 0
+            ):
                 conn.execute(
                     "DELETE FROM executor_active_runs WHERE workspace_id=? AND executor_id=?",
                     (actor.workspace_id, actor.principal_id),
@@ -772,6 +792,40 @@ def classify_run_health(
     return "healthy", signals
 
 
+_AR_NONEMPTY_STR_KEYS = (
+    "child_cmdline", "focus", "last_action", "recent_steps",
+    "live_tail", "branch_name", "head_sha", "diff_summary",
+)
+_AR_OPT_INT_KEYS = ("worker_pid", "child_pid", "context_tokens", "context_window")
+
+
+def _hydrate_active_run_telemetry(ar: dict | None, hb: dict, aid: str) -> dict | None:
+    if ar is None:
+        caps = hb.get("capabilities") or {}
+        return caps.get("run_telemetry") if hb.get("active_assignment_id") == aid else None
+    try:
+        parsed = json.loads(ar.get("telemetry_json") or "{}")
+        tel = parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        tel = {}
+    tel.setdefault("phase", ar.get("phase") or "main")
+    for k in ("elapsed_seconds", "idle_seconds", "step_count", "repeat_count"):
+        tel.setdefault(k, int(ar.get(k) or 0))
+    for k in ("subproc_active", "has_real_activity", "pid_alive"):
+        tel.setdefault(k, bool(ar.get(k)))
+    for k in _AR_OPT_INT_KEYS:
+        if ar.get(k) is not None:
+            tel.setdefault(k, int(ar[k]))
+    for k in _AR_NONEMPTY_STR_KEYS:
+        if ar.get(k):
+            tel.setdefault(k, ar[k])
+    if ar.get("dirty_count"):
+        tel.setdefault("dirty_count", int(ar["dirty_count"]))
+    if ar.get("context_percent") is not None:
+        tel.setdefault("context_percent", float(ar["context_percent"]))
+    return tel
+
+
 def list_active_runs(
     database,
     workspace: str,
@@ -780,7 +834,7 @@ def list_active_runs(
     idle_threshold_s: int = 900,
     repeat_threshold: int = 5,
 ) -> list[dict]:
-    """List currently active/busy executor runs with per-assignment telemetry, OS liveness, and 5-state badges."""
+    """List active executor runs with per-assignment telemetry, OS liveness, and 5-state badges."""
     ref = now or utc_now()
     with read_snapshot(database) as conn:
         hbs = heartbeats_map(conn, workspace, ref)
@@ -817,12 +871,14 @@ def list_active_runs(
         if task_ids:
             ph = ",".join("?" * len(task_ids))
             for hr in conn.execute(
-                f"SELECT DISTINCT task_id FROM human_action_requests WHERE workspace_id=? AND status='pending' AND task_id IN ({ph})",
+                "SELECT DISTINCT task_id FROM human_action_requests "
+                f"WHERE workspace_id=? AND status='pending' AND task_id IN ({ph})",
                 (workspace, *task_ids),
             ).fetchall():
                 pending_human_tasks.add(hr["task_id"])
             for apr in conn.execute(
-                f"SELECT DISTINCT task_id FROM approval_requests WHERE workspace_id=? AND status='pending' AND task_id IN ({ph})",
+                "SELECT DISTINCT task_id FROM approval_requests "
+                f"WHERE workspace_id=? AND status='pending' AND task_id IN ({ph})",
                 (workspace, *task_ids),
             ).fetchall():
                 pending_human_tasks.add(apr["task_id"])
@@ -832,58 +888,15 @@ def list_active_runs(
             ref_str = str(r["host_run_ref"] or "")
             eid = (
                 ref_str.split(":")[1]
-                if (ref_str.startswith("executor:") or ref_str.startswith("review:")) and ref_str.count(":") >= 2
+                if (
+                    (ref_str.startswith("executor:") or ref_str.startswith("review:"))
+                    and ref_str.count(":") >= 2
+                )
                 else (r["executor_id"] or "")
             )
             hb = hbs.get(eid) or {}
-            caps = hb.get("capabilities") or {}
             ar = ar_map.get(aid)
-            tel: dict | None = None
-            if ar is not None:
-                try:
-                    parsed = json.loads(ar.get("telemetry_json") or "{}")
-                    tel = parsed if isinstance(parsed, dict) else {}
-                except ValueError:
-                    tel = {}
-                # Ensure column-level authoritative fields are always reflected
-                tel.setdefault("phase", ar.get("phase") or "main")
-                tel.setdefault("elapsed_seconds", int(ar.get("elapsed_seconds") or 0))
-                tel.setdefault("idle_seconds", int(ar.get("idle_seconds") or 0))
-                tel.setdefault("step_count", int(ar.get("step_count") or 0))
-                tel.setdefault("repeat_count", int(ar.get("repeat_count") or 0))
-                tel.setdefault("subproc_active", bool(ar.get("subproc_active")))
-                tel.setdefault("has_real_activity", bool(ar.get("has_real_activity")))
-                tel.setdefault("pid_alive", bool(ar.get("pid_alive")))
-                if ar.get("worker_pid") is not None:
-                    tel.setdefault("worker_pid", int(ar["worker_pid"]))
-                if ar.get("child_pid") is not None:
-                    tel.setdefault("child_pid", int(ar["child_pid"]))
-                if ar.get("child_cmdline"):
-                    tel.setdefault("child_cmdline", ar["child_cmdline"])
-                if ar.get("focus"):
-                    tel.setdefault("focus", ar["focus"])
-                if ar.get("last_action"):
-                    tel.setdefault("last_action", ar["last_action"])
-                if ar.get("recent_steps"):
-                    tel.setdefault("recent_steps", ar["recent_steps"])
-                if ar.get("live_tail"):
-                    tel.setdefault("live_tail", ar["live_tail"])
-                if ar.get("branch_name"):
-                    tel.setdefault("branch_name", ar["branch_name"])
-                if ar.get("head_sha"):
-                    tel.setdefault("head_sha", ar["head_sha"])
-                if ar.get("diff_summary"):
-                    tel.setdefault("diff_summary", ar["diff_summary"])
-                if ar.get("dirty_count"):
-                    tel.setdefault("dirty_count", int(ar["dirty_count"]))
-                if ar.get("context_tokens") is not None:
-                    tel.setdefault("context_tokens", int(ar["context_tokens"]))
-                if ar.get("context_window") is not None:
-                    tel.setdefault("context_window", int(ar["context_window"]))
-                if ar.get("context_percent") is not None:
-                    tel.setdefault("context_percent", float(ar["context_percent"]))
-            elif hb.get("active_assignment_id") == aid:
-                tel = caps.get("run_telemetry")
+            tel = _hydrate_active_run_telemetry(ar, hb, aid)
 
             health, signals = classify_run_health(
                 tel, idle_threshold_s=idle_threshold_s, repeat_threshold=repeat_threshold
@@ -891,7 +904,11 @@ def list_active_runs(
             run_last_hb = (ar.get("last_heartbeat_at") if ar else None) or hb.get("last_seen_at")
             hb_age, freshness, run_online = heartbeat_freshness(
                 run_last_hb,
-                "busy" if (ar is not None or hb.get("runner_status") == "busy") else hb.get("runner_status"),
+                (
+                    "busy"
+                    if (ar is not None or hb.get("runner_status") == "busy")
+                    else hb.get("runner_status")
+                ),
                 ref,
             )
             has_pending_human = r["task_id"] in pending_human_tasks
@@ -911,7 +928,11 @@ def list_active_runs(
                 "origin": r["origin"] or "",
                 "executor_id": eid,
                 "display_name": r["display_name"] or eid,
-                "host_id": (ar.get("host_id") if ar and ar.get("host_id") else None) or hb.get("hostname") or "",
+                "host_id": (
+                    (ar.get("host_id") if ar and ar.get("host_id") else None)
+                    or hb.get("hostname")
+                    or ""
+                ),
                 "online": bool(run_online or hb.get("online")),
                 "freshness": freshness,
                 "heartbeat_age_seconds": hb_age,
@@ -1159,8 +1180,10 @@ def heartbeats_map(conn, workspace: str, now: str | None = None) -> dict[str, di
         except (TypeError, ValueError):
             max_conc = 1
         try:
-            active_slots = max(0, int(caps.get("active_slots"))) if caps.get("active_slots") is not None else (
-                1 if (online and r["status"] == "busy") else 0
+            active_slots = (
+                max(0, int(caps.get("active_slots")))
+                if caps.get("active_slots") is not None
+                else (1 if (online and r["status"] == "busy") else 0)
             )
         except (TypeError, ValueError):
             active_slots = 1 if (online and r["status"] == "busy") else 0
@@ -1182,8 +1205,89 @@ def heartbeats_map(conn, workspace: str, now: str | None = None) -> dict[str, di
     return out
 
 
+def _accumulate_host_agent(
+    hosts_map: dict[str, dict],
+    *,
+    pid: str,
+    disp: str,
+    hb: dict,
+    exec_runs: list[dict],
+    dev_info: tuple[str, str, str] | None,
+    exec_name_map: dict[str, str],
+) -> tuple[str, bool, bool]:
+    freshness = hb.get("freshness") or "offline"
+    online = bool(hb.get("online"))
+    is_busy = bool(exec_runs) or (online and hb.get("runner_status") == "busy")
+    max_conc = int(hb.get("max_concurrent_runs") or 1)
+    used_slots = max(len(exec_runs), int(hb.get("active_slots") or 0)) if online else len(exec_runs)
+
+    if dev_info:
+        host_key, host_label, client = f"device:{dev_info[0]}", dev_info[1], dev_info[2]
+    else:
+        hname = (hb.get("hostname") or "").strip()
+        host_key = f"host:{hname.lower()}" if hname else "host:standalone"
+        host_label, client = (hname or "单机接入"), pid
+
+    entry = hosts_map.get(host_key)
+    if entry is None:
+        entry = {
+            "host_key": host_key,
+            "label": host_label,
+            "freshness": "offline",
+            "online": False,
+            "heartbeat_age_seconds": None,
+            "active_slots": 0,
+            "max_slots": 0,
+            "active_runs": 0,
+            "wake_enabled": False,
+            "repos": [],
+            "agents": [],
+        }
+        hosts_map[host_key] = entry
+
+    rank = {"fresh": 2, "delayed": 1, "offline": 0}
+    if rank[freshness] > rank[entry["freshness"]]:
+        entry["freshness"] = freshness
+    if online:
+        entry["online"] = True
+    age = hb.get("heartbeat_age_seconds")
+    if age is not None and (
+        entry["heartbeat_age_seconds"] is None or age < entry["heartbeat_age_seconds"]
+    ):
+        entry["heartbeat_age_seconds"] = age
+    entry["active_slots"] += used_slots
+    entry["max_slots"] += max_conc
+    entry["active_runs"] += len(exec_runs)
+    entry["wake_enabled"] = entry["wake_enabled"] or bool(hb.get("wake_enabled"))
+    if hb.get("repos") and not entry["repos"]:
+        entry["repos"] = [
+            {
+                "name": rp.get("name", ""),
+                "branch": rp.get("branch") or rp.get("git_branch") or "",
+                "dirty": bool(rp.get("dirty")),
+            }
+            for rp in hb["repos"][:20]
+            if isinstance(rp, dict) and rp.get("name")
+        ]
+    entry["agents"].append({
+        "executor_id": pid,
+        "display_name": exec_name_map.get(pid, disp),
+        "client": client,
+        "online": online,
+        "freshness": freshness,
+        "heartbeat_age_seconds": age,
+        "last_seen_at": hb.get("last_seen_at"),
+        "runner_status": "busy" if is_busy else (hb.get("runner_status") or "offline"),
+        "wake_enabled": bool(hb.get("wake_enabled")),
+        "active_slots": used_slots,
+        "max_concurrent_runs": max_conc,
+        "active_run_count": len(exec_runs),
+    })
+    return freshness, bool(hb.get("wake_enabled")), is_busy
+
+
 def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
-    """Unified multi-device live fleet & active Run projection for /devices, /api/mobile/hub, and /status/v1."""
+    """Unified multi-device live fleet & Run projection for /devices, /api/mobile/hub, /status."""
     ref = now or utc_now()
     active_runs = list_active_runs(database, workspace, now=ref)
     runs_by_exec: dict[str, list[dict]] = {}
@@ -1215,91 +1319,32 @@ def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
 
     for pid, disp in all_execs:
         hb = hbs.get(pid) or {}
-        freshness = hb.get("freshness") or "offline"
-        online = bool(hb.get("online"))
+        freshness, wake_on, is_busy = _accumulate_host_agent(
+            hosts_map,
+            pid=pid,
+            disp=disp,
+            hb=hb,
+            exec_runs=runs_by_exec.get(pid) or [],
+            dev_info=device_by_pid.get(pid),
+            exec_name_map=exec_name_map,
+        )
         if freshness == "fresh":
             fresh_agents += 1
         elif freshness == "delayed":
             delayed_agents += 1
         else:
             offline_agents += 1
-        if hb.get("wake_enabled"):
+        if wake_on:
             wake_agents += 1
-        exec_runs = runs_by_exec.get(pid) or []
-        is_busy = bool(exec_runs) or (online and hb.get("runner_status") == "busy")
         if is_busy:
             busy_agents += 1
-        max_conc = int(hb.get("max_concurrent_runs") or 1)
-        used_slots = max(len(exec_runs), int(hb.get("active_slots") or 0)) if online else len(exec_runs)
-
-        dev_info = device_by_pid.get(pid)
-        if dev_info:
-            host_key = f"device:{dev_info[0]}"
-            host_label = dev_info[1]
-            client = dev_info[2]
-        else:
-            hname = (hb.get("hostname") or "").strip()
-            host_key = f"host:{hname.lower()}" if hname else "host:standalone"
-            host_label = hname or "单机接入"
-            client = pid
-
-        entry = hosts_map.get(host_key)
-        if entry is None:
-            entry = {
-                "host_key": host_key,
-                "label": host_label,
-                "freshness": "offline",
-                "online": False,
-                "heartbeat_age_seconds": None,
-                "active_slots": 0,
-                "max_slots": 0,
-                "active_runs": 0,
-                "wake_enabled": False,
-                "repos": [],
-                "agents": [],
-            }
-            hosts_map[host_key] = entry
-
-        rank = {"fresh": 2, "delayed": 1, "offline": 0}
-        if rank[freshness] > rank[entry["freshness"]]:
-            entry["freshness"] = freshness
-        if online:
-            entry["online"] = True
-        age = hb.get("heartbeat_age_seconds")
-        if age is not None and (entry["heartbeat_age_seconds"] is None or age < entry["heartbeat_age_seconds"]):
-            entry["heartbeat_age_seconds"] = age
-        entry["active_slots"] += used_slots
-        entry["max_slots"] += max_conc
-        entry["active_runs"] += len(exec_runs)
-        entry["wake_enabled"] = entry["wake_enabled"] or bool(hb.get("wake_enabled"))
-        if hb.get("repos") and not entry["repos"]:
-            entry["repos"] = [
-                {
-                    "name": rp.get("name", ""),
-                    "branch": rp.get("branch") or rp.get("git_branch") or "",
-                    "dirty": bool(rp.get("dirty")),
-                }
-                for rp in hb["repos"][:20]
-                if isinstance(rp, dict) and rp.get("name")
-            ]
-        entry["agents"].append({
-            "executor_id": pid,
-            "display_name": exec_name_map.get(pid, disp),
-            "client": client,
-            "online": online,
-            "freshness": freshness,
-            "heartbeat_age_seconds": age,
-            "last_seen_at": hb.get("last_seen_at"),
-            "runner_status": "busy" if is_busy else (hb.get("runner_status") or "offline"),
-            "wake_enabled": bool(hb.get("wake_enabled")),
-            "active_slots": used_slots,
-            "max_concurrent_runs": max_conc,
-            "active_run_count": len(exec_runs),
-        })
 
     hosts = sorted(
         hosts_map.values(),
-        key=lambda h: ({"fresh": 0, "delayed": 1, "offline": 2}[h["freshness"]], h["label"].lower()),
+        key=lambda h: (
+            {"fresh": 0, "delayed": 1, "offline": 2}[h["freshness"]],
+            h["label"].lower(),
+        ),
     )
     stalled_runs = sum(1 for r in active_runs if r["live_state"] == "stalled")
     subproc_runs = sum(1 for r in active_runs if r["live_state"] == "subproc")
@@ -1323,7 +1368,9 @@ def fleet_snapshot(database, workspace: str, *, now: str | None = None) -> dict:
                 "dirty_count": wt["dirty_count"],
                 "diff_summary": wt["diff_summary"],
             }
-    active_worktrees = sum(1 for w in wt_rows if w["state"] in ("active", "awaiting_review", "merge_requested"))
+    active_worktrees = sum(
+        1 for w in wt_rows if w["state"] in ("active", "awaiting_review", "merge_requested")
+    )
     conflict_worktrees = sum(1 for w in wt_rows if w["state"] == "conflict")
     orphan_worktrees = sum(1 for w in wt_rows if w["state"] == "orphan_unknown")
 
@@ -1678,9 +1725,10 @@ def _can_claim_dev_wake(conn, workspace: str, actor_id: str, row, hbs: dict, ref
 
 
 def _same_host_reviewers(
-    conn, workspace: str, host_id: str, hbs: dict[str, dict], *, exclude_principal: str | None = None
+    conn, workspace: str, host_id: str, hbs: dict[str, dict],
+    *, exclude_principal: str | None = None,
 ) -> list[str]:
-    """Return online eligible reviewers located on `host_id` (for unpushed local worktree affinity)."""
+    """Return online eligible reviewers on `host_id` (for unpushed local worktree affinity)."""
     needle = (host_id or "").strip().lower()
     if not needle:
         return []
@@ -1721,7 +1769,9 @@ def _can_claim_review_wake(conn, workspace: str, actor_id: str, row, submitter: 
     wt = worktrees.latest_task_worktree(conn, workspace, row["task_id"])
     affinity_order: list[str] | None = None
     if wt and wt["state"] in ("active", "awaiting_review") and not wt.get("remote_pushed_sha"):
-        same_host = _same_host_reviewers(conn, workspace, wt["host_id"], hbs, exclude_principal=submitter)
+        same_host = _same_host_reviewers(
+            conn, workspace, wt["host_id"], hbs, exclude_principal=submitter
+        )
         if same_host:
             affinity_order = same_host
     if rev_exec == POOL_REVIEW or target_pool == POOL_REVIEW:
@@ -1845,6 +1895,12 @@ def build_dev_resume_payload(conn, workspace_id: str, task_id: str) -> tuple[dic
     return latest_checkpoint, (resume_ctx or None)
 
 
+def _attach_latest_worktree(conn, workspace_id: str, task_id: str, item: dict) -> None:
+    wt = worktrees.latest_task_worktree(conn, workspace_id, task_id)
+    if wt is not None:
+        item["worktree"] = wt
+
+
 def inbox(database, actor, *, now: str | None = None):
     ref = now or utc_now()
     with read_snapshot(database) as conn:
@@ -1900,9 +1956,7 @@ def inbox(database, actor, *, now: str | None = None):
             item["latest_checkpoint"], item["resume_context"] = build_dev_resume_payload(
                 conn, actor.workspace_id, tid
             )
-            wt = worktrees.latest_task_worktree(conn, actor.workspace_id, tid)
-            if wt is not None:
-                item["worktree"] = wt
+            _attach_latest_worktree(conn, actor.workspace_id, tid, item)
             out.append(item)
 
         # Independent deliverable review assignments (direct, pool:review, or online standby fallback).
@@ -1963,9 +2017,7 @@ def inbox(database, actor, *, now: str | None = None):
                 "recommended_model": select_review_model(row["executor_model"], policy=rp),
                 "previous_reviews": prev,
             }
-            wt = worktrees.latest_task_worktree(conn, actor.workspace_id, row["task_id"])
-            if wt is not None:
-                r["worktree"] = wt
+            _attach_latest_worktree(conn, actor.workspace_id, row["task_id"], r)
             out.append(r)
 
         # 3. Pending lightweight AI triage assignments (`workbench.triage`) for reviewers

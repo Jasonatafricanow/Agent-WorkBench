@@ -140,7 +140,7 @@ _ACTIVE_TOOL_BINARIES = frozenset({
 
 
 def _build_child_env(agent_cfg=None, *, assignment_id="", task_id="", is_review=False, extra=None):
-    """Build sanitized subprocess environment, stripping paid API keys and WorkBench admin tokens."""
+    """Build sanitized subprocess env, stripping paid API keys and WorkBench admin tokens."""
     env = os.environ.copy()
     allow_passthrough = {
         str(k).strip() for k in ((agent_cfg or {}).get("passthrough_env") or ()) if str(k).strip()
@@ -183,7 +183,7 @@ def _is_pid_alive(pid):
                 return bool(ok and code.value == STILL_ACTIVE)
             finally:
                 kernel32.CloseHandle(handle)
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             return False
     try:
         os.kill(pid, 0)
@@ -204,83 +204,94 @@ def _is_pid_alive(pid):
     return True
 
 
+def _snapshot_win32_children():
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        th32cs_snapprocess = 0x00000002
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+        if snap == wintypes.HANDLE(-1).value:
+            return None, {}
+        children_by_ppid = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                children_by_ppid.setdefault(ppid, []).append((pid, str(entry.szExeFile or "")))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+        return children_by_ppid, {}
+    except (AttributeError, OSError, ValueError):
+        return None, {}
+
+
+def _snapshot_procfs_children():
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None, {}
+    children_by_ppid = {}
+    cmdline_by_pid = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            lp, rp = stat_txt.find("("), stat_txt.rfind(")")
+            if lp < 0 or rp <= lp:
+                continue
+            comm = stat_txt[lp + 1 : rp]
+            rest = stat_txt[rp + 2 :].split()
+            if len(rest) < 2 or rest[0] == "Z":
+                continue
+            ppid = int(rest[1])
+            raw_cmd = (
+                (entry / "cmdline").read_bytes().replace(b"\x00", b" ")
+                .decode("utf-8", "replace").strip()
+            )
+            children_by_ppid.setdefault(ppid, []).append((pid, comm))
+            if raw_cmd:
+                cmdline_by_pid[pid] = raw_cmd[:160]
+        except (OSError, ValueError):
+            continue
+    return children_by_ppid, cmdline_by_pid
+
+
 def _probe_child_tree(root_pid):
-    """Inspect real OS child processes of `root_pid` using pure stdlib (zero shell spawn on Windows/Linux).
+    """Inspect real OS child processes of `root_pid` using pure stdlib (zero shell spawn).
 
     Returns `(subproc_active: bool, active_child_pid: int | None, child_cmdline: str)`.
     Skips persistent stdio MCP helpers (`agent_mcp.py`) to avoid false subproc positives.
     """
     if not isinstance(root_pid, int) or isinstance(root_pid, bool) or root_pid <= 0:
         return False, None, ""
-    children_by_ppid = {}
-    cmdline_by_pid = {}
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
+    children_by_ppid, cmdline_by_pid = (
+        _snapshot_win32_children() if os.name == "nt" else _snapshot_procfs_children()
+    )
+    if children_by_ppid is None:
+        return False, None, ""
 
-            TH32CS_SNAPPROCESS = 0x00000002
-
-            class PROCESSENTRY32W(ctypes.Structure):
-                _fields_ = [
-                    ("dwSize", wintypes.DWORD),
-                    ("cntUsage", wintypes.DWORD),
-                    ("th32ProcessID", wintypes.DWORD),
-                    ("th32DefaultHeapID", ctypes.c_size_t),
-                    ("th32ModuleID", wintypes.DWORD),
-                    ("cntThreads", wintypes.DWORD),
-                    ("th32ParentProcessID", wintypes.DWORD),
-                    ("pcPriClassBase", ctypes.c_long),
-                    ("dwFlags", wintypes.DWORD),
-                    ("szExeFile", wintypes.WCHAR * 260),
-                ]
-
-            kernel32 = ctypes.windll.kernel32
-            snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            if snap == wintypes.HANDLE(-1).value:
-                return False, None, ""
-            try:
-                entry = PROCESSENTRY32W()
-                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-                ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-                while ok:
-                    pid = int(entry.th32ProcessID)
-                    ppid = int(entry.th32ParentProcessID)
-                    exe = str(entry.szExeFile or "")
-                    children_by_ppid.setdefault(ppid, []).append((pid, exe))
-                    ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
-            finally:
-                kernel32.CloseHandle(snap)
-        except Exception:
-            return False, None, ""
-    else:
-        proc_root = Path("/proc")
-        if proc_root.is_dir():
-            for entry in proc_root.iterdir():
-                if not entry.name.isdigit():
-                    continue
-                pid = int(entry.name)
-                try:
-                    stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
-                    lp = stat_txt.find("(")
-                    rp = stat_txt.rfind(")")
-                    if lp < 0 or rp <= lp:
-                        continue
-                    comm = stat_txt[lp + 1 : rp]
-                    rest = stat_txt[rp + 2 :].split()
-                    if len(rest) < 2 or rest[0] == "Z":
-                        continue
-                    ppid = int(rest[1])
-                    raw_cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
-                    children_by_ppid.setdefault(ppid, []).append((pid, comm))
-                    if raw_cmd:
-                        cmdline_by_pid[pid] = raw_cmd[:160]
-                except (OSError, ValueError):
-                    continue
-        else:
-            return False, None, ""
-
-    # BFS from root_pid (depth <= 6, max 64 descendants)
     queue = [(root_pid, 0, False)]
     visited = {root_pid}
     descendants = []
@@ -292,31 +303,31 @@ def _probe_child_tree(root_pid):
             if cpid in visited:
                 continue
             visited.add(cpid)
-            low = cname.lower()
             cmd_full = cmdline_by_pid.get(cpid, "")
             if "agent_mcp.py" in cmd_full.lower():
                 continue
-            is_shell = low in _SHELL_WRAPPERS
+            is_shell = cname.lower() in _SHELL_WRAPPERS
             descendants.append((depth + 1, under_shell, is_shell, cpid, cname, cmd_full))
             queue.append((cpid, depth + 1, under_shell or is_shell))
 
     if not descendants:
         return False, None, ""
 
-    # Prefer deepest real non-shell tool binary or command spawned under a shell wrapper.
     active_candidates = []
     for depth, under_shell, is_shell, cpid, cname, cmd_full in descendants:
         low = cname.lower()
         if low in ("conhost.exe", "openconsole.exe"):
             continue
-        if not is_shell and (under_shell or low in _ACTIVE_TOOL_BINARIES or (cmd_full and "agent_mcp.py" not in cmd_full.lower())):
+        if not is_shell and (
+            under_shell or low in _ACTIVE_TOOL_BINARIES
+            or (cmd_full and "agent_mcp.py" not in cmd_full.lower())
+        ):
             active_candidates.append((depth, cpid, sanitize_text(cmd_full or cname, 120)))
     if active_candidates:
         active_candidates.sort(key=lambda x: x[0], reverse=True)
         _, best_pid, best_cmd = active_candidates[0]
         return True, best_pid, best_cmd
-    # Shell wrapper itself actively running (e.g. powershell/bash script)
-    for depth, under_shell, is_shell, cpid, cname, cmd_full in reversed(descendants):
+    for _depth, _under_shell, is_shell, cpid, cname, cmd_full in reversed(descendants):
         if cname.lower() not in ("conhost.exe", "openconsole.exe") and is_shell:
             return True, cpid, sanitize_text(cmd_full or cname, 120)
     return False, None, ""
@@ -374,8 +385,12 @@ def _summarize_stream_json_record(rec):
                 continue
             if b.get("type") == "tool_use" and b.get("name"):
                 inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                arg_hint = inp.get("command") or inp.get("file_path") or inp.get("path") or inp.get("pattern") or ""
-                parts.append(f"[tool] {b['name']}" + (f": {str(arg_hint)[:80]}" if arg_hint else ""))
+                arg_hint = (
+                    inp.get("command") or inp.get("file_path")
+                    or inp.get("path") or inp.get("pattern") or ""
+                )
+                hint_bit = f": {str(arg_hint)[:80]}" if arg_hint else ""
+                parts.append(f"[tool] {b['name']}{hint_bit}")
             elif b.get("type") == "text" and b.get("text"):
                 first = next((x.strip() for x in str(b["text"]).splitlines() if x.strip()), "")
                 if first:
@@ -403,8 +418,12 @@ def _summarize_stream_json_record(rec):
 
 
 def _git_live_snapshot(cwd, *, base_sha=""):
-    """Collect lightweight working-tree truth (branch, HEAD sha, dirty count, diff stat) for live UI."""
-    if not cwd or not Path(cwd).is_dir() or getattr(subprocess.run, "__module__", "") != "subprocess":
+    """Collect lightweight working-tree truth (branch, HEAD, dirty count, diff stat)."""
+    if (
+        not cwd
+        or not Path(cwd).is_dir()
+        or getattr(subprocess.run, "__module__", "") != "subprocess"
+    ):
         return {}
     if not (Path(cwd) / ".git").exists():
         return {}
@@ -428,7 +447,8 @@ def _git_live_snapshot(cwd, *, base_sha=""):
         clean_base = str(base_sha or "").strip()
         diff_cmds = (
             [["git", "diff", "--shortstat", clean_base], ["git", "diff", "--shortstat"]]
-            if clean_base else [["git", "diff", "--shortstat", "HEAD"], ["git", "diff", "--shortstat"]]
+            if clean_base
+            else [["git", "diff", "--shortstat", "HEAD"], ["git", "diff", "--shortstat"]]
         )
         for dcmd in diff_cmds:
             ds = subprocess.run(dcmd, **kw)
@@ -450,10 +470,11 @@ def _git_live_snapshot(cwd, *, base_sha=""):
 
 
 def reconcile_zombie_runs(db, config=None, call=None):
-    """Detect local `wake_runs` stuck in `running` whose OS worker PID died, and mark them `dead_unexpected`."""
+    """Detect local `wake_runs` stuck in `running` whose OS worker PID died."""
     ensure_tables(db)
     rows = db.execute(
-        "SELECT assignment_id, agent, task_id, worker_pid, child_pid, slot_lock, started_at FROM wake_runs WHERE status='running'"
+        "SELECT assignment_id, agent, task_id, worker_pid, child_pid, slot_lock, started_at "
+        "FROM wake_runs WHERE status='running'"
     ).fetchall()
     reconciled = []
     for row in rows:
@@ -482,7 +503,8 @@ def reconcile_zombie_runs(db, config=None, call=None):
             continue
         summary = "进程异常消失（已自动回收僵尸状态）"
         db.execute(
-            "UPDATE wake_runs SET status='dead_unexpected', finished_at=?, exit_code=-9, summary=? WHERE assignment_id=? AND status='running'",
+            "UPDATE wake_runs SET status='dead_unexpected', finished_at=?, exit_code=-9, "
+            "summary=? WHERE assignment_id=? AND status='running'",
             (_utc_now(), summary, aid),
         )
         reconciled.append({
@@ -496,14 +518,17 @@ def reconcile_zombie_runs(db, config=None, call=None):
                 call(config, agent, "report", {
                     "assignment_id": aid,
                     "idempotency_key": "wakerun-zombie-" + digest(aid)[:24],
-                    "text": f"【自动唤醒进程异常消失】本机 {agent} worker 进程（PID={wpid or '未知'}）已不存在，已自动回收僵尸忙碌状态并退回待办队列。",
+                    "text": (
+                        f"【自动唤醒进程异常消失】本机 {agent} worker 进程"
+                        f"（PID={wpid or '未知'}）已不存在，已自动回收僵尸忙碌状态并退回待办队列。"
+                    ),
                     "final": False,
                     "failed": True,
                     "exit_code": -9,
                     "stop_reason": "dead_unexpected",
                     "error_summary": summary,
                 })
-            except Exception:
+            except (TransportError, OSError, ValueError):
                 pass
     if reconciled:
         db.commit()
@@ -719,7 +744,9 @@ def build_review_prompt(agent, job):
             wt_line += f" · {wt['diff_summary']}"
         lines.append(wt_line)
         if wt.get("worktree_path"):
-            lines.append(f"- **Worktree 路径**: `{wt['worktree_path']}`（请在此分支/目录下只读核验）")
+            lines.append(
+                f"- **Worktree 路径**: `{wt['worktree_path']}`（请在此分支/目录下只读核验）"
+            )
     prev = rc.get("previous_reviews") or []
     if prev:
         last = prev[0]
@@ -913,8 +940,15 @@ def build_prompt(agent, job, config):
         lines.append(f"- **下一步要求**: {job['next_action']}")
     wt = job.get("worktree") if isinstance(job.get("worktree"), dict) else None
     if wt and wt.get("branch_name"):
-        lines.append(f"- **隔离分支 (Worktree)**: `{wt['branch_name']}`（工作目录 `{wt.get('worktree_path', '')}`）")
-        lines.append("  - 所有代码改动必须留在当前隔离分支内，交单（`submit_deliverable` / `report_progress(final=True)`）前务必 `git commit` 清理干净工作树；严禁直接合并或推送 `main`。")
+        lines.append(
+            f"- **隔离分支 (Worktree)**: `{wt['branch_name']}`"
+            f"（工作目录 `{wt.get('worktree_path', '')}`）"
+        )
+        lines.append(
+            "  - 所有代码改动必须留在当前隔离分支内，交单（`submit_deliverable` / "
+            "`report_progress(final=True)`）前务必 `git commit` 清理干净工作树；"
+            "严禁直接合并或推送 `main`。"
+        )
     if chk:
         lines.append("")
         lines.append("### 上一棒交接书签（latest_checkpoint）")
@@ -1247,7 +1281,9 @@ def _is_full_access_enabled(config, agent_cfg, *, is_review):
     return bool(wr.get("full_access", False))
 
 
-def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None, cwd_override=None):
+def build_command(
+    agent, exe, prompt, config, job, agent_cfg, *, timeout_override=None, cwd_override=None
+):
     roots = [str(Path(r)) for r in (config.get("roots") or []) if Path(r).is_dir()]
     matched_repo = _match_repo_from_job(job, roots) if roots else None
     if cwd_override and Path(cwd_override).is_dir():
@@ -1268,7 +1304,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         if is_review:
             settings_file = sd / f"agy-review-{agent}-settings.json"
             read_roots = list(dict.fromkeys([*roots, *([cwd] if cwd_override else [])]))
-            scoped_read = [f"read_file({p})" for r in read_roots for p in dict.fromkeys((r, Path(r).as_posix()))]
+            scoped_read = [
+                f"read_file({p})"
+                for r in read_roots
+                for p in dict.fromkeys((r, Path(r).as_posix()))
+            ]
             mcp_allow = "mcp(workbench-review/*)" if agent == "reviewer" else "mcp(workbench-dev/*)"
             mcp_deny = ["mcp(workbench-dev/*)"] if agent == "reviewer" else []
             allow = agent_cfg.get("allow") or [mcp_allow, "command(*)", *scoped_read, *sd_reads]
@@ -1286,14 +1326,21 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             # Headless agy cannot ask, so anything not allowed here is silently denied: file reads/writes are allowed
             # inside the authorized project roots only (both path spellings, since agy matches the literal prefix).
             rw_roots = list(dict.fromkeys([*roots, *([cwd] if cwd_override else [])]))
-            scoped = [f"{tool}({p})" for r in rw_roots for p in dict.fromkeys((r, Path(r).as_posix()))
-                      for tool in ("read_file", "write_file")]
+            scoped = [
+                f"{tool}({p})"
+                for r in rw_roots
+                for p in dict.fromkeys((r, Path(r).as_posix()))
+                for tool in ("read_file", "write_file")
+            ]
             allow = agent_cfg.get("allow") or ["mcp(workbench-dev/*)", "mcp(*)", "command(*)", *scoped, *sd_reads]
             deny = agent_cfg.get("deny") or ["mcp(workbench-review/*)", "read_file(*.dpapi)", "write_file(*.dpapi)"]
         # Windows terminal sandbox in headless agy adds ~90s latency per run_command; disable by default unless opted in.
         sandbox_enabled = bool(agent_cfg.get("enable_terminal_sandbox", False))
         settings_payload = json.dumps(
-            {"enableTerminalSandbox": sandbox_enabled, "permissions": {"allow": allow, "deny": deny}},
+            {
+                "enableTerminalSandbox": sandbox_enabled,
+                "permissions": {"allow": allow, "deny": deny},
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -1307,15 +1354,18 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
             effective_settings_file.write_text(settings_payload, encoding="utf-8")
         else:
             effective_settings_file = settings_file
-            tmp_settings = settings_file.with_suffix(f".{os.getpid()}.tmp")
+        # Best-effort atomic mirror to legacy shared path so concurrent Windows runs never
+        # crash with WinError 32 while existing inspection tools stay compatible.
+        tmp_settings = settings_file.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
+        try:
+            tmp_settings.write_text(settings_payload, encoding="utf-8")
+            os.replace(tmp_settings, settings_file)
+        except OSError:
             try:
-                tmp_settings.write_text(settings_payload, encoding="utf-8")
-                os.replace(tmp_settings, settings_file)
+                tmp_settings.unlink(missing_ok=True)
             except OSError:
-                try:
-                    tmp_settings.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                pass
+            if not aid_raw:
                 settings_file.write_text(settings_payload, encoding="utf-8")
         if agent_cfg.get("protocol") == "acp" or agent_cfg.get("use_acp"):
             cmd = [exe, "acp", "--settings", str(effective_settings_file)]
@@ -1325,7 +1375,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         # Give agy --print-timeout +60s headroom above soft_timeout_s so wake_runner's soft_timeout
         # fires first and reliably enters the read-only wrap_up grace turn instead of dying with exit=3.
         agy_print_timeout_s = timeout_s + 60
-        cmd = [exe, "-p", prompt, "--output-format", "text", "--print-timeout", f"{agy_print_timeout_s}s", "--settings", str(effective_settings_file)]
+        cmd = [
+            exe, "-p", prompt, "--output-format", "text",
+            "--print-timeout", f"{agy_print_timeout_s}s",
+            "--settings", str(effective_settings_file),
+        ]
         if full_access and not is_review:
             cmd += ["--dangerously-skip-permissions"]
             mode = agent_cfg.get("mode")
@@ -1346,7 +1400,11 @@ def build_command(agent, exe, prompt, config, job, agent_cfg, *, timeout_overrid
         if model:
             cmd += ["--model", model]
         primary_dir = cwd if cwd_override else matched_repo
-        add_dirs = [primary_dir] if (primary_dir and not agent_cfg.get("include_all_roots")) else roots[:4]
+        add_dirs = (
+            [primary_dir]
+            if (primary_dir and not agent_cfg.get("include_all_roots"))
+            else roots[:4]
+        )
         for r in add_dirs:
             cmd += ["--add-dir", r]
         return cmd, cwd, timeout_s
@@ -1590,6 +1648,85 @@ def _discover_agy_session(started_epoch, assignment_id=None):
     return None, None
 
 
+def _read_jsonl_tail_records(target: Path, limit: int = 120):
+    try:
+        tr_size = target.stat().st_size
+        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None, []
+    records = []
+    for ln in raw_lines[-limit:]:
+        if not ln.startswith("{"):
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            records.append(rec)
+    return tr_size, records
+
+
+def _summarize_action_streak(
+    target, tr_size, step_count, focus, fingerprints, display_actions, summaries
+):
+    repeat_count = 0
+    last_action = ""
+    if fingerprints:
+        last_action = display_actions[-1][:180]
+        streak = 1
+        for prev_fp in reversed(fingerprints[:-1]):
+            if prev_fp == fingerprints[-1]:
+                streak += 1
+            else:
+                break
+        repeat_count = streak if streak >= 2 else 0
+    return {
+        "transcript_path": str(target),
+        "transcript_size": tr_size,
+        "step_count": max(step_count, len(summaries)),
+        "focus": focus,
+        "last_action": last_action,
+        "recent_steps": " -> ".join(summaries[-6:])[:360] if summaries else "",
+        "repeat_count": repeat_count,
+    }
+
+
+def _collect_claude_blocks(records):
+    step_count = 0
+    fingerprints, display_actions, summaries = [], [], []
+    focus = ""
+    for rec in records:
+        if rec.get("isSidechain"):
+            continue
+        step_count += 1
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name"):
+                name = str(b["name"])
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                if name == "TodoWrite":
+                    for td in (inp.get("todos") or []):
+                        if (
+                            isinstance(td, dict)
+                            and td.get("status") == "in_progress"
+                            and td.get("content")
+                        ):
+                            focus = sanitize_text(str(td["content"]), 160)
+                raw_args = json.dumps(inp, sort_keys=True, ensure_ascii=False)
+                fingerprints.append(f"{name}:{digest(raw_args)}")
+                display_actions.append(f"{name}:{sanitize_text(raw_args, 120)}")
+                summaries.append(name)
+            elif b.get("type") == "text" and b.get("text") and not focus:
+                first = next((x.strip() for x in str(b["text"]).splitlines() if x.strip()), "")
+                if first:
+                    focus = sanitize_text(first, 140)
+    return step_count, focus, fingerprints, display_actions, summaries
+
+
 def _parse_claude_live_progress(started_epoch, *, log_path=None, session_id=None, home=None):
     """Extract live tool steps, focus, repeat streaks, and transcript size for Claude Code runs."""
     base_home = Path(home) if home is not None else Path.home()
@@ -1611,66 +1748,11 @@ def _parse_claude_live_progress(started_epoch, *, log_path=None, session_id=None
         target = Path(log_path)
     if target is None or not target.is_file():
         return {}
-    try:
-        tr_size = target.stat().st_size
-        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    tr_size, records = _read_jsonl_tail_records(target)
+    if tr_size is None:
         return {}
-    step_count = 0
-    fingerprints = []
-    display_actions = []
-    summaries = []
-    focus = ""
-    for ln in raw_lines[-120:]:
-        if not ln.startswith("{"):
-            continue
-        try:
-            rec = json.loads(ln)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict) or rec.get("isSidechain"):
-            continue
-        step_count += 1
-        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
-        blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
-        for b in blocks:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use" and b.get("name"):
-                name = str(b["name"])
-                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                if name == "TodoWrite":
-                    for td in (inp.get("todos") or []):
-                        if isinstance(td, dict) and td.get("status") == "in_progress" and td.get("content"):
-                            focus = sanitize_text(str(td["content"]), 160)
-                raw_args = json.dumps(inp, sort_keys=True, ensure_ascii=False)
-                fingerprints.append(f"{name}:{digest(raw_args)}")
-                display_actions.append(f"{name}:{sanitize_text(raw_args, 120)}")
-                summaries.append(name)
-            elif b.get("type") == "text" and b.get("text") and not focus:
-                first = next((x.strip() for x in str(b["text"]).splitlines() if x.strip()), "")
-                if first:
-                    focus = sanitize_text(first, 140)
-    repeat_count = 0
-    last_action = ""
-    if fingerprints:
-        last_action = display_actions[-1][:180]
-        streak = 1
-        for prev_fp in reversed(fingerprints[:-1]):
-            if prev_fp == fingerprints[-1]:
-                streak += 1
-            else:
-                break
-        repeat_count = streak if streak >= 2 else 0
-    return {
-        "transcript_path": str(target),
-        "transcript_size": tr_size,
-        "step_count": max(step_count, len(summaries)),
-        "focus": focus,
-        "last_action": last_action,
-        "recent_steps": " -> ".join(summaries[-6:])[:360] if summaries else "",
-        "repeat_count": repeat_count,
-    }
+    step_count, focus, fps, actions, summaries = _collect_claude_blocks(records)
+    return _summarize_action_streak(target, tr_size, step_count, focus, fps, actions, summaries)
 
 
 def _codex_rollout_meta_match(path, *, cwd=None, assignment_id=None):
@@ -1706,6 +1788,63 @@ def _codex_rollout_meta_match(path, *, cwd=None, assignment_id=None):
     return "unknown"
 
 
+def _collect_codex_events(records):
+    step_count = 0
+    fingerprints, display_actions, summaries = [], [], []
+    focus = ""
+    for rec in records:
+        step_count += 1
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else rec
+        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+        itype = str(item.get("type") or payload.get("type") or "")
+        if itype == "CommandExecution":
+            cmd_txt = str(item.get("command") or "")
+            fingerprints.append(f"cmd:{digest(cmd_txt)}")
+            display_actions.append(f"Command:{sanitize_text(cmd_txt, 120)}")
+            summaries.append("Command")
+        elif itype == "FileChange":
+            changes = item.get("changes") or []
+            pstr = ",".join(
+                str(c.get("path") if isinstance(c, dict) else c) for c in changes[:4]
+            )
+            fingerprints.append(f"edit:{digest(pstr)}")
+            display_actions.append(f"FileChange:{sanitize_text(pstr, 120)}")
+            summaries.append("FileChange")
+        elif itype == "AgentMessage":
+            parts = item.get("content") or []
+            txt = " ".join(
+                p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")
+            )
+            if txt:
+                focus = sanitize_text(txt.splitlines()[0], 140)
+        elif payload.get("type") == "function_call" and payload.get("name"):
+            fname = str(payload["name"])
+            fargs = str(payload.get("arguments") or "")
+            fingerprints.append(f"{fname}:{digest(fargs)}")
+            display_actions.append(f"{fname}:{sanitize_text(fargs, 120)}")
+            summaries.append(fname)
+    return step_count, focus, fingerprints, display_actions, summaries
+
+
+def _select_codex_rollout(candidates, *, cwd=None, assignment_id=None, log_path=None):
+    target = None
+    if cwd or assignment_id:
+        fallback_unknown = None
+        for _, cand in candidates:
+            verdict = _codex_rollout_meta_match(cand, cwd=cwd, assignment_id=assignment_id)
+            if verdict == "match":
+                target = cand
+                break
+            if verdict == "unknown" and fallback_unknown is None:
+                fallback_unknown = cand
+        target = target or fallback_unknown
+    elif candidates:
+        target = candidates[0][1]
+    if target is None and log_path and Path(log_path).is_file():
+        return Path(log_path)
+    return target if (target is not None and target.is_file()) else None
+
+
 def _parse_codex_live_progress(
     started_epoch, *, log_path=None, cwd=None, assignment_id=None, home=None
 ):
@@ -1723,93 +1862,22 @@ def _parse_codex_live_progress(
             except OSError:
                 continue
     candidates.sort(key=lambda item: item[0], reverse=True)
-    target = None
-    if cwd or assignment_id:
-        fallback_unknown = None
-        for _, cand in candidates:
-            verdict = _codex_rollout_meta_match(cand, cwd=cwd, assignment_id=assignment_id)
-            if verdict == "match":
-                target = cand
-                break
-            if verdict == "unknown" and fallback_unknown is None:
-                fallback_unknown = cand
-        if target is None:
-            target = fallback_unknown
-    elif candidates:
-        target = candidates[0][1]
-    if target is None and log_path and Path(log_path).is_file():
-        target = Path(log_path)
-    if target is None or not target.is_file():
+    target = _select_codex_rollout(
+        candidates, cwd=cwd, assignment_id=assignment_id, log_path=log_path
+    )
+    if target is None:
         return {}
-    try:
-        tr_size = target.stat().st_size
-        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    tr_size, records = _read_jsonl_tail_records(target)
+    if tr_size is None:
         return {}
-    step_count = 0
-    fingerprints = []
-    display_actions = []
-    summaries = []
-    focus = ""
-    for ln in raw_lines[-120:]:
-        if not ln.startswith("{"):
-            continue
-        try:
-            rec = json.loads(ln)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        step_count += 1
-        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else rec
-        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-        itype = str(item.get("type") or payload.get("type") or "")
-        if itype == "CommandExecution":
-            cmd_txt = str(item.get("command") or "")
-            fingerprints.append(f"cmd:{digest(cmd_txt)}")
-            display_actions.append(f"Command:{sanitize_text(cmd_txt, 120)}")
-            summaries.append("Command")
-        elif itype == "FileChange":
-            changes = item.get("changes") or []
-            pstr = ",".join(str(c.get("path") if isinstance(c, dict) else c) for c in changes[:4])
-            fingerprints.append(f"edit:{digest(pstr)}")
-            display_actions.append(f"FileChange:{sanitize_text(pstr, 120)}")
-            summaries.append("FileChange")
-        elif itype == "AgentMessage":
-            parts = item.get("content") or []
-            txt = " ".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text"))
-            if txt:
-                focus = sanitize_text(txt.splitlines()[0], 140)
-        elif payload.get("type") == "function_call" and payload.get("name"):
-            fname = str(payload["name"])
-            fargs = str(payload.get("arguments") or "")
-            fingerprints.append(f"{fname}:{digest(fargs)}")
-            display_actions.append(f"{fname}:{sanitize_text(fargs, 120)}")
-            summaries.append(fname)
-    repeat_count = 0
-    last_action = ""
-    if fingerprints:
-        last_action = display_actions[-1][:180]
-        streak = 1
-        for prev_fp in reversed(fingerprints[:-1]):
-            if prev_fp == fingerprints[-1]:
-                streak += 1
-            else:
-                break
-        repeat_count = streak if streak >= 2 else 0
-    return {
-        "transcript_path": str(target),
-        "transcript_size": tr_size,
-        "step_count": max(step_count, len(summaries)),
-        "focus": focus,
-        "last_action": last_action,
-        "recent_steps": " -> ".join(summaries[-6:])[:360] if summaries else "",
-        "repeat_count": repeat_count,
-    }
+    step_count, focus, fps, actions, summaries = _collect_codex_events(records)
+    return _summarize_action_streak(target, tr_size, step_count, focus, fps, actions, summaries)
 
 
-def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=None, proc_pid=None, home=None):
-    """Read local log/transcript, OS child process tree, and Git status to compute real Run telemetry."""
+def _inspect_run_progress(
+    agent, log_path, started_epoch, prev_state, *, cwd=None, proc_pid=None, home=None
+):
+    """Read local log/transcript, child process tree, and Git status for Run telemetry."""
     now_mono = time.monotonic()
     state = dict(prev_state or {})
     last_log_size = int(state.get("log_size") or 0)
@@ -1890,7 +1958,9 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=Non
             except OSError:
                 pass
     elif cli == "claude":
-        parsed = _parse_claude_live_progress(started_epoch, log_path=log_path, session_id=session_id, home=home)
+        parsed = _parse_claude_live_progress(
+            started_epoch, log_path=log_path, session_id=session_id, home=home
+        )
         if parsed:
             transcript_path = parsed.get("transcript_path") or transcript_path
             tr_size = int(parsed.get("transcript_size") or tr_size)
@@ -1943,13 +2013,18 @@ def _inspect_run_progress(agent, log_path, started_epoch, prev_state, *, cwd=Non
         last_git_mono = now_mono
 
     last_ctx_tokens = int(state.get("context_tokens") or 0)
-    usage = _extract_cli_context_usage(cli, started_epoch, log_path=log_path, session_id=session_id, home=home)
+    usage = _extract_cli_context_usage(
+        cli, started_epoch, log_path=log_path, session_id=session_id, home=home
+    )
     ctx_tokens = int(usage.get("context_tokens") or last_ctx_tokens)
 
     live_tail = _read_live_tail(log_path)
 
     prev_git_sig = state.get("git_sig") or ""
-    cur_git_sig = f"{git_snap.get('head_sha','')}|{git_snap.get('dirty_count',0)}|{git_snap.get('diff_summary','')}"
+    cur_git_sig = (
+        f"{git_snap.get('head_sha', '')}|{git_snap.get('dirty_count', 0)}"
+        f"|{git_snap.get('diff_summary', '')}"
+    )
     progressed = (
         log_size > last_log_size
         or step_count > last_steps
@@ -2127,7 +2202,7 @@ def _run_monitored_process(
                         (os.getpid(), int(proc.pid), assignment_id),
                     )
                     _pid_db.commit()
-            except Exception:
+            except (sqlite3.Error, OSError):
                 pass
             step_sleep = max(0.05, float(poll_interval_s))
             while True:
@@ -2142,7 +2217,9 @@ def _run_monitored_process(
                         agent, log_path, started_epoch, watch_state, cwd=cwd, proc_pid=proc.pid,
                     )
                 else:
-                    telemetry, watch_state, discovered_sid = inspector(agent, log_path, started_epoch, watch_state)
+                    telemetry, watch_state, discovered_sid = inspector(
+                        agent, log_path, started_epoch, watch_state
+                    )
                 if discovered_sid:
                     session_id = discovered_sid
                 telemetry["phase"] = phase
@@ -2350,7 +2427,7 @@ def _host_label(config):
 
 
 def _prepare_task_worktree(config, agent, job, agent_cfg, call, *, is_review_run=False):
-    """Pre-run hook: ensure isolated `1 Task = 1 Branch = 1 Worktree` (or bind read-only review worktree)."""
+    """Pre-run hook: ensure `1 Task = 1 Branch = 1 Worktree` (or bind read-only review wt)."""
     wr_cfg = (config or {}).get("wake_runner") or {}
     if not wr_cfg.get("worktree_enabled", True):
         return None
@@ -2365,7 +2442,7 @@ def _prepare_task_worktree(config, agent, job, agent_cfg, call, *, is_review_run
     job_wt = job.get("worktree") if isinstance(job.get("worktree"), dict) else {}
 
     if is_review_run:
-        # Read-only reviewer: if the task's worktree exists locally inside authorized roots, point cwd directly to it.
+        # Read-only reviewer: if the task's worktree exists in authorized roots, bind cwd to it.
         wt_p = str(job_wt.get("worktree_path") or "").strip()
         if wt_p and Path(wt_p).is_dir() and worktree.is_real_git_repo(wt_p):
             wt_resolved = Path(wt_p).resolve()
@@ -2385,11 +2462,22 @@ def _prepare_task_worktree(config, agent, job, agent_cfg, call, *, is_review_run
         return None
 
     host_id = _host_label(config)
-    same_host = (str(job_wt.get("host_id") or "").strip().lower() == host_id.lower()) if job_wt else False
-    expected_head = str(job_wt.get("head_sha") or "") if same_host else str(job_wt.get("remote_pushed_sha") or "")
+    same_host = (
+        str(job_wt.get("host_id") or "").strip().lower() == host_id.lower()
+        if job_wt else False
+    )
+    expected_head = (
+        str(job_wt.get("head_sha") or "")
+        if same_host
+        else str(job_wt.get("remote_pushed_sha") or "")
+    )
     remote_sha = str(job_wt.get("remote_pushed_sha") or "")
     base_ref = str(job_wt.get("base_ref") or wr_cfg.get("worktree_base_ref") or "")
-    wt_root = agent_cfg.get("worktree_root") or wr_cfg.get("worktree_root") or config.get("worktree_root")
+    wt_root = (
+        agent_cfg.get("worktree_root")
+        or wr_cfg.get("worktree_root")
+        or config.get("worktree_root")
+    )
     link_hooks = agent_cfg.get("worktree_link_hooks") or wr_cfg.get("worktree_link_hooks") or []
 
     wt_info = worktree.ensure_worktree(
@@ -2423,7 +2511,7 @@ def _prepare_task_worktree(config, agent, job, agent_cfg, call, *, is_review_run
 
 
 def _finalize_task_worktree(config, agent, job, wt_info, final_status, call):
-    """Post-run hook: capture mechanical git evidence and sync worktree state back to WorkBench SQL."""
+    """Post-run hook: capture git evidence and sync worktree state back to WorkBench SQL."""
     if not wt_info or wt_info.get("is_review_wt"):
         return None
     try:
@@ -2442,9 +2530,11 @@ def _finalize_task_worktree(config, agent, job, wt_info, final_status, call):
             repo_key=str(wt_info.get("repo_key") or ""),
             push_remote=(auto_push and final_status == "completed"),
         )
-    except Exception:
+    except (worktree.WorktreeError, OSError, ValueError):
         return None
-    next_state = "awaiting_review" if (final_status == "completed" and snap.get("clean")) else "active"
+    next_state = (
+        "awaiting_review" if (final_status == "completed" and snap.get("clean")) else "active"
+    )
     try:
         call(config, agent, "worktree_sync", {
             "task_id": job["task_id"],
@@ -2536,8 +2626,13 @@ def execute_assignment(agent, assignment_id, call=http_call):
             log_path = logs_dir / f"wake-{assignment_id}.log"
             started = _utc_now()
             db.execute(
-                "INSERT OR REPLACE INTO wake_runs(assignment_id,agent,task_id,status,started_at,log_path,worker_pid,slot_lock) VALUES(?,?,?,?,?,?,?,?)",
-                (assignment_id, agent, job["task_id"], "running", started, str(log_path), os.getpid(), getattr(lock, "name", None)),
+                "INSERT OR REPLACE INTO wake_runs"
+                "(assignment_id,agent,task_id,status,started_at,log_path,worker_pid,slot_lock) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    assignment_id, agent, job["task_id"], "running",
+                    started, str(log_path), os.getpid(), getattr(lock, "name", None),
+                ),
             )
             db.commit()
 
@@ -2549,16 +2644,29 @@ def execute_assignment(agent, assignment_id, call=http_call):
         )
         wt_info = None
         try:
-            wt_info = _prepare_task_worktree(config, agent, job, agent_cfg, call, is_review_run=is_review_run)
-        except Exception as wt_exc:
+            import worktree as _wt_mod
+            wt_err_types = (_wt_mod.WorktreeError, OSError, ValueError)
+        except ImportError:
+            wt_err_types = (OSError, ValueError)
+        try:
+            wt_info = _prepare_task_worktree(
+                config, agent, job, agent_cfg, call, is_review_run=is_review_run
+            )
+        except wt_err_types as wt_exc:
             err_msg = sanitize_text(str(wt_exc), 300)
             host_id = _host_label(config)
             try:
                 call(config, agent, "worktree_sync", {
                     "task_id": job["task_id"],
                     "host_id": host_id,
-                    "repo_key": str((job.get("worktree") or {}).get("repo_key") or job.get("project_title") or "repo"),
-                    "branch_name": str(getattr(wt_exc, "branch_name", "") or f"wb/t-{job['task_id']}"),
+                    "repo_key": str(
+                        (job.get("worktree") or {}).get("repo_key")
+                        or job.get("project_title")
+                        or "repo"
+                    ),
+                    "branch_name": str(
+                        getattr(wt_exc, "branch_name", "") or f"wb/t-{job['task_id']}"
+                    ),
                     "worktree_path": str(getattr(wt_exc, "worktree_path", "") or ""),
                     "head_sha": str(getattr(wt_exc, "actual_head_sha", "") or ""),
                     "state": "conflict",
@@ -2570,7 +2678,10 @@ def execute_assignment(agent, assignment_id, call=http_call):
                 call(config, agent, "report", {
                     "assignment_id": assignment_id,
                     "idempotency_key": "wakerun-wt-conflict-" + digest(assignment_id)[:24],
-                    "text": f"【Worktree 冲突已停机保护】本机 {agent} 检测到任务隔离工作树异常，拒绝盲目覆盖：{err_msg}",
+                    "text": (
+                        f"【Worktree 冲突已停机保护】本机 {agent} 检测到任务隔离工作树异常，"
+                        f"拒绝盲目覆盖：{err_msg}"
+                    ),
                     "final": False,
                     "failed": True,
                     "exit_code": 2,
@@ -2582,7 +2693,8 @@ def execute_assignment(agent, assignment_id, call=http_call):
             with database(state_dir() / "outbox.sqlite") as db:
                 ensure_tables(db)
                 db.execute(
-                    "UPDATE wake_runs SET status='reported_fallback', finished_at=?, exit_code=2, summary=? WHERE assignment_id=?",
+                    "UPDATE wake_runs SET status='reported_fallback', finished_at=?, "
+                    "exit_code=2, summary=? WHERE assignment_id=?",
                     (_utc_now(), err_msg, assignment_id),
                 )
                 db.commit()

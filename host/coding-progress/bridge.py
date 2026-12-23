@@ -852,6 +852,46 @@ def probe_deskflow_status():
     return data
 
 
+def _read_local_wake_runs(db, agent):
+    """Read running slots and latest run record for `agent` from local SQLite."""
+    running_payload = []
+    recent_run = None
+    try:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_runs'"
+        ).fetchone()
+        if not has_tbl:
+            return running_payload, recent_run
+        cols = {r[1] for r in db.execute("PRAGMA table_info(wake_runs)").fetchall()}
+        has_pids = "worker_pid" in cols and "child_pid" in cols
+        pid_cols = ", worker_pid, child_pid" if has_pids else ""
+        running_rows = db.execute(
+            f"SELECT assignment_id, task_id{pid_cols} FROM wake_runs "
+            "WHERE agent=? AND status='running' ORDER BY started_at DESC",
+            (agent,),
+        ).fetchall()
+        for rrow in running_rows[:8]:
+            entry = {
+                "assignment_id": rrow["assignment_id"],
+                "task_id": rrow["task_id"],
+            }
+            if has_pids and rrow["worker_pid"]:
+                entry["worker_pid"] = int(rrow["worker_pid"])
+            if has_pids and rrow["child_pid"]:
+                entry["child_pid"] = int(rrow["child_pid"])
+            running_payload.append(entry)
+        last_r = db.execute(
+            "SELECT assignment_id, task_id, status, exit_code, started_at, finished_at, summary "
+            "FROM wake_runs WHERE agent=? ORDER BY started_at DESC LIMIT 1",
+            (agent,),
+        ).fetchone()
+        if last_r:
+            recent_run = dict(last_r)
+    except sqlite3.Error:
+        pass
+    return running_payload, recent_run
+
+
 def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, status_override=None,
                     active_assignment_id=None, active_task_id=None, run_telemetry=None,
                     renew_lease_seconds=None, ack_control_assignment_id=None, return_responses=False):
@@ -876,7 +916,7 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
         try:
             from wake_runner import reconcile_zombie_runs
             reconcile_zombie_runs(db, config=config, call=call)
-        except Exception:
+        except (ImportError, OSError, sqlite3.Error, TransportError):
             pass
     for agent in targets:
         if agent not in principals(config):
@@ -894,37 +934,13 @@ def send_heartbeats(config, db=None, call=http_call, *, agent_filter=None, statu
             max_conc = 1
         active_slots = 1 if (st == "busy" and act_aid) else 0
         if db is not None:
-            try:
-                has_tbl = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_runs'").fetchone()
-                if has_tbl:
-                    cols = {r[1] for r in db.execute("PRAGMA table_info(wake_runs)").fetchall()}
-                    pid_cols = ", worker_pid, child_pid" if ("worker_pid" in cols and "child_pid" in cols) else ""
-                    running_rows = db.execute(
-                        f"SELECT assignment_id, task_id{pid_cols} FROM wake_runs WHERE agent=? AND status='running' ORDER BY started_at DESC",
-                        (agent,)).fetchall()
-                    if running_rows:
-                        if not status_override:
-                            st = "busy"
-                            act_aid = running_rows[0]["assignment_id"]
-                            act_tid = running_rows[0]["task_id"]
-                        active_slots = max(active_slots, len(running_rows))
-                        for rrow in running_rows[:8]:
-                            entry = {
-                                "assignment_id": rrow["assignment_id"],
-                                "task_id": rrow["task_id"],
-                            }
-                            if "worker_pid" in rrow.keys() and rrow["worker_pid"]:
-                                entry["worker_pid"] = int(rrow["worker_pid"])
-                            if "child_pid" in rrow.keys() and rrow["child_pid"]:
-                                entry["child_pid"] = int(rrow["child_pid"])
-                            active_runs_payload.append(entry)
-                    last_r = db.execute(
-                        "SELECT assignment_id, task_id, status, exit_code, started_at, finished_at, summary FROM wake_runs WHERE agent=? ORDER BY started_at DESC LIMIT 1",
-                        (agent,)).fetchone()
-                    if last_r:
-                        recent_run = dict(last_r)
-            except sqlite3.Error:
-                pass
+            active_runs_payload, recent_run = _read_local_wake_runs(db, agent)
+            if active_runs_payload:
+                if not status_override:
+                    st = "busy"
+                    act_aid = active_runs_payload[0]["assignment_id"]
+                    act_tid = active_runs_payload[0]["task_id"]
+                active_slots = max(active_slots, len(active_runs_payload))
         models_cat = discover_models_catalog(config, agent=agent)
         df_status = probe_deskflow_status()
         payload = {
@@ -978,7 +994,7 @@ def run():
             from worktree import execute_worktree_ops
             wt_agent = next(iter(principals(config)), None)
             result["worktree_ops"] = len(execute_worktree_ops(config, wt_agent)) if wt_agent else 0
-        except Exception:
+        except (ImportError, OSError, ValueError, TransportError):
             result["worktree_ops"] = 0
         try:
             from wake_runner import dispatch_pending

@@ -94,14 +94,17 @@ def server(agent):
             push_remote=push_remote,
         )
 
-    def _assert_clean_worktree(config, *, action_label: str, push_remote: bool = False) -> dict | None:
+    def _assert_clean_worktree(
+        config, *, action_label: str, push_remote: bool = False
+    ) -> dict | None:
         snap = _active_worktree_snapshot(config, push_remote=push_remote)
         if snap is None:
             return None
         if int(snap.get("dirty_count") or 0) > 0:
             sample = "、".join((snap.get("dirty_files") or [])[:6])
             raise ValueError(
-                f"当前任务 worktree（{snap.get('branch_name') or 'branch'}）存在 {snap['dirty_count']} 个未提交的脏文件"
+                f"当前任务 worktree（{snap.get('branch_name') or 'branch'}）"
+                f"存在 {snap['dirty_count']} 个未提交的脏文件"
                 + (f"：{sample}" if sample else "")
                 + f"；请先 git commit 或清理干净后再调用 {action_label}。"
             )
@@ -530,7 +533,9 @@ def server(agent):
             if final:
                 _validate_handin_text(done, field_name="done", require_min_len=8)
                 _validate_handin_text(summary, field_name="summary", require_min_len=8)
-                _assert_clean_worktree(config, action_label="report_progress(final=True)", push_remote=False)
+                _assert_clean_worktree(
+                    config, action_label="report_progress(final=True)", push_remote=False
+                )
             uid = digest("checkpoint", agent, dest, session, checkpoint_id)
             details = [label + value.strip() for label, value in (
                 ("做了什么：", summary), ("为什么：", why), ("完成了什么：", done), ("遇到的困难：", difficulties),
@@ -777,7 +782,9 @@ def server(agent):
         if summary.strip():
             _validate_handin_text(summary, field_name="summary", require_min_len=8)
         auto_push = bool((config.get("wake_runner") or {}).get("worktree_auto_push", False))
-        wt_snap = _assert_clean_worktree(config, action_label="submit_deliverable", push_remote=auto_push)
+        wt_snap = _assert_clean_worktree(
+            config, action_label="submit_deliverable", push_remote=auto_push
+        )
         clean_kind = kind.strip().lower()
         key = submit_id.strip() or digest("submit-dlv", agent, assignment_id, title, artifact_ref, deliverable_id, artifact_slot, clean_kind)[:32]
         payload = {

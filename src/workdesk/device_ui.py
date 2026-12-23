@@ -43,7 +43,9 @@ _WAKE_STATUS_META = {
 
 def client_kit():
     root = Path(__file__).resolve().parents[2] / "host" / "coding-progress"
-    files = ("device.py", "device_store.py", "bridge.py", "sources.py", "worktree.py", "agent_mcp.py", "wake_runner.py", "install_clients.py",
+    files = (
+        "device.py", "device_store.py", "bridge.py", "sources.py",
+        "worktree.py", "agent_mcp.py", "wake_runner.py", "install_clients.py",
              "install_schedule.ps1", "check_clients.py", "README.md")
     out = BytesIO()
     with ZipFile(out, "w", ZIP_DEFLATED) as archive:
@@ -137,15 +139,31 @@ def _hb_badge(hb: dict | None, now: str, tz) -> str:
     freshness = hb.get("freshness") or ("fresh" if hb.get("online") else "offline")
     if hb.get("online"):
         age = _age(hb.get("last_seen_at"), now)
-        dot_cls = "delayed" if freshness == "delayed" else ("busy" if hb.get("runner_status") == "busy" else "fresh")
+        dot_cls = (
+            "delayed" if freshness == "delayed"
+            else ("busy" if hb.get("runner_status") == "busy" else "fresh")
+        )
         max_c = int(hb.get("max_concurrent_runs") or 1)
-        slots_html = f" <span class=wd-chip>{int(hb.get('active_slots') or 0)}/{max_c}槽</span>" if max_c > 1 else ""
+        slots_html = (
+            f" <span class=wd-chip>{int(hb.get('active_slots') or 0)}/{max_c}槽</span>"
+            if max_c > 1
+            else ""
+        )
+        delay_tag = "(延迟)" if freshness == "delayed" else ""
         if hb.get("runner_status") == "busy":
-            tlink = f" · <a href='{e(url_for('/task/' + hb['active_task_id']))}'>执行中</a>" if hb.get("active_task_id") else " · 执行中"
-            label = "忙碌(延迟)" if freshness == "delayed" else "忙碌"
-            return f"<span class='dot {dot_cls}'></span><b>{label}</b>{tlink}{slots_html}<span class=meta>（{e(age)}前）</span>"
-        label = "在线(延迟)" if freshness == "delayed" else "在线"
-        return f"<span class='dot {dot_cls}'></span><b>{label}</b>{slots_html} <span class=meta>（{e(age)}前）</span>"
+            tlink = (
+                f" · <a href='{e(url_for('/task/' + hb['active_task_id']))}'>执行中</a>"
+                if hb.get("active_task_id")
+                else " · 执行中"
+            )
+            return (
+                f"<span class='dot {dot_cls}'></span><b>忙碌{delay_tag}</b>"
+                f"{tlink}{slots_html}<span class=meta>（{e(age)}前）</span>"
+            )
+        return (
+            f"<span class='dot {dot_cls}'></span><b>在线{delay_tag}</b>"
+            f"{slots_html} <span class=meta>（{e(age)}前）</span>"
+        )
     seen = _local(hb.get("last_seen_at"), tz)
     return f"<span class='dot off'></span><span class=meta>离线 · 上次 {e(seen)}</span>"
 
@@ -203,14 +221,23 @@ def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -
     st_cls, st_lbl = _LIVE_STATE_META.get(lstate, ("do", lstate))
     aid = run["assignment_id"]
     tid = run.get("task_id") or ""
-    tlink = f"<a class=run-title href='{e(url_for('/task/' + tid))}'>{e(run.get('task_title') or tid)}</a>" if tid else f"<span class=run-title>{e(run.get('task_title') or aid)}</span>"
-    ag_lbl = exec_name_map.get(run.get("executor_id") or "", run.get("display_name") or run.get("executor_id") or "")
+    tlink = (
+        f"<a class=run-title href='{e(url_for('/task/' + tid))}'>"
+        f"{e(run.get('task_title') or tid)}</a>"
+        if tid
+        else f"<span class=run-title>{e(run.get('task_title') or aid)}</span>"
+    )
+    ag_lbl = exec_name_map.get(
+        run.get("executor_id") or "",
+        run.get("display_name") or run.get("executor_id") or "",
+    )
     host_lbl = run.get("host_id") or ""
     host_chip = f"<span class=wd-chip>{e(host_lbl)}</span>" if host_lbl else ""
     pid = run.get("worker_pid")
     pid_alive = run.get("pid_alive", True)
     if pid:
-        pid_chip = f"<span class='wd-chip {'ok' if pid_alive else 'bad'}'>PID {int(pid)}{' · 存活' if pid_alive else ' · 失联'}</span>"
+        p_cls, p_txt = ("ok", " · 存活") if pid_alive else ("bad", " · 失联")
+        pid_chip = f"<span class='wd-chip {p_cls}'>PID {int(pid)}{p_txt}</span>"
     elif not pid_alive:
         pid_chip = "<span class='wd-chip bad'>PID 失联</span>"
     else:
@@ -223,7 +250,8 @@ def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -
     branch_chip = ""
     if run.get("branch_name") or run.get("diff_summary"):
         btxt = run.get("branch_name") or ""
-        dtxt = run.get("diff_summary") or (f"{run['dirty_count']} dirty" if run.get("dirty_count") else "")
+        dirty_txt = f"{run['dirty_count']} dirty" if run.get("dirty_count") else ""
+        dtxt = run.get("diff_summary") or dirty_txt
         lbl = f"⎇ {btxt}{(' · ' + dtxt) if dtxt else ''}".strip()
         branch_chip = f"<span class=wd-chip>{e(lbl)}</span>"
 
@@ -236,14 +264,19 @@ def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -
     ctx_html = ""
     if isinstance(ctx_pct, (int, float)):
         bar_cls = "bad" if ctx_pct >= 90 else ("warn" if ctx_pct >= 75 else "")
+        pct_w = min(100, max(0, int(round(ctx_pct))))
         ctx_html = (
             f"<span class=run-ctx>ctx {ctx_pct:.0f}%"
-            f"<span class='run-ctx-bar {bar_cls}'><i style='width:{min(100, max(0, int(round(ctx_pct))))}%'></i></span></span>"
+            f"<span class='run-ctx-bar {bar_cls}'><i style='width:{pct_w}%'></i></span></span>"
         )
 
     pending_ctrl = run.get("pending_control")
     if isinstance(pending_ctrl, dict):
-        ctrl_html = f"<div class=run-actions><span class='wd-chip warn'>已下发 {e(pending_ctrl.get('action') or '')}，等待生效</span></div>"
+        act_lbl = e(pending_ctrl.get("action") or "")
+        ctrl_html = (
+            f"<div class=run-actions><span class='wd-chip warn'>"
+            f"已下发 {act_lbl}，等待生效</span></div>"
+        )
     else:
         wrap_btn = _post(
             csrf, "/devices", "<button type=submit>优雅收尾</button>",
@@ -279,7 +312,8 @@ def _render_live_run_card(run: dict, csrf: str, exec_name_map: dict[str, str]) -
         f"<div class='run-card state-{e(lstate)}'>"
         f"<div class=run-head>"
         f"<span class='wd-chip {st_cls}'>{e(st_lbl)}</span>"
-        f"{tlink}{host_chip}<span class=wd-chip>{e(ag_lbl)}</span>{pid_chip}{subproc_chip}{branch_chip}{ctrl_html}"
+        f"{tlink}{host_chip}<span class=wd-chip>{e(ag_lbl)}</span>"
+        f"{pid_chip}{subproc_chip}{branch_chip}{ctrl_html}"
         f"</div>"
         f"<div class=run-meta>"
         f"<span>耗时 {e(elapsed_s)}</span><span>静默 {e(idle_s)}</span><span>步数 {steps_n}</span>"
@@ -384,7 +418,10 @@ def _render_worktrees_inner(fleet: dict, csrf: str, exec_name_map: dict[str, str
             unpushed_chk = (
                 ""
                 if wt.get("remote_pushed_sha")
-                else "<label><input type=checkbox name=allow_unpushed_reset value=yes> 放弃未推改动</label>"
+                else (
+                    "<label><input type=checkbox name=allow_unpushed_reset value=yes> "
+                    "放弃未推改动</label>"
+                )
             )
             actions.append(
                 "<details class=inline-confirm><summary>切换设备续跑</summary>"
@@ -452,7 +489,7 @@ def _render_worktrees_section(fleet: dict, csrf: str, exec_name_map: dict[str, s
 
 
 def render_live_fragments(db, workspace_id: str, fleet: dict, csrf: str) -> dict[str, str]:
-    """Render SSR inner HTML fragments for `/api/owner/live-fleet?fragments=1` (SSOT with `/devices`)."""
+    """Render SSR inner fragments for `/api/owner/live-fleet?fragments=1` (SSOT with `/devices`)."""
     with closing(connect(db)) as conn:
         exec_name_map = {pid: _clean_display_name(nm) for pid, nm in roster(conn, workspace_id)}
     wts = fleet.get("worktrees") or []
@@ -794,11 +831,20 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
     err_total = len(tel["errors"])
 
     # 1. Unified 5-cell KPI bar (.wd-summary matching Today view)
-    online_sub = f"实时 {fresh_agents}" + (f" · 延迟 {delayed_agents}" if delayed_agents else "") + f" · 唤醒 {wake_agents} · {len(all_repo_names)} 仓"
-    run_sub = (f"卡滞 {stalled_runs_n} · 忙碌 {busy_agents} 机" if stalled_runs_n else f"子命令 {f_sum['subproc_runs']} · 忙碌 {busy_agents}")
+    delay_bit = f" · 延迟 {delayed_agents}" if delayed_agents else ""
+    online_sub = f"实时 {fresh_agents}{delay_bit} · 唤醒 {wake_agents} · {len(all_repo_names)} 仓"
+    run_sub = (
+        f"卡滞 {stalled_runs_n} · 忙碌 {busy_agents} 机"
+        if stalled_runs_n
+        else f"子命令 {f_sum['subproc_runs']} · 忙碌 {busy_agents}"
+    )
+    run_tone = "alert" if stalled_runs_n else ("warn" if active_runs_n else "")
     summary_cells = [
-        ("在线 Agent", f"{online_agents}/{total_agents}", online_sub, "warn" if delayed_agents else ""),
-        ("活跃 Run", str(active_runs_n), run_sub, "alert" if stalled_runs_n else ("warn" if active_runs_n else "")),
+        (
+            "在线 Agent", f"{online_agents}/{total_agents}",
+            online_sub, "warn" if delayed_agents else "",
+        ),
+        ("活跃 Run", str(active_runs_n), run_sub, run_tone),
         (f"近 {days} 天执行", str(total_runs), f"已完成 {ok_runs} 次", ""),
         ("执行成功率", rate_str, f"成功 {ok_runs} / 终结 {finished_runs}" if finished_runs else "暂无终结记录", rate_sev),
         ("失败与异常", str(err_total), "失败 / 滞留 / 未结单", "alert" if err_total else ""),
@@ -924,11 +970,14 @@ def render(database, owner, now, csrf, notice, *, days: int = 14, status_filter:
             f"<p class=empty style='margin:0'>所选范围内没有失败、超时或租约滞留记录。</p></section>"
         )
 
-    # 5. Live Multi-Device Fleet Strip + Five-State Active Runs Board + Worktrees Board + Fleet Tables
+    # 5. Live Multi-Device Fleet Strip + Active Runs + Worktrees + Fleet Tables
     fleet_strip_html = _render_fleet_strip(fleet)
     live_runs_html = _render_live_runs_section(fleet, csrf, exec_name_map, tz)
     live_worktrees_html = _render_worktrees_section(fleet, csrf, exec_name_map)
-    body = [notice, stats_html, fleet_strip_html, live_runs_html, live_worktrees_html, filter_bar, charts_html, err_card]
+    body = [
+        notice, stats_html, fleet_strip_html, live_runs_html,
+        live_worktrees_html, filter_bar, charts_html, err_card,
+    ]
 
     for (label, identifier), group in groupby(inv, lambda row: (row["label"], row["id"])):
         rows = list(group)

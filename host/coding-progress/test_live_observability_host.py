@@ -1,7 +1,9 @@
 """Phase A Host Runner observability tests (ADR-0008):
 OS PID liveness, child process tree probe, zombie run reconciliation,
-Claude/Codex live progress & redacted tail, Git live snapshot, env stripping, and isolated agy settings.
+Claude/Codex live progress & redacted tail, Git live snapshot, env stripping,
+and isolated agy settings.
 """
+
 import json
 import os
 import subprocess
@@ -55,11 +57,15 @@ class HostLiveObservabilityTests(unittest.TestCase):
                 wake_runner.ensure_tables(db)
                 # Dead worker on claude, live worker (current process) on agy
                 db.execute(
-                    "INSERT INTO wake_runs(assignment_id,agent,task_id,status,started_at,worker_pid) VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO wake_runs"
+                    "(assignment_id,agent,task_id,status,started_at,worker_pid) "
+                    "VALUES(?,?,?,?,?,?)",
                     ("aid-dead", "claude", "t-dead", "running", "2026-12-23T00:00:00Z", dead_pid),
                 )
                 db.execute(
-                    "INSERT INTO wake_runs(assignment_id,agent,task_id,status,started_at,worker_pid) VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO wake_runs"
+                    "(assignment_id,agent,task_id,status,started_at,worker_pid) "
+                    "VALUES(?,?,?,?,?,?)",
                     ("aid-live", "agy", "t-live", "running", "2026-12-23T00:00:00Z", os.getpid()),
                 )
                 db.commit()
@@ -68,13 +74,17 @@ class HostLiveObservabilityTests(unittest.TestCase):
                 with mock.patch.object(bridge, "probe_deskflow_status", return_value=None):
                     bridge.send_heartbeats(cfg, db=db, call=fake_call)
 
-                dead_row = db.execute("SELECT status, exit_code FROM wake_runs WHERE assignment_id='aid-dead'").fetchone()
-                live_row = db.execute("SELECT status FROM wake_runs WHERE assignment_id='aid-live'").fetchone()
+                dead_row = db.execute(
+                    "SELECT status, exit_code FROM wake_runs WHERE assignment_id='aid-dead'"
+                ).fetchone()
+                live_row = db.execute(
+                    "SELECT status FROM wake_runs WHERE assignment_id='aid-live'"
+                ).fetchone()
                 self.assertEqual(dead_row["status"], "dead_unexpected")
                 self.assertEqual(dead_row["exit_code"], -9)
                 self.assertEqual(live_row["status"], "running")
 
-            # Fallback dead_unexpected report was sent for claude; heartbeat reports claude=idle, agy=busy!
+            # Fallback dead_unexpected report sent for claude; claude=idle, agy=busy!
             self.assertEqual(len(reports), 1)
             self.assertEqual(reports[0][0], "claude")
             self.assertEqual(reports[0][1]["stop_reason"], "dead_unexpected")
@@ -118,30 +128,82 @@ class HostLiveObservabilityTests(unittest.TestCase):
             cl_proj = root / ".claude" / "projects" / "demo"
             cl_proj.mkdir(parents=True)
             sid = "11111111-2222-3333-4444-555555555555"
-            (cl_proj / f"{sid}.jsonl").write_text("\n".join([
-                json.dumps({
-                    "type": "assistant",
-                    "message": {
-                        "usage": {"input_tokens": 12000, "cache_read_input_tokens": 3000, "output_tokens": 400, "context_window": 200000},
-                        "content": [
-                            {"type": "tool_use", "name": "TodoWrite", "input": {"todos": [{"content": "Run Phase A tests", "status": "in_progress"}]}},
-                            {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}},
-                        ],
-                    },
-                }),
-                json.dumps({
-                    "type": "assistant",
-                    "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]},
-                }),
-            ]) + "\n", encoding="utf-8")
+            (cl_proj / f"{sid}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "usage": {
+                                        "input_tokens": 12000,
+                                        "cache_read_input_tokens": 3000,
+                                        "output_tokens": 400,
+                                        "context_window": 200000,
+                                    },
+                                    "content": [
+                                        {
+                                            "type": "tool_use",
+                                            "name": "TodoWrite",
+                                            "input": {
+                                                "todos": [
+                                                    {
+                                                        "content": "Run Phase A tests",
+                                                        "status": "in_progress",
+                                                    }
+                                                ]
+                                            },
+                                        },
+                                        {
+                                            "type": "tool_use",
+                                            "name": "Bash",
+                                            "input": {"command": "pytest -q"},
+                                        },
+                                    ],
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "content": [
+                                        {
+                                            "type": "tool_use",
+                                            "name": "Bash",
+                                            "input": {"command": "pytest -q"},
+                                        }
+                                    ]
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             cl_log = root / "claude.log"
             cl_log.write_text(
-                json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Testing Bearer secret-token-99999999"}]}}) + "\n",
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Testing Bearer secret-token-99999999"}
+                            ]
+                        },
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
             )
 
             tel_cl, _, _ = wake_runner._inspect_run_progress(
-                "claude", cl_log, started, {"cli": "claude", "session_id": sid}, home=root,
+                "claude",
+                cl_log,
+                started,
+                {"cli": "claude", "session_id": sid},
+                home=root,
             )
             self.assertGreaterEqual(tel_cl["step_count"], 2)
             self.assertEqual(tel_cl["focus"], "Run Phase A tests")
@@ -154,16 +216,60 @@ class HostLiveObservabilityTests(unittest.TestCase):
             # 2. Codex rollout jsonl
             cx_dir = root / ".codex" / "sessions" / "2026" / "12" / "23"
             cx_dir.mkdir(parents=True)
-            (cx_dir / "rollout-demo.jsonl").write_text("\n".join([
-                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"text": "Fixing migration 0032"}]}}}),
-                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "command": "py -m unittest", "exit_code": 0}}}),
-                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "FileChange", "changes": [{"path": "src/workdesk/executors.py"}]}}}),
-            ]) + "\n", encoding="utf-8")
+            (cx_dir / "rollout-demo.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "item": {
+                                        "type": "AgentMessage",
+                                        "content": [{"text": "Fixing migration 0032"}],
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "item": {
+                                        "type": "CommandExecution",
+                                        "command": "py -m unittest",
+                                        "exit_code": 0,
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "item": {
+                                        "type": "FileChange",
+                                        "changes": [{"path": "src/workdesk/executors.py"}],
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             cx_log = root / "codex.log"
             cx_log.write_text("codex step ok\n", encoding="utf-8")
 
             tel_cx, _, _ = wake_runner._inspect_run_progress(
-                "codex", cx_log, started, {"cli": "codex"}, home=root,
+                "codex",
+                cx_log,
+                started,
+                {"cli": "codex"},
+                home=root,
             )
             self.assertGreaterEqual(tel_cx["step_count"], 3)
             self.assertEqual(tel_cx["focus"], "Fixing migration 0032")
@@ -180,14 +286,36 @@ class HostLiveObservabilityTests(unittest.TestCase):
             wt_b = str((root / "wt-b").resolve())
             r_a = cx_dir / "rollout-a.jsonl"
             r_b = cx_dir / "rollout-b.jsonl"
-            r_a.write_text("\n".join([
-                json.dumps({"type": "session_meta", "payload": {"cwd": wt_a}}),
-                json.dumps({"payload": {"item": {"type": "CommandExecution", "command": "pytest a"}}}),
-            ]), encoding="utf-8")
-            r_b.write_text("\n".join([
-                json.dumps({"type": "session_meta", "payload": {"cwd": wt_b}}),
-                json.dumps({"payload": {"item": {"type": "CommandExecution", "command": "pytest b"}}}),
-            ]), encoding="utf-8")
+            r_a.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session_meta", "payload": {"cwd": wt_a}}),
+                        json.dumps(
+                            {
+                                "payload": {
+                                    "item": {"type": "CommandExecution", "command": "pytest a"}
+                                }
+                            }
+                        ),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            r_b.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session_meta", "payload": {"cwd": wt_b}}),
+                        json.dumps(
+                            {
+                                "payload": {
+                                    "item": {"type": "CommandExecution", "command": "pytest b"}
+                                }
+                            }
+                        ),
+                    ]
+                ),
+                encoding="utf-8",
+            )
             os.utime(r_a, (started + 1, started + 1))
             os.utime(r_b, (started + 5, started + 5))
 
@@ -204,7 +332,9 @@ class HostLiveObservabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "sample"
             repo.mkdir()
-            kw = dict(cwd=str(repo), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            kw = dict(
+                cwd=str(repo), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             subprocess.run(["git", "init", "-b", "wb/t-demo"], **kw)
             subprocess.run(["git", "config", "user.email", "test@example.com"], **kw)
             subprocess.run(["git", "config", "user.name", "Tester"], **kw)
@@ -230,14 +360,20 @@ class HostLiveObservabilityTests(unittest.TestCase):
             self.assertIn("+1/-0", snap_post["diff_summary"])
 
     def test_child_env_strips_paid_api_keys_and_isolates_concurrent_agy_settings(self):
-        with mock.patch.dict(os.environ, {
-            "OPENAI_API_KEY": "sk-paid-1",
-            "ANTHROPIC_API_KEY": "sk-ant-1",
-            "GEMINI_API_KEY": "AIza-paid-1",
-            "WORKBENCH_HOST_TOKEN": "host-secret",
-            "CUSTOM_SAFE_VAR": "keep-me",
-        }, clear=False):
-            env = wake_runner._build_child_env({}, assignment_id="aid-1", task_id="t-1", is_review=True)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-paid-1",
+                "ANTHROPIC_API_KEY": "sk-ant-1",
+                "GEMINI_API_KEY": "AIza-paid-1",
+                "WORKBENCH_HOST_TOKEN": "host-secret",
+                "CUSTOM_SAFE_VAR": "keep-me",
+            },
+            clear=False,
+        ):
+            env = wake_runner._build_child_env(
+                {}, assignment_id="aid-1", task_id="t-1", is_review=True
+            )
             self.assertNotIn("OPENAI_API_KEY", env)
             self.assertNotIn("ANTHROPIC_API_KEY", env)
             self.assertNotIn("GEMINI_API_KEY", env)
@@ -245,20 +381,32 @@ class HostLiveObservabilityTests(unittest.TestCase):
             self.assertEqual(env["CUSTOM_SAFE_VAR"], "keep-me")
             self.assertEqual(env["WORKBENCH_READONLY"], "1")
 
-            env_allow = wake_runner._build_child_env({"passthrough_env": ["OPENAI_API_KEY"]}, assignment_id="aid-2", task_id="t-2")
+            env_allow = wake_runner._build_child_env(
+                {"passthrough_env": ["OPENAI_API_KEY"]}, assignment_id="aid-2", task_id="t-2"
+            )
             self.assertEqual(env_allow["OPENAI_API_KEY"], "sk-paid-1")
 
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             with mock.patch.object(wake_runner, "state_dir", return_value=st):
-                cmd1, _, _ = wake_runner.build_command("agy", "agy.exe", "p1", {"roots": []}, {"assignment_id": "aid-one"}, {})
-                cmd2, _, _ = wake_runner.build_command("agy", "agy.exe", "p2", {"roots": []}, {"assignment_id": "aid-two"}, {})
+                cmd1, _, _ = wake_runner.build_command(
+                    "agy", "agy.exe", "p1", {"roots": []}, {"assignment_id": "aid-one"}, {}
+                )
+                cmd2, _, _ = wake_runner.build_command(
+                    "agy", "agy.exe", "p2", {"roots": []}, {"assignment_id": "aid-two"}, {}
+                )
                 s1 = cmd1[cmd1.index("--settings") + 1]
                 s2 = cmd2[cmd2.index("--settings") + 1]
                 self.assertNotEqual(s1, s2)
                 self.assertTrue(Path(s1).is_file())
                 self.assertTrue(Path(s2).is_file())
-                self.assertFalse((st / "agy-wake-settings.json").exists())
+                # Simulated WinError 32 on shared mirror must not fail per-run build_command
+                with mock.patch("os.replace", side_effect=PermissionError("WinError 32")):
+                    cmd3, _, _ = wake_runner.build_command(
+                        "agy", "agy.exe", "p3", {"roots": []}, {"assignment_id": "aid-three"}, {}
+                    )
+                s3 = cmd3[cmd3.index("--settings") + 1]
+                self.assertTrue(Path(s3).is_file())
 
 
 if __name__ == "__main__":
